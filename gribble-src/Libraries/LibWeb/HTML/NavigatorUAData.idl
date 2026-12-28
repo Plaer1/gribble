@@ -33,7 +33,7 @@ interface NavigatorUAData {
     readonly attribute FrozenArray<NavigatorUABrandVersion> brands;
     readonly attribute boolean mobile;
     readonly attribute DOMString platform;
-    Promise<UADataValues> getHighEntropyValues(sequence<DOMString> hints);
+    [CreatesPromise] Promise<UADataValues> getHighEntropyValues(sequence<DOMString> hints);
     UALowEntropyJSON toJSON();
 };
 

@@ -9,33 +9,36 @@
 
 //! https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
 
-use core::cell::Cell;
 use core::ffi::c_void;
+use std::rc::Rc;
 
-use libjs_rust::api::{ForeignCellSlot, Gc, Object, Realm, Trace, Vm, utf16_formatted};
+use libjs_rust::api::{
+    ForeignCellSlot, Gc, JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
+    JSHostObjectHooks, Object, Realm, RecordedCell, Trace, Vm, utf16_formatted,
+};
 use liburl_rust::url::{ExcludeFragment, UrlInput};
 use liburl_rust::{RustUrl, State, Url, basic_parse_with_state_override};
 use libweb_rust::dom::bindings::{self as dom_bindings, HookException};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::dom_event_target::{DomEventTarget, WindowOrRemoteWindow};
 use crate::bindings::dom_node::{dom_exception, hook_exception};
-use crate::bindings::global_object::CppWindow;
+use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::CppDocument;
-use crate::domurl::url_input;
+use crate::html::cross_origin::is_platform_object_same_origin;
 use crate::html::dom_string_list::DOMStringList;
 use crate::html::environments::{entry_settings_object, incumbent_window};
-use crate::html::location_internal_methods::initialize_location_object;
-use crate::html::navigation::NavigationHistoryBehavior;
+use crate::html::location_internal_methods::{initialize_location_object, web_html_location_wrapper_hooks};
+use crate::html::navigation::{NavigationHistoryBehavior, UserNavigationInvolvement};
 use crate::html::scripts::about_blank;
 use crate::html::window_or_worker_global_scope::global_scope_object_in;
 
 unsafe extern "C" {
     fn web_html_location_window_active_document(window: *mut c_void) -> *mut c_void;
-    fn web_html_location_window_is_same_origin(window: *mut c_void) -> bool;
     fn web_html_location_remote_window_navigable(remote_window: *mut c_void) -> *mut c_void;
     fn web_html_location_navigable_active_document_is_completely_loaded(navigable: *mut c_void) -> bool;
     fn web_html_location_navigate(
@@ -60,13 +63,17 @@ pub(crate) struct Location {
     relevant_global_object: RelevantGlobalObject,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-location-empty-domstringlist
-    empty_dom_string_list: Cell<Option<Ref<DOMStringList>>>,
+    empty_dom_string_list: RecordedCell<Option<Ref<DOMStringList>>>,
 
     /// [[CrossOriginPropertyDescriptorMap]], an HTML::CrossOriginPropertyDescriptorMap that its first use creates.
     pub(crate) cross_origin_property_descriptor_map: ForeignCellSlot,
 }
 
 impl Wrappable for Location {
+    const WRAPPER_HOOKS: Option<&'static JSHostObjectHooks> = Some(&web_html_location_wrapper_hooks);
+    const EXTRA_WRAPPER_FLAGS: u32 =
+        JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE;
+
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         match &self.relevant_global_object {
             RelevantGlobalObject::Window(window) => Some(window.realm()),
@@ -83,7 +90,7 @@ impl Location {
     fn create(vm: &Vm, relevant_global_object: RelevantGlobalObject) -> Ref<Self> {
         allocate(vm, |_| Self {
             relevant_global_object,
-            empty_dom_string_list: Cell::new(None),
+            empty_dom_string_list: RecordedCell::new(None),
             cross_origin_property_descriptor_map: ForeignCellSlot::empty(),
         })
     }
@@ -97,16 +104,12 @@ impl Location {
         )
     }
 
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#isplatformobjectsameorigin-(-o-)
+    /// IsPlatformObjectSameOrigin(O), for the Location.
     pub(crate) fn is_platform_object_same_origin(&self) -> bool {
-        // 1. Return true if the current settings object's origin is same origin-domain with O's relevant settings
-        //    object's origin, and false otherwise.
-        match &self.relevant_global_object {
-            // SAFETY: The Window is live.
-            RelevantGlobalObject::Window(window) => unsafe { web_html_location_window_is_same_origin(window.as_ptr()) },
-            // NB: No document of this process is same origin-domain with a document hosted by another process.
-            RelevantGlobalObject::RemoteWindow(_) => false,
-        }
+        is_platform_object_same_origin(match &self.relevant_global_object {
+            RelevantGlobalObject::Window(window) => WindowOrRemoteWindow::Window(DomEventTarget::of_window(window)),
+            RelevantGlobalObject::RemoteWindow(window) => WindowOrRemoteWindow::RemoteWindow(window.non_null()),
+        })
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#relevant-document
@@ -140,11 +143,11 @@ impl Location {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-location-url
-    fn url(&self) -> Url {
+    fn url(&self) -> Rc<Url> {
         // A Location object has an associated url, which is this Location object's relevant Document's URL, if this
         // Location object's relevant Document is non-null, and about:blank otherwise.
         self.relevant_document()
-            .map_or_else(about_blank, |document| document.url())
+            .map_or_else(|| Rc::new(about_blank()), |document| document.shared_url())
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#location-object-navigate
@@ -264,7 +267,7 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = self.url();
+        let mut copy_url = Url::clone(&self.url());
 
         // 4. Let possibleFailure be the result of basic URL parsing the given value, followed by ":", with copyURL as url
         //    and scheme start state as state override.
@@ -327,7 +330,7 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = self.url();
+        let mut copy_url = Url::clone(&self.url());
 
         // 4. If copyURL has an opaque path, then return.
         if copy_url.has_opaque_path() {
@@ -335,7 +338,7 @@ impl Location {
         }
 
         // 5. Basic URL parse the given value, with copyURL as url and host state as state override.
-        basic_parse_with_state_override(url_input(value.units()), &mut copy_url, State::Host, None);
+        basic_parse_with_state_override(value.units(), &mut copy_url, State::Host, None);
 
         // 6. Location-object navigate this to copyURL.
         self.navigate(cx.vm(), &copy_url, NavigationHistoryBehavior::Auto)
@@ -371,7 +374,7 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = self.url();
+        let mut copy_url = Url::clone(&self.url());
 
         // 4. If copyURL has an opaque path, then return.
         if copy_url.has_opaque_path() {
@@ -379,7 +382,7 @@ impl Location {
         }
 
         // 5. Basic URL parse the given value, with copyURL as url and hostname state as state override.
-        basic_parse_with_state_override(url_input(value.units()), &mut copy_url, State::Hostname, None);
+        basic_parse_with_state_override(value.units(), &mut copy_url, State::Hostname, None);
 
         // 6. Location-object navigate this to copyURL.
         self.navigate(cx.vm(), &copy_url, NavigationHistoryBehavior::Auto)
@@ -414,7 +417,7 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = self.url();
+        let mut copy_url = Url::clone(&self.url());
 
         // 4. If copyURL cannot have a username/password/port, then return.
         if copy_url.cannot_have_a_username_or_password_or_port() {
@@ -427,7 +430,7 @@ impl Location {
         }
         // 6. Otherwise, basic URL parse the given value, with copyURL as url and port state as state override.
         else {
-            basic_parse_with_state_override(url_input(value.units()), &mut copy_url, State::Port, None);
+            basic_parse_with_state_override(value.units(), &mut copy_url, State::Port, None);
         }
 
         // 7. Location-object navigate this to copyURL.
@@ -458,7 +461,7 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = self.url();
+        let mut copy_url = Url::clone(&self.url());
 
         // 4. If copyURL has an opaque path, then return.
         if copy_url.has_opaque_path() {
@@ -469,7 +472,7 @@ impl Location {
         copy_url.set_path([]);
 
         // 6. Basic URL parse the given value, with copyURL as url and path start state as state override.
-        basic_parse_with_state_override(url_input(value.units()), &mut copy_url, State::PathStart, None);
+        basic_parse_with_state_override(value.units(), &mut copy_url, State::PathStart, None);
 
         // 7. Location-object navigate this to copyURL.
         self.navigate(cx.vm(), &copy_url, NavigationHistoryBehavior::Auto)
@@ -505,7 +508,7 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = self.url();
+        let mut copy_url = Url::clone(&self.url());
 
         // 4. If the given value is the empty string, set copyURL's query to null.
         if value.units().is_empty() {
@@ -520,7 +523,7 @@ impl Location {
             copy_url.set_query(Some(""));
 
             // 3. Basic URL parse input, with copyURL as url and query state as state override.
-            basic_parse_with_state_override(url_input(input.units()), &mut copy_url, State::Query, None);
+            basic_parse_with_state_override(input.units(), &mut copy_url, State::Query, None);
         }
 
         // 6. Location-object navigate this to copyURL.
@@ -542,7 +545,7 @@ impl Location {
         };
 
         // 3. Return "#", followed by this's url's fragment.
-        Ok(UsvString::from_utf8(&format!("#{fragment}")))
+        Ok(UsvString::from_utf8(&["#", fragment].concat()))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-hash
@@ -557,7 +560,7 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = self.url();
+        let mut copy_url = Url::clone(&self.url());
 
         // 4. Let thisURLFragment be copyURL's fragment if it is non-null; otherwise the empty string.
         let this_url_fragment = copy_url.fragment().unwrap_or_default().to_string();
@@ -569,7 +572,7 @@ impl Location {
         copy_url.set_fragment(Some(""));
 
         // 7. Basic URL parse input, with copyURL as url and fragment state as state override.
-        basic_parse_with_state_override(url_input(input.units()), &mut copy_url, State::Fragment, None);
+        basic_parse_with_state_override(input.units(), &mut copy_url, State::Fragment, None);
 
         // 8. If copyURL's fragment is thisURLFragment, then return.
         if copy_url.fragment() == Some(this_url_fragment.as_str()) {
@@ -632,7 +635,7 @@ impl Location {
 
         // 4. Reload document's node navigable.
         if let Some(navigable) = document.navigable() {
-            navigable.reload();
+            navigable.reload(cx.vm(), None, UserNavigationInvolvement::None, None);
         }
 
         Ok(())
@@ -675,9 +678,14 @@ impl Location {
 }
 
 fn throw_if_not_same_origin_domain_with_entry_settings_object(vm: &Vm, document: &CppDocument) -> WebIdlResult<()> {
-    if document
-        .origin()
-        .is_same_origin_domain(&entry_settings_object(vm).origin())
+    let entry_settings_object = entry_settings_object(vm);
+
+    // OPTIMIZATION: The origin of a Window's settings object is the origin of its associated Document, and every origin is
+    //               same origin-domain with itself, so skip copying the origins when both belong to one Document.
+    let is_document_of_entry_settings_object = window_from_global_object(entry_settings_object.global_object())
+        .is_some_and(|window| window.associated_document().as_ptr() == document.as_ptr());
+
+    if is_document_of_entry_settings_object || document.origin().is_same_origin_domain(&entry_settings_object.origin())
     {
         return Ok(());
     }

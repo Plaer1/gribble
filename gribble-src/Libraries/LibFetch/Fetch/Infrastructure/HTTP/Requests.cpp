@@ -20,6 +20,8 @@ extern "C" {
 FETCH_API bool web_fetch_request_done(Request*);
 FETCH_API void web_fetch_request_set_header(Request*, ReadonlyBytes name, ReadonlyBytes value);
 FETCH_API void web_fetch_request_delete_header(Request*, ReadonlyBytes name);
+FETCH_API void web_fetch_request_set_service_workers_mode(Request*, u8 service_workers_mode);
+FETCH_API void web_fetch_request_set_cache_mode(Request*, HTTP::CacheMode);
 FETCH_API void web_fetch_request_ref(Request*);
 FETCH_API void web_fetch_request_unref(Request*);
 }
@@ -383,26 +385,6 @@ void Request::append_to_navigation_timing_allow_values_list(Response const& resp
     m_navigation_timing_allow_values_list.append(tao_values.release_value());
 }
 
-// https://fetch.spec.whatwg.org/#concept-request-add-range-header
-void Request::add_range_header(u64 first, Optional<u64> const& last)
-{
-    // To add a range header to a request request, with an integer first, and an optional integer last, run these steps:
-
-    // 1. Assert: last is not given, or first is less than or equal to last.
-    VERIFY(!last.has_value() || first <= last.value());
-
-    // 2. Let rangeValue be `bytes=`.
-    // 3. Serialize and isomorphic encode first, and append the result to rangeValue.
-    // 4. Append 0x2D (-) to rangeValue.
-    // 5. If last is given, then serialize and isomorphic encode it, and append the result to rangeValue.
-    auto range_value = last.has_value()
-        ? ByteString::formatted("bytes={}-{}", first, *last)
-        : ByteString::formatted("bytes={}-", first);
-
-    // 6. Append (`Range`, rangeValue) to request’s header list.
-    m_header_list->append({ "Range"sv, move(range_value) });
-}
-
 // https://fetch.spec.whatwg.org/#append-a-request-origin-header
 void Request::add_origin_header()
 {
@@ -720,6 +702,16 @@ void web_fetch_request_set_header(Request* request, ReadonlyBytes name, Readonly
 void web_fetch_request_delete_header(Request* request, ReadonlyBytes name)
 {
     request->header_list()->delete_(StringView { name });
+}
+
+void web_fetch_request_set_service_workers_mode(Request* request, u8 service_workers_mode)
+{
+    request->set_service_workers_mode(static_cast<Request::ServiceWorkersMode>(service_workers_mode));
+}
+
+void web_fetch_request_set_cache_mode(Request* request, HTTP::CacheMode cache_mode)
+{
+    request->set_cache_mode(cache_mode);
 }
 
 void web_fetch_request_ref(Request* request)

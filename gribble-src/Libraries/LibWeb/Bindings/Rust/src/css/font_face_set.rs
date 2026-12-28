@@ -15,7 +15,8 @@ use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
-use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, Set, Trace, Value, Vm};
+use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Set, Trace, Value, Vm};
+use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::dom::strings::equals_ignoring_ascii_case;
 use libweb_rust::fonts::font_face_rules_of_document;
 use libweb_rust::typed_om::font_family_names;
@@ -41,7 +42,8 @@ use crate::dom::event::EventInit;
 unsafe extern "C" {
     /// Records with the rendering statistics of `document`, where they are kept, that it waits for `count` fonts.
     fn web_css_record_loading_fonts(document: *mut c_void, count: usize);
-    fn web_css_update_layout_for_fonts(document: *mut c_void, skip_if_running: bool);
+    /// Whether `document` keeps its fonts pending on the environment, given if it did at its last rendering update.
+    fn web_css_fonts_are_pending_on_the_environment(document: *const c_void, was_pending: bool) -> bool;
 }
 
 /// The enumeration FontFaceSetLoadStatus of CSS/FontFaceSet.idl.
@@ -64,16 +66,16 @@ pub(crate) struct FontFaceSet {
     event_target: CppEventTarget,
     realm: Gc<Realm>,
     environment: CppEnvironmentSettingsObject,
-    this: Cell<Option<Ref<FontFaceSet>>>,
+    this: RecordedCell<Option<Ref<FontFaceSet>>>,
 
     /// The set entries of this setlike object, in insertion order.
     font_faces: GcRefCell<Vec<Ref<FontFace>>>,
     set_entries: WorldEntries<Set>,
 
-    ready_promise: Cell<Option<StoredPromise>>,   // [[ReadyPromise]]
-    loading_fonts: GcRefCell<Vec<Ref<FontFace>>>, // [[LoadingFonts]]
-    loaded_fonts: GcRefCell<Vec<Ref<FontFace>>>,  // [[LoadedFonts]]
-    failed_fonts: GcRefCell<Vec<Ref<FontFace>>>,  // [[FailedFonts]]
+    ready_promise: RecordedCell<Option<StoredPromise>>, // [[ReadyPromise]]
+    loading_fonts: GcRefCell<Vec<Ref<FontFace>>>,       // [[LoadingFonts]]
+    loaded_fonts: GcRefCell<Vec<Ref<FontFace>>>,        // [[LoadedFonts]]
+    failed_fonts: GcRefCell<Vec<Ref<FontFace>>>,        // [[FailedFonts]]
 
     #[gc(untraced)]
     status: Cell<FontFaceSetLoadStatus>,
@@ -104,10 +106,10 @@ impl FontFaceSet {
             event_target: CppEventTarget::new(),
             realm,
             environment,
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             font_faces: GcRefCell::new(Vec::new()),
             set_entries: WorldEntries::default(),
-            ready_promise: Cell::new(None),
+            ready_promise: RecordedCell::new(None),
             loading_fonts: GcRefCell::new(Vec::new()),
             loaded_fonts: GcRefCell::new(Vec::new()),
             failed_fonts: GcRefCell::new(Vec::new()),
@@ -159,11 +161,18 @@ impl FontFaceSet {
         }
     }
 
-    fn update_layout(&self, skip_if_running: bool) {
+    fn update_layout(&self, cx: impl OnMainThread, skip_if_running: bool) {
         if let Some(document) = self.document() {
-            // SAFETY: The document is live.
-            unsafe { web_css_update_layout_for_fonts(document.as_ptr(), skip_if_running) };
+            libweb_rust::dom::document::update_layout_for_fonts(cx, document.cell(), skip_if_running);
         }
+    }
+
+    fn is_still_pending_on_the_environment(&self) -> bool {
+        let was_pending = self.is_pending_on_the_environment.get();
+        // SAFETY: The document is live.
+        self.document().map_or(was_pending, |document| unsafe {
+            web_css_fonts_are_pending_on_the_environment(document.as_ptr(), was_pending)
+        })
     }
 
     fn entries<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, Ref<FontFace>> {
@@ -377,7 +386,12 @@ impl FontFaceSet {
         self.loading_fonts.borrow_mut(vm).retain(|entry| *entry != font);
         self.did_change_loading_fonts();
         if was_in_loading_fonts && self.loading_fonts.borrow().is_empty() {
-            self.switch_to_loaded(vm);
+            match allow_css_connected {
+                AllowCSSConnected::No => self.switch_to_loaded(vm),
+                // AD-HOC: The spec switches the FontFaceSet at once here too. But that can run script, and the style
+                //         sheet of the font is still in the middle of its removal. So, the status changes later too.
+                AllowCSSConnected::Yes => self.queue_a_task_to_switch_to_loaded(vm),
+            }
         }
 
         true
@@ -589,7 +603,7 @@ impl FontFaceSet {
         // Pending style or layout changes can start a deferred font load. Flush them before returning an already
         // fulfilled promise so switching the FontFaceSet to loading can replace it with a new pending promise.
         if self.ready_promise_is_resolved.get() {
-            self.update_layout(false);
+            self.update_layout(&*cx, false);
         }
 
         Ok(self.ready_promise().load(cx))
@@ -616,7 +630,7 @@ impl FontFaceSet {
             cancelable: false,
             composed: false,
         };
-        let event = FontFaceSetLoadEvent::create(vm, self.realm, &Utf16String::from_utf8(name), event_init, &fontfaces);
+        let event = FontFaceSetLoadEvent::create(vm, &Utf16String::from_utf8(name), event_init, &fontfaces);
         self.event_target.dispatch_event(event);
     }
 
@@ -671,17 +685,36 @@ impl FontFaceSet {
         });
     }
 
+    /// Called when the document may have stopped being pending, other than in a rendering update.
+    pub(crate) fn did_change_environment(&self, vm: &Vm) {
+        if self.is_waiting_to_switch_to_loaded() {
+            self.queue_a_task_to_switch_to_loaded(vm);
+        }
+    }
+
+    fn is_waiting_to_switch_to_loaded(&self) -> bool {
+        !self.ready_promise_is_resolved.get() && self.loading_fonts.borrow().is_empty()
+    }
+
+    fn queue_a_task_to_switch_to_loaded(&self, vm: &Vm) {
+        queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
+            if this.is_waiting_to_switch_to_loaded() {
+                this.switch_to_loaded(vm);
+            }
+        });
+    }
+
     // https://drafts.csswg.org/css-font-loading/#switch-the-fontfaceset-to-loaded
     fn switch_to_loaded(&self, vm: &Vm) {
         // 1. Let font face set be the given FontFaceSet.
         // 2. If font face set is pending on the environment, mark it as stuck on the environment, and exit this
         //    algorithm.
-        if self.is_pending_on_the_environment.get() {
+        if self.is_still_pending_on_the_environment() {
             return;
         }
 
         // NB: Pending style or layout changes can depend on a recently loaded font or start another deferred font load.
-        self.update_layout(true);
+        self.update_layout(on_main_thread(vm), true);
         if !self.loading_fonts.borrow().is_empty() {
             return;
         }
@@ -690,34 +723,37 @@ impl FontFaceSet {
         let was_loading = self.status.get() == FontFaceSetLoadStatus::Loading;
         self.status.set(FontFaceSetLoadStatus::Loaded);
 
-        // 4. Fulfill font face set’s [[ReadyPromise]] attribute’s value with font face set.
-        let realm = self.realm;
         self.ready_promise_is_resolved.set(true);
-        with_temporary_execution_context_and_callbacks(realm, || self.ready_promise().resolve(vm, self.this()));
+        // NB: Without a script running, the reactions of the promise run as soon as these steps end. A reaction can start
+        //     another load, whose loading event has to come after the events of step 5.
+        with_temporary_execution_context_and_callbacks(self.realm, || {
+            // 4. Fulfill font face set’s [[ReadyPromise]] attribute’s value with font face set.
+            self.ready_promise().resolve(vm, self.this());
 
-        // AD-HOC: A set that never switched to loading only fulfills its ready promise. Firing loadingdone for it would
-        //         report a load that never happened.
-        if !was_loading {
-            return;
-        }
+            // AD-HOC: A set that never switched to loading only fulfills its ready promise. Firing loadingdone for it
+            //         would report a load that never happened.
+            if !was_loading {
+                return;
+            }
 
-        // 5. Queue a task to perform the following steps synchronously:
-        queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
-            with_temporary_execution_context_and_callbacks(this.realm, || {
-                // 1. Let loaded fonts be the (possibly empty) contents of font face set’s [[LoadedFonts]] slot.
-                // 2. Let failed fonts be the (possibly empty) contents of font face set’s [[FailedFonts]] slot.
-                // 3. Reset the [[LoadedFonts]] and [[FailedFonts]] slots to empty lists.
-                let loaded_fonts = take_font_faces(vm, &this.loaded_fonts);
-                let failed_fonts = take_font_faces(vm, &this.failed_fonts);
+            // 5. Queue a task to perform the following steps synchronously:
+            queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
+                with_temporary_execution_context_and_callbacks(this.realm, || {
+                    // 1. Let loaded fonts be the (possibly empty) contents of font face set’s [[LoadedFonts]] slot.
+                    // 2. Let failed fonts be the (possibly empty) contents of font face set’s [[FailedFonts]] slot.
+                    // 3. Reset the [[LoadedFonts]] and [[FailedFonts]] slots to empty lists.
+                    let loaded_fonts = take_font_faces(vm, &this.loaded_fonts);
+                    let failed_fonts = take_font_faces(vm, &this.failed_fonts);
 
-                // 4. Fire a font load event named loadingdone at font face set with loaded fonts.
-                this.fire_a_font_load_event(vm, "loadingdone", &loaded_fonts);
+                    // 4. Fire a font load event named loadingdone at font face set with loaded fonts.
+                    this.fire_a_font_load_event(vm, "loadingdone", &loaded_fonts);
 
-                // 5. If font face set’s failed fonts is non-empty, fire a font load event named loadingerror at font face
-                //    set with failed fonts.
-                if !failed_fonts.is_empty() {
-                    this.fire_a_font_load_event(vm, "loadingerror", &failed_fonts);
-                }
+                    // 5. If font face set’s failed fonts is non-empty, fire a font load event named loadingerror at font
+                    //    face set with failed fonts.
+                    if !failed_fonts.is_empty() {
+                        this.fire_a_font_load_event(vm, "loadingerror", &failed_fonts);
+                    }
+                });
             });
         });
     }

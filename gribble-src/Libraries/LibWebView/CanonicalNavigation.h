@@ -34,6 +34,19 @@ inline Web::HTML::HistoryHandlingBehavior to_history_handling_behavior(Web::Bind
     return history_handling == Web::Bindings::NavigationHistoryBehavior::Push ? Web::HTML::HistoryHandlingBehavior::Push : Web::HTML::HistoryHandlingBehavior::Replace;
 }
 
+// Whether the address bar shows the URL of a navigation while it's pending, over a page that can still draw.
+enum class ShowPendingURL : u8 {
+    No,
+    Yes,
+};
+
+struct NavigationToRetry {
+    Web::HTML::PreparedNavigationDescriptor descriptor;
+    // The first attempt's, as the document of a source can be gone by the time of the retry.
+    WebContentPage::NavigationInitiator initiator;
+    ShowPendingURL show_pending_url { ShowPendingURL::No };
+};
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 // One navigation, from its admission until its document is activated or it ends without one.
 class CanonicalNavigation final : public RefCounted<CanonicalNavigation> {
@@ -50,11 +63,11 @@ public:
     // Step 22.
     struct EvaluatingJavaScriptURL {
         static constexpr auto runs_in = RunsIn::Host;
+        Web::HTML::JavaScriptURLTarget target;
     };
     // Step 25, held while a navigation being finalized is to activate a document in another page.
     struct WaitingForWorker {
         Web::HTML::NavigationStartRequest start_request;
-        Optional<WebContentPage::SourceOfNavigation> source;
         // The page holding the navigation, which hosted navigable's active document when it was admitted.
         NonnullRefPtr<WebContentPage> holding_page;
     };
@@ -62,8 +75,6 @@ public:
     struct CheckingIfUnloadingIsCanceled {
         static constexpr auto runs_in = RunsIn::Worker;
         Web::HTML::NavigationStartRequest start_request;
-        // The source document that the start request's fetch client names, if it names one.
-        Optional<WebContentPage::SourceOfNavigation> source;
     };
     struct Populating {
         NonnullRefPtr<NavigationLoader> loader;
@@ -78,13 +89,12 @@ public:
     struct Start {
         URL::URL url;
         Utf16String navigation_id;
-        Optional<Web::HTML::PreparedNavigationDescriptor> retry {};
+        Optional<NavigationToRetry> retry {};
         u64 sequence_number { 0 };
         bool is_native_url_navigation { false };
         State state;
         RefPtr<WebContentPage> page {};
         RefPtr<CanonicalSessionHistoryEntry> history_entry {};
-        StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
     };
     static NonnullRefPtr<CanonicalNavigation> create(Start start)
     {
@@ -93,9 +103,8 @@ public:
 
     URL::URL url;
     Utf16String navigation_id;
-    // The navigation to make again if the user stops this one and reloads, or a crash cuts it short. Kept from the start
-    // request, which population uses up. A javascript: URL has none.
-    Optional<Web::HTML::PreparedNavigationDescriptor> retry {};
+    // Holds the navigation's initiator. The evaluation of a javascript: URL has none, and is not retried.
+    Optional<NavigationToRetry> retry {};
     u64 sequence_number { 0 };
     bool is_native_url_navigation { false };
     State state;
@@ -112,9 +121,6 @@ public:
     Optional<HistoryChange> history_change {};
     // Held so that revoking the blob URL the navigation is to cannot take the entry away from it.
     BlobURLHandle blob_url;
-    // Whether the user started the navigation in the browser's UI. Only the Hub sets it, when it begins a navigation
-    // for the UI, never for one that a page's process asks for.
-    StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
 
     RefPtr<WebContentPage> worker() const;
     RefPtr<WebContentPage> host() const;
@@ -135,7 +141,6 @@ private:
         , state(move(start.state))
         , page(move(start.page))
         , history_entry(move(start.history_entry))
-        , started_in_browser_ui(start.started_in_browser_ui)
     {
     }
 };

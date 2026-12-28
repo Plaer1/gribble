@@ -47,19 +47,20 @@ use crate::bindings::environment_settings_object::{
 use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, allocate, cell_into_abi, realm_is_window, with_temporary_execution_context, wrap,
+    Ref, Wrappable, allocate, cell_into_abi, inherits, realm_is_window, with_temporary_execution_context, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
+use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{Exception, MustNotThrow as _, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::Event;
 use crate::dom::event::EventInit;
-use crate::domurl::url_input;
 use crate::domurl::url_search_params::URLSearchParams;
 use crate::fetch::body::{ProcessBodyIncrementally, incrementally_read};
 use crate::fetch::body_init::{XMLHttpRequestBodyInit, new_stream_with_byte_reading_support, safely_extract_body};
+use crate::fetch::fetch_method::give_request_origin_of_wrapper_world;
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::requests::{CppRequest, InfrastructureRequest, materialize};
@@ -74,7 +75,6 @@ unsafe extern "C" {
     fn web_xhr_document_as_body(stream: *mut c_void, document: *mut c_void) -> *mut c_void;
     fn web_xhr_fetch(
         settings_object: *mut c_void,
-        host_defined: *mut c_void,
         request: *mut c_void,
         xhr: *mut c_void,
         sync_send: *mut c_void,
@@ -261,7 +261,6 @@ unsafe impl Trace for ResponseObject {
 
 #[derive(Trace)]
 struct CachedResponseObject {
-    #[gc(untraced)]
     wrapper_world: WrapperWorld,
     /// NB: The object is of the wrapper world, which only reads it back as it is, with StoredValue::raw().
     object: StoredValue,
@@ -329,6 +328,7 @@ pub(crate) enum NullOrFailureOrBytes<'a> {
 
 // https://xhr.spec.whatwg.org/#xmlhttprequest
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct XMLHttpRequest {
     target: XMLHttpRequestEventTarget,
     realm: Gc<Realm>,
@@ -350,17 +350,23 @@ pub(crate) struct XMLHttpRequest {
     #[gc(untraced)]
     send: Cell<bool>,
 
-    // https://xhr.spec.whatwg.org/#timeout
-    // timeout
-    //     An unsigned integer, initially 0.
-    #[gc(untraced)]
-    timeout: Cell<u32>,
-
     // https://xhr.spec.whatwg.org/#cross-origin-credentials
     // cross-origin credentials
     //     A boolean, initially false.
     #[gc(untraced)]
     cross_origin_credentials: Cell<bool>,
+
+    // https://xhr.spec.whatwg.org/#response-type
+    // response type
+    //     One of the empty string, "arraybuffer", "blob", "document", "json", and "text"; initially the empty string.
+    #[gc(untraced)]
+    response_type: Cell<XMLHttpRequestResponseType>,
+
+    // https://xhr.spec.whatwg.org/#timeout
+    // timeout
+    //     An unsigned integer, initially 0.
+    #[gc(untraced)]
+    timeout: Cell<u32>,
 
     // https://xhr.spec.whatwg.org/#request-method
     // request method
@@ -420,12 +426,6 @@ pub(crate) struct XMLHttpRequest {
     #[gc(untraced)]
     received_bytes: RefCell<Vec<u8>>,
 
-    // https://xhr.spec.whatwg.org/#response-type
-    // response type
-    //     One of the empty string, "arraybuffer", "blob", "document", "json", and "text"; initially the empty string.
-    #[gc(untraced)]
-    response_type: Cell<XMLHttpRequestResponseType>,
-
     // https://xhr.spec.whatwg.org/#response-object
     // response object
     //     An object, failure, or null, initially null.
@@ -465,11 +465,7 @@ pub(crate) struct XMLHttpRequest {
     timeout_timer: GcRefCell<Option<CppTimer>>,
 }
 
-impl Inherits<XMLHttpRequestEventTarget> for XMLHttpRequest {
-    fn parent(&self) -> &XMLHttpRequestEventTarget {
-        &self.target
-    }
-}
+inherits!(XMLHttpRequest, XMLHttpRequestEventTarget, target);
 
 impl Wrappable for XMLHttpRequest {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
@@ -582,14 +578,7 @@ fn is_legacy_uppercased_byte_less_than(a: &[u8], b: &[u8]) -> bool {
 }
 
 // https://xhr.spec.whatwg.org/#concept-event-fire-progress
-fn fire_progress_event(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    target: &CppEventTarget,
-    event_name: &str,
-    transmitted: u64,
-    length: u64,
-) {
+fn fire_progress_event(vm: &Vm, target: &CppEventTarget, event_name: &str, transmitted: u64, length: u64) {
     // To fire a progress event named e at target, given transmitted and length, means to fire an event named e at target, using ProgressEvent,
     // with the loaded attribute initialized to transmitted, and if length is not 0, with the lengthComputable attribute initialized to true
     // and the total attribute initialized to length.
@@ -603,7 +592,7 @@ fn fire_progress_event(
         loaded: transmitted as f64,
         total: length as f64,
     };
-    let event = ProgressEvent::create(vm, realm, &Utf16String::from_ascii(event_name.as_bytes()), event_init);
+    let event = ProgressEvent::create(vm, &Utf16String::from_ascii(event_name.as_bytes()), event_init);
     target.dispatch_event(event);
 }
 
@@ -680,23 +669,16 @@ impl XMLHttpRequest {
     }
 
     fn fire_event(&self, event_name: &str) {
-        let event = Event::create(self.realm, event_name, false, false, false);
+        let event = Event::create(event_name, false, false, false);
         self.event_target().dispatch_event(event);
     }
 
     fn fire_progress_event(&self, vm: &Vm, event_name: &str, transmitted: u64, length: u64) {
-        fire_progress_event(vm, self.realm, self.event_target(), event_name, transmitted, length);
+        fire_progress_event(vm, self.event_target(), event_name, transmitted, length);
     }
 
     fn fire_upload_progress_event(&self, vm: &Vm, event_name: &str, transmitted: u64, length: u64) {
-        fire_progress_event(
-            vm,
-            self.realm,
-            self.upload_object.event_target(),
-            event_name,
-            transmitted,
-            length,
-        );
+        fire_progress_event(vm, self.upload_object.event_target(), event_name, transmitted, length);
     }
 
     fn restart_timeout_timer(this: Ref<Self>, vm: &Vm) {
@@ -992,12 +974,8 @@ impl XMLHttpRequest {
             && self.final_mime_type().essence().is_xml()
         {
             // then use the rules set forth in the XML specifications to determine the encoding. Let charset be the determined encoding. [XML] [XML-NAMES]
-            // NB: The encoding declaration names the encoding, which this finds the way the HTML Standard does when
-            //     sniffing an encoding. Without one, charset stays null and is set to UTF-8 below, as the XML
-            //     specification requires.
-            if let Some(xml_encoding) = libweb_rust::encoding_detection::get_an_xml_encoding(&received_bytes) {
-                charset = Encoding::for_label(xml_encoding.as_bytes());
-            }
+            let xml_encoding = libweb_rust::dom::document_loading::determine_xml_encoding(&received_bytes, None);
+            charset = Encoding::for_label(xml_encoding.as_bytes());
         }
 
         // 4. If charset is null, then set charset to UTF-8.
@@ -1035,9 +1013,13 @@ impl XMLHttpRequest {
 
         // NB: LibWeb creates and parses the document in steps 5 to 11.
         let final_mime = Utf16String::from_utf8(&final_mime.serialize());
-        let final_encoding = self.final_encoding();
-        let final_encoding_name = final_encoding.map_or("", Encoding::name);
         let received_bytes = self.received_bytes.borrow().clone();
+        let mut final_encoding = self.final_encoding().map(Encoding::name);
+        if final_mime_is_html {
+            // INTEROP: The document's encoding follows the BOM even when the response specifies a charset.
+            final_encoding = libweb_rust::encoding_detection::run_bom_sniff(&received_bytes).or(final_encoding);
+        }
+        let final_encoding_name = final_encoding.unwrap_or_default();
         // SAFETY: The settings object and the response are live, and the bytes, the MIME type and the encoding are lent
         //         for the call. LibWeb returns null or a live Document.
         let document = unsafe {
@@ -1225,11 +1207,11 @@ impl XMLHttpRequest {
         if parsed_url.serialized_host().is_some() {
             // 1. If the username argument is not null, set the username given parsedURL and username.
             if let Some(username) = &username {
-                parsed_url.set_username(url_input(username.units()));
+                parsed_url.set_username(username.units());
             }
             // 2. If the password argument is not null, set the password given parsedURL and password.
             if let Some(password) = &password {
-                parsed_url.set_password(url_input(password.units()));
+                parsed_url.set_password(password.units());
             }
         }
 
@@ -1562,15 +1544,11 @@ impl XMLHttpRequest {
             // NB: See process_response().
 
             // 10. Set this’s fetch controller to the result of fetching req with processRequestBodyChunkLength set to processRequestBodyChunkLength, processRequestEndOfBody set to processRequestEndOfBody, and processResponse set to processResponse.
-            // SAFETY: The settings object, the host defined data, the request and this are live, and LibWeb returns a live
-            //         fetch controller.
+            give_request_origin_of_wrapper_world(vm, &request, associated_realm);
+            // SAFETY: The settings object, the request and this are live, and LibWeb returns a live fetch controller.
             let fetch_controller = unsafe {
                 CppFetchController::from_raw(web_xhr_fetch(
                     settings_object_of_realm(vm, associated_realm).as_ptr(),
-                    associated_realm
-                        .host_defined()
-                        .expect("a realm of LibWeb has host defined data")
-                        .as_ptr(),
                     request.as_ptr(),
                     cell_into_abi(*this),
                     core::ptr::null_mut(),
@@ -1602,15 +1580,12 @@ impl XMLHttpRequest {
             // NB: See process_response_consume_body().
 
             // 3. Set this’s fetch controller to the result of fetching req with processResponseConsumeBody set to processResponseConsumeBody and useParallelQueue set to true.
-            // SAFETY: The settings object, the host defined data, the request, this and the flags are live, and LibWeb
-            //         returns a live fetch controller.
+            give_request_origin_of_wrapper_world(vm, &request, associated_realm);
+            // SAFETY: The settings object, the request, this and the flags are live, and LibWeb returns a live fetch
+            //         controller.
             let fetch_controller = unsafe {
                 CppFetchController::from_raw(web_xhr_fetch(
                     settings_object_of_realm(vm, associated_realm).as_ptr(),
-                    associated_realm
-                        .host_defined()
-                        .expect("a realm of LibWeb has host defined data")
-                        .as_ptr(),
                     request.as_ptr(),
                     cell_into_abi(*this),
                     sync_send.as_ptr().cast(),

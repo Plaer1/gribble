@@ -9,7 +9,11 @@ use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::DisplayListResourceId;
 use crate::painting::force_dark::{ForceDarkSettings, NativeAppearanceTheme};
 use crate::painting::host::{FfiLayerImageList, FfiVectorImageRenderRequest};
+use crate::painting::record::publish::VectorImagesAtNewSizes;
+use crate::painting::vector_image_cache::{FfiVectorImageKey, VectorImage};
+use crate::painting::vector_image_records::VectorImageRecords;
 use libgfx_rust::{AffineTransform, FloatRect, FloatSize, IntSize};
+use std::sync::Arc;
 
 pub(crate) const VECTOR_IMAGE_PLACEHOLDER_TAG: u64 = 1 << 63;
 
@@ -42,15 +46,15 @@ impl VectorImageSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VectorImageRenderRequest {
     pub source: VectorImageSource,
     css_width_raw: i32,
     css_height_raw: i32,
     raster_scale_bits: u32,
-    /// What the SVG image shows, which the host renders it from: a request with the same identity, size, scale, color
-    /// scheme and force-dark settings renders the same display list.
-    content_identity: u64,
+    /// What the SVG image shows, which the host renders it from: a request with the same image, size, scale and
+    /// color scheme renders the same display list.
+    image: Arc<VectorImage>,
     /// The color scheme the host renders the SVG image in.
     color_scheme: u8,
     /// The force-dark settings of the page that draws the image, which the host renders the image's content with.
@@ -66,7 +70,7 @@ impl VectorImageRenderRequest {
         css_width: CssPixels,
         css_height: CssPixels,
         raster_scale: f32,
-        content_identity: u64,
+        image: Arc<VectorImage>,
         color_scheme: u8,
         force_dark: Option<ForceDarkSettings>,
     ) -> Self {
@@ -76,13 +80,34 @@ impl VectorImageRenderRequest {
             css_width_raw: css_width.raw_value(),
             css_height_raw: css_height.raw_value(),
             raster_scale_bits: raster_scale.to_bits(),
-            content_identity,
+            image,
             color_scheme,
             force_dark_enabled: force_dark.is_some(),
             force_dark_foreground_threshold: force_dark_settings.foreground_brightness_threshold,
-            force_dark_background_threshold: force_dark_settings.background_brightness_threshold,
+            force_dark_background_threshold: force_dark_settings.background_brightness_threshold.unwrap_or(-1),
             appearance_theme: force_dark_settings.appearance_theme,
         }
+    }
+
+    /// The records the image is rendered as for the request, if that takes no host. Only the host classifies an image for
+    /// force dark, each time a recording draws it.
+    pub(crate) fn rendering_beside_host(
+        &self,
+        at_new_sizes: VectorImagesAtNewSizes,
+    ) -> Option<Arc<VectorImageRecords>> {
+        if self.force_dark_enabled {
+            return None;
+        }
+        let key = FfiVectorImageKey {
+            css_width: CssPixels::from_raw(self.css_width_raw),
+            css_height: CssPixels::from_raw(self.css_height_raw),
+            raster_scale: self.raster_scale(),
+            color_scheme: self.color_scheme,
+            force_dark_foreground_threshold: self.force_dark_foreground_threshold,
+            force_dark_background_threshold: self.force_dark_background_threshold,
+            ..Default::default()
+        };
+        self.image.rendering_beside_host(&key, at_new_sizes)
     }
 
     pub(crate) fn raster_scale(&self) -> f32 {
@@ -91,7 +116,7 @@ impl VectorImageRenderRequest {
 
     /// The request as the host reads it, which finds the image data of a layer's image among the style images of
     /// `host_tables`.
-    pub(crate) fn to_ffi(self, host_tables: Option<&crate::layout::HostTables>) -> FfiVectorImageRenderRequest {
+    pub(crate) fn to_ffi(&self, host_tables: Option<&crate::layout::HostTables>) -> FfiVectorImageRenderRequest {
         let appearance_theme = self.appearance_theme.unwrap_or_default();
         let (owner, is_replaced_content, layer_image_data) = match self.source {
             VectorImageSource::Layer {

@@ -10,12 +10,17 @@
 //! with a core hands the core to the functions here. C++ visits what the opaque OpaqueCxx slots of the prefixes hold.
 //!
 //! Tracing runs on the threads of the collector while the main thread is stopped, so it only reads.
+//!
+//! Each field also says whether it records the stores into it (see Trace::edge_stores()), which lets minor collections
+//! skip the old nodes of a class whose fields all do. A field that owns memory outside the heap dirties its own card, as
+//! it is in the cell, whenever something there changes.
 
 use core::ffi::c_void;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use libgc_api::capi::GCVisitor;
+use libgc_api::visitor::EdgeStores;
 use libgc_api::{Trace, Visitor};
 
 use super::node::heap_region_base;
@@ -54,6 +59,11 @@ macro_rules! member_fields {
                 fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
                     visitor.visit_member(self);
                 }
+
+                fn edge_stores() -> libgc_api::visitor::EdgeStores {
+                    // SAFETY: Everything that stores into such a field does so through store_member().
+                    unsafe { libgc_api::visitor::EdgeStores::assume_recorded() }
+                }
             }
         )*
     };
@@ -67,12 +77,31 @@ macro_rules! fields_without_cells {
             unsafe impl libgc_api::Trace for $type {
                 #[inline(always)]
                 fn trace(&self, _: &mut libgc_api::Visitor<'_>) {}
+
+                fn edge_stores() -> libgc_api::visitor::EdgeStores {
+                    // SAFETY: The field holds no cells.
+                    unsafe { libgc_api::visitor::EdgeStores::assume_no_edges() }
+                }
             }
         )*
     };
 }
 
-pub(super) use fields_without_cells;
+/// Lets minor collections skip the old cells of `allocator`, whose stores are `edge_stores`, while their cards are
+/// clean, if all of them are recorded.
+///
+/// # Safety
+///
+/// No heap may have allocated from the allocator yet. Every change to the external memory size of its cells must dirty
+/// a card of the cell.
+pub(super) unsafe fn configure_write_barriers(allocator: &libgc_api::cell::Allocator, edge_stores: EdgeStores) {
+    if edge_stores.are_recorded() {
+        // SAFETY: The allocator is live, and the rest is guaranteed by the caller.
+        unsafe { libgc_api::capi::gc_allocator_set_has_write_barriers(allocator.as_raw(), 0) };
+    }
+}
+
+pub(crate) use fields_without_cells;
 pub(super) use member_fields;
 
 /// A field that holds a GC-allocated wrappable that is no node, such as a DOMTokenList, or null, laid out as C++'s
@@ -106,6 +135,64 @@ impl WrappableMember {
     pub(crate) fn set(&self, cell: NonNull<c_void>) {
         let compressed = libgc_api::member::compress(heap_region_base(), cell.as_ptr().expose_provenance());
         libgc_api::member::store_member(&self.0, compressed);
+    }
+
+    /// The object that the field holds, if any.
+    ///
+    /// # Safety
+    ///
+    /// The field must be one that a live cell traces, and hold only what an [`InterfaceObjectRef`] did.
+    #[inline(always)]
+    pub(crate) unsafe fn interface_object(&self) -> Option<InterfaceObjectRef> {
+        // SAFETY: The cell keeps the object alive, and the caller guarantees that it is one.
+        self.get().map(|cell| unsafe { InterfaceObjectRef::from_cell(cell) })
+    }
+}
+
+/// Laid out as C++'s GC::Member<GC::ForeignCell>.
+#[repr(transparent)]
+pub struct ForeignCellMember(core::cell::Cell<u32>);
+
+member_fields!(ForeignCellMember);
+
+impl ForeignCellMember {
+    #[inline(always)]
+    pub(super) const fn null() -> Self {
+        Self(core::cell::Cell::new(0))
+    }
+
+    /// The cell the field holds, if any.
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<NonNull<c_void>> {
+        member_cell_address(self.0.get())
+    }
+
+    /// Stores the cell that starts at `cell`, as GC::Member's assignment does, through the write barrier hook.
+    pub(crate) fn set(&self, cell: NonNull<c_void>) {
+        let compressed = libgc_api::member::compress(heap_region_base(), cell.as_ptr().expose_provenance());
+        libgc_api::member::store_member(&self.0, compressed);
+    }
+}
+
+/// An object of an interface that the Rust bindings implement, such as a File, which this crate cannot name. It is held
+/// on the stack, which keeps it alive. The bindings check which interface it is of as they read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct InterfaceObjectRef(NonNull<c_void>);
+
+impl InterfaceObjectRef {
+    /// # Safety
+    ///
+    /// `cell` must be the start of the cell of a live object of an interface that the Rust bindings implement.
+    #[inline(always)]
+    pub unsafe fn from_cell(cell: NonNull<c_void>) -> Self {
+        Self(cell)
+    }
+
+    /// The start of the cell of the live object.
+    #[inline(always)]
+    pub fn cell(self) -> NonNull<c_void> {
+        self.0
     }
 }
 

@@ -94,7 +94,7 @@ TEST_CASE(mouse_settings_mirror_forwards_candidate_and_notifies_observer)
     updated.radial.entries[0].command = "COMMAND_FROM_FUTURE"_string;
     size_t persist_count = 0;
     JsonValue submitted;
-    settings.on_persist = [&](JsonValue const& candidate) { ++persist_count; submitted = candidate; };
+    settings.on_persist = [&] { ++persist_count; submitted = settings.serialize_json(); };
     struct Observer final : WebView::SettingsObserver {
         explicit Observer(WebView::Settings& settings) : SettingsObserver(settings) { }
         virtual void mouse_settings_changed() override { ++change_count; }
@@ -120,7 +120,7 @@ TEST_CASE(mouse_settings_write_failure_keeps_previous_state_and_sends_no_observe
     auto updated = settings.mouse_settings();
     updated.mode = Web::Interaction::MouseInteractionMode::Native;
     size_t persist_count = 0;
-    settings.on_persist = [&](JsonValue const&) { ++persist_count; };
+    settings.on_persist = [&] { ++persist_count; };
     struct Observer final : WebView::SettingsObserver {
         explicit Observer(WebView::Settings& settings) : SettingsObserver(settings) { }
         virtual void mouse_settings_changed() override { ++change_count; }

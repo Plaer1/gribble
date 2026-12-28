@@ -34,8 +34,13 @@ public:
     NonnullRefPtr<Core::Promise<CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
     NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
     NonnullRefPtr<Core::Promise<Vector<CacheAccessBucket>>> retrieve_cache_access_profile(AK::Duration granularity);
+
+    enum class BodyOnly : u8 {
+        No,
+        Yes,
+    };
     // Resolves once RequestServer has handled the designation.
-    NonnullRefPtr<Core::Promise<Empty>> designate_request_adopter(RequestTransferLeaseKey, int adopter_client_id);
+    NonnullRefPtr<Core::Promise<Empty>> designate_request_adopter(RequestTransferLeaseKey, int adopter_client_id, BodyOnly = BodyOnly::No);
     struct ResponseBodyPrefix {
         Optional<ByteBuffer> bytes;
         Optional<RequestTimingInfo> timing_info;
@@ -58,8 +63,7 @@ public:
     Function<Optional<Authorization>(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, Optional<u64> entry_id)> on_retrieve_authorization;
     Function<Optional<u64>(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, ByteString const& realm)> on_look_up_authentication_entry;
     Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, ByteString const& realm, u64 entry_id)> on_reject_authentication_entry;
-    Function<void(int client_id, u64 prompt_id, u64 page_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_complete)> on_prompt_for_credentials;
-    Function<void(int client_id, u64 prompt_id)> on_close_prompt_for_credentials;
+    Function<void(int client_id, u64 page_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, ByteString const& realm, IPC::Reply<Optional<u64>>)> on_prompt_for_credentials;
     Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, ByteString const& realm)> on_store_url_credentials;
     Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Vector<HTTP::Cookie::ParsedCookie> const&, Optional<HTTP::HSTS::ParsedHSTSPolicy> const&)> on_store_response_cookies_and_hsts_policy;
     Function<void()> on_request_server_died;
@@ -86,8 +90,7 @@ private:
     virtual void retrieve_http_cookie(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id, IPC::Reply<String, Optional<ByteString>, Optional<u64>> reply) override;
     virtual void look_up_known_hsts_host(int client_id, String host, IPC::Reply<bool> reply) override;
     virtual void look_up_authentication_entry(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm, IPC::Reply<Optional<u64>> reply) override;
-    virtual void prompt_for_credentials(int client_id, u64 prompt_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm, IPC::Reply<Optional<u64>> reply) override;
-    virtual void close_prompt_for_credentials(int client_id, u64 prompt_id) override;
+    virtual void prompt_for_credentials(int client_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm, IPC::Reply<Optional<u64>> reply) override;
     virtual void store_url_credentials(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) override;
     virtual void web_request_will_start(int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<Vector<ByteString>> request_body_form_data, Optional<ByteBuffer> request_body_bytes, u64 request_body_size, Optional<ByteString> request_body_error, IPC::Reply<WebRequestDecision> reply) override;
     virtual void web_request_will_send_headers(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> request_headers, IPC::Reply<WebRequestDecision> reply) override;

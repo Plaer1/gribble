@@ -14,6 +14,7 @@
 #include <LibCore/System.h>
 #include <LibCore/TCPServer.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/Request.h>
@@ -59,6 +60,8 @@ public:
         browser_options.headless_mode = WebView::HeadlessMode::Test;
         browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
         web_content_options.is_test_mode = WebView::IsTestMode::No;
+        // Test results must not depend on the machine's GPU, which only test mode sees to by itself.
+        web_content_options.force_cpu_painting = WebView::ForceCPUPainting::Yes;
     }
 };
 
@@ -183,8 +186,8 @@ Web::HTML::NavigationPopulationRequest population_request_for(WebView::HeadlessW
 NonnullRefPtr<Requests::RequestClient> connect_client(WebView::HeadlessWebView& view, Optional<Utf16String> top_level_site = {})
 {
     auto& stub = static_cast<WebContentClientStub&>(view.page().client());
-    auto handle = stub.did_lose_request_server_connection(move(top_level_site)).take_handle();
-    return make_ref_counted<Requests::RequestClient>(MUST(handle->create_transport()));
+    auto response = stub.did_lose_request_server_connection(move(top_level_site));
+    return MUST(response.end()->connect<Requests::RequestClient>(response.client_id()));
 }
 
 NonnullRefPtr<WebView::PartitionedRequestServerClient> connect_navigation_client(Optional<Utf16String> top_level_site = {})
@@ -266,7 +269,9 @@ public:
         report(result);
         m_loader->did_finish_navigation_params_creation(move(result), {});
 
-        if (!m_loader->acquire_response_body_fetched_through(client, m_fetch, HTTP::Cookie::SameSiteContext::same_site()))
+        auto navigation_request = Web::Fetch::Infrastructure::Request::create();
+        navigation_request->set_url(m_url);
+        if (!m_loader->acquire_response_body_fetched_through(client, m_fetch, navigation_request))
             return false;
 
         m_view.traversable().navigation_with_id(m_navigation_id)->state = WebView::CanonicalNavigation::Populating { *m_loader };

@@ -30,7 +30,7 @@ use crate::block::{
     CARD_SIZE, CARDS_PER_BLOCK, CELL_BITMAP_WORDS, MIN_CELL_SIZE, descriptor_table, rust_gc_card_table,
 };
 use crate::block_pool::{self, BlockPool};
-use crate::identity_hash::{forget_identity_hash, has_cells_moved_since_hashed, has_moved_since_hashed};
+use crate::identity_hash::{forget_identity_hash, has_moved_since_hashed};
 use crate::rust_panic::abort_on_panic;
 use crate::sanitizer;
 
@@ -65,8 +65,8 @@ impl LocalFreeCells {
 /// Fills in the header of a block that is about to hold cells.
 pub type InitializeBlock = unsafe extern "C" fn(context: *mut c_void, block: *mut c_void);
 
-/// Frees a cell's slot: runs its destructor first if `destroy` is set, and marks it dead.
-pub type FreeCell = unsafe extern "C" fn(context: *mut c_void, cell: *mut c_void, destroy: bool);
+/// Runs the destructor of a cell.
+type DestroyCell = unsafe extern "C" fn(cell: *mut c_void);
 
 /// What an allocator needs to know about its heap and its type of cell.
 #[repr(C)]
@@ -94,7 +94,8 @@ pub struct AllocatorConfig {
     /// What the callbacks get, which is C++'s `CellAllocator`.
     pub context: *mut c_void,
     pub initialize_block: InitializeBlock,
-    pub free_cell: FreeCell,
+    /// The heap's count of the sweeps that are running destructors, during which it starts no collection.
+    pub block_sweeps_in_progress: *mut usize,
 }
 
 /// What sweeping blocks did, which the sweeps add to what the caller passes in.
@@ -111,8 +112,8 @@ pub struct SweepStats {
 
 pub struct Allocator {
     config: AllocatorConfig,
-    /// Whether the cells have a destructor that freeing them must run.
-    destroys_cells: bool,
+    /// The destructor that freeing a cell must run, if the cells have one.
+    destroy_cell: Option<DestroyCell>,
     cell_count: usize,
     first_cell_index: usize,
     cell_index_magic: u32,
@@ -174,21 +175,43 @@ impl RememberedCells {
 /// Where C++ `CellTypeInfo` keeps its destroy function, which CellAllocator.cpp asserts.
 const TYPE_INFO_DESTROY_OFFSET: usize = 32;
 
-/// Whether the cells of the type that `type_info` describes have a destructor. Without type info, as in the tests, they
-/// are taken to have one.
-fn type_info_destroys_cells(type_info: *const c_void) -> bool {
-    if type_info.is_null() {
-        return true;
-    }
+/// Where C++ `Cell` keeps its state and the values it has, which CAPI.cpp asserts.
+pub const CELL_STATE_OFFSET: usize = 9;
+pub const CELL_STATE_LIVE: u8 = 0;
+pub const CELL_STATE_DEAD: u8 = 1;
+
+/// The destructor of the cells of the type that `type_info` describes, if they have one.
+fn destructor_of_type(type_info: *const c_void) -> Option<DestroyCell> {
     // SAFETY: A type info outlives the allocators of its type, and has a function pointer or null at this offset.
     unsafe {
-        !type_info
+        type_info
             .cast::<u8>()
             .add(TYPE_INFO_DESTROY_OFFSET)
-            .cast::<*const c_void>()
+            .cast::<Option<DestroyCell>>()
             .read()
-            .is_null()
     }
+}
+
+/// Runs `destroy_cell`, if any, on the cell at `cell`, which must be live, and marks it dead.
+///
+/// # Safety
+///
+/// `cell` must be an allocated cell of `cell_size` bytes that nothing uses any more, and `destroy_cell` the destructor of
+/// its type, or None if the cell moved or its type has none.
+unsafe fn free_cell(cell: usize, cell_size: usize, destroy_cell: Option<DestroyCell>) {
+    // NB: Cells are in the heap region, whose provenance rust_gc_heap_region_init() exposed.
+    let state = core::ptr::with_exposed_provenance_mut::<u8>(cell + CELL_STATE_OFFSET);
+    // SAFETY: The caller passes an allocated cell, whose header has the state byte, and the destructor of its type.
+    unsafe {
+        // NB: Check this before the destructor runs, so that no cell is ever destroyed twice.
+        assert_eq!(state.read(), CELL_STATE_LIVE, "a cell dies once");
+        if let Some(destroy_cell) = destroy_cell {
+            destroy_cell(core::ptr::with_exposed_provenance_mut(cell));
+        }
+        state.write(CELL_STATE_DEAD);
+    }
+    // NB: The header of a free cell, where its state is, stays accessible.
+    sanitizer::poison(cell + MIN_CELL_SIZE, cell_size - MIN_CELL_SIZE);
 }
 
 /// Takes the dirty cards in address order. Most blocks of the old generation have had no stores at all.
@@ -234,7 +257,7 @@ impl Allocator {
             // NB: A large cell is the only cell of its first block, and its index there is 0: a magic of 0 gives every
             //     address in the block that index.
             return Allocator {
-                destroys_cells: type_info_destroys_cells(config.type_info),
+                destroy_cell: destructor_of_type(config.type_info),
                 first_cell_index: 0,
                 cell_count: 1,
                 cell_index_magic: 0,
@@ -246,7 +269,7 @@ impl Allocator {
         let cell_count = (BLOCK_SIZE - config.cells_offset as usize) / cell_size;
         let cell_index_magic = (1u64 << 32).div_ceil(cell_size as u64);
         Allocator {
-            destroys_cells: type_info_destroys_cells(config.type_info),
+            destroy_cell: destructor_of_type(config.type_info),
             first_cell_index: config.cells_offset as usize / cell_size,
             cell_count,
             cell_index_magic: cell_index_magic as u32,
@@ -330,6 +353,7 @@ impl Allocator {
             (*descriptor).cache_external_memory_size = self.config.cache_external_memory_size;
             (*descriptor).movable = self.config.movable;
             (*descriptor).kept_by_pins = false;
+            (*descriptor).received_hashed_cells = false;
             (*descriptor).cell_count = self.cell_count as u16;
             (*descriptor).first_cell_index = u8::try_from(self.first_cell_index).unwrap();
             (*descriptor).pending_sweep = false;
@@ -779,6 +803,11 @@ impl Allocator {
         (start, end)
     }
 
+    /// The card that a cell starts on, which the total of external memory that it is part of belongs to.
+    fn card_of_cell(&self, index: usize) -> usize {
+        self.cell_address(0, index) / CARD_SIZE
+    }
+
     /// Saves the old cells that might reach young cells. Nothing is marked yet, so the marks still identify exactly
     /// the old generation. Returns the bytes already counted by an earlier collection.
     pub(crate) fn remember_cells<const VERIFY: bool>(
@@ -814,19 +843,34 @@ impl Allocator {
             }
 
             if self.config.cache_external_memory_size {
-                // NB: A clean block keeps the total from the previous collection. New cells in the block
-                //     add to it as they are marked. If a cell changed its external memory we do not know
-                //     the old amount, so recompute the total for the whole block.
-                let cards = self.cards(block);
-                if cards.iter().all(|&card| card == 0) {
-                    bytes.external = bytes
-                        .external
-                        .saturating_add(descriptor.external_bytes().load(Ordering::Relaxed));
-                } else {
-                    cards.fill(0);
-                    descriptor.external_bytes().store(0, Ordering::Relaxed);
-                    let (begin, end) = self.cells();
-                    visit(begin, end);
+                // NB: Each card keeps the total of the cells that start on it from the previous collection. New
+                //     cells add to it as they are marked. If a cell changed its external memory we do not know
+                //     the old amount, so recompute the totals of the cards that the cells on a dirty card start on.
+                let totals = descriptor.external_bytes();
+                let mut visited_until = 0;
+                for_each_dirty_card(self.cards(block), |card| {
+                    let (begin, end) = self.cells_on_card(card);
+                    if begin >= end {
+                        return;
+                    }
+                    // Only the first cell can start on an earlier card, which others may start on as well.
+                    let first_card = self.card_of_cell(begin);
+                    totals[first_card].store(0, Ordering::Relaxed);
+                    if first_card != card && !self.config.large {
+                        totals[card].store(0, Ordering::Relaxed);
+                    }
+                    let mut begin = begin;
+                    while begin > self.first_cell_index && self.card_of_cell(begin - 1) == first_card {
+                        begin -= 1;
+                    }
+                    let begin = begin.max(visited_until);
+                    if begin < end {
+                        visit(begin, end);
+                        visited_until = end;
+                    }
+                });
+                for total in totals {
+                    bytes.external = bytes.external.saturating_add(total.load(Ordering::Relaxed));
                 }
                 continue;
             }
@@ -974,44 +1018,37 @@ impl Allocator {
             let descriptor = unsafe { &*descriptor };
             descriptor.allocated[word] & !descriptor.mark_word(word).load(Ordering::Relaxed)
         };
-        if self.frees_without_touching_cells() {
-            // OPTIMIZATION: Cells without a destructor need nothing done but their allocated bits cleared, so the sweep
-            //               never reads the cells that died, whose cache misses were most of its time.
-            for word in 0..words {
-                let dead = dead_cells(word);
-                if dead == 0 {
-                    continue;
-                }
-                kept_cell_died |= kept.as_ref().is_some_and(|kept| kept[word] & dead != 0);
-                // SAFETY: Only this thread writes the allocated bits of its block.
-                unsafe { (*descriptor).allocated[word] &= !dead };
-                stats.collected_cells += dead.count_ones() as usize;
+        // OPTIMIZATION: Cells without a destructor need nothing done but their allocated bits cleared, so the sweep never
+        //               reads the cells that died, whose cache misses were most of its time.
+        let touches_cells = !self.frees_without_touching_cells(block);
+        if touches_cells {
+            // SAFETY: The count belongs to the heap of the allocator, which only this thread uses.
+            unsafe { *self.config.block_sweeps_in_progress += 1 };
+        }
+        for word in 0..words {
+            let dead = dead_cells(word);
+            if dead == 0 {
+                continue;
             }
-        } else {
-            for word in 0..words {
-                loop {
-                    // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
-                    let dead = dead_cells(word);
-                    if dead == 0 {
-                        break;
-                    }
-                    let index = word * 64 + dead.trailing_zeros() as usize;
-                    kept_cell_died |= kept.as_ref().is_some_and(|kept| bitmap::get(kept, index));
-                    let cell = self.cell_address(block, index);
-                    // SAFETY: The cell is allocated.
-                    let moved_since_hashed = unsafe { has_moved_since_hashed(cell) };
-                    // NB: The cell stays allocated while its destructor runs, so nothing that it allocates takes its slot.
+            kept_cell_died |= kept.as_ref().is_some_and(|kept| kept[word] & dead != 0);
+            if touches_cells {
+                let mut remaining = dead;
+                while remaining != 0 {
+                    let index = word * 64 + remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
                     // SAFETY: The cell is allocated and nothing marked it, so nothing reaches it any more.
-                    unsafe { (self.config.free_cell)(self.config.context, cell as *mut c_void, true) };
-                    if moved_since_hashed {
-                        // SAFETY: The cell is one of the heap's, and moved since it was hashed.
-                        unsafe { forget_identity_hash(self.config.heap, cell) };
-                    }
-                    // SAFETY: As above. The destructor has returned and the cell is still allocated.
-                    unsafe { bitmap::clear(&mut (*descriptor).allocated, index) };
-                    stats.collected_cells += 1;
+                    unsafe { self.free_dead_cell(self.cell_address(block, index)) };
                 }
             }
+            // NB: The cells stay allocated while their destructors run. Those may allocate, but nothing takes cells of
+            //     this block before its sweep is over.
+            // SAFETY: Only this thread writes the allocated bits of its block.
+            unsafe { (*descriptor).allocated[word] &= !dead };
+            stats.collected_cells += dead.count_ones() as usize;
+        }
+        if touches_cells {
+            // SAFETY: As above.
+            unsafe { *self.config.block_sweeps_in_progress -= 1 };
         }
         stats.collected_bytes += (stats.collected_cells - collected_before) * cell_size;
         if kept_cell_died {
@@ -1031,13 +1068,29 @@ impl Allocator {
         }
     }
 
-    /// Whether sweeping can free dead cells by clearing their allocated bits alone: they have no destructor to run, no
-    /// cell of the heap has a side table entry to drop, and no sanitizer wants freed cells poisoned.
-    fn frees_without_touching_cells(&self) -> bool {
-        // SAFETY: An allocator whose cells have no destructor belongs to a live LibGC heap, used on this thread.
+    /// Destroys the cell at `cell` and drops its entry in the side table of moved cells.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must be an allocated cell of this allocator that nothing reaches any more.
+    unsafe fn free_dead_cell(&self, cell: usize) {
+        // SAFETY: Guaranteed by the caller.
+        let moved_since_hashed = unsafe { has_moved_since_hashed(cell) };
+        // SAFETY: Guaranteed by the caller.
+        unsafe { free_cell(cell, self.config.cell_size as usize, self.destroy_cell) };
+        if moved_since_hashed {
+            // SAFETY: The cell is one of the heap's, and moved since it was hashed.
+            unsafe { forget_identity_hash(self.config.heap, cell) };
+        }
+    }
+
+    /// Whether sweeping can free the dead cells of `block` by clearing their allocated bits alone: they have no
+    /// destructor to run, none of them has a side table entry to drop, and no sanitizer wants freed cells poisoned.
+    fn frees_without_touching_cells(&self, block: usize) -> bool {
+        // SAFETY: As in make_usable().
         !cfg!(feature = "address-sanitizer")
-            && !self.destroys_cells
-            && !unsafe { has_cells_moved_since_hashed(self.config.heap) }
+            && self.destroy_cell.is_none()
+            && !unsafe { (*self.descriptor(block)).received_hashed_cells }
     }
 
     fn forget_cells_kept_by_pins(&self, block: usize) {
@@ -1081,7 +1134,7 @@ impl Allocator {
                 Some(block) => {
                     // NB: The next minor collection must recount external memory in both blocks of a move.
                     if self.config.cache_external_memory_size {
-                        self.cards(block)[0] = 1;
+                        self.cards(block).fill(1);
                     }
                     return self.take_one(block);
                 }
@@ -1096,7 +1149,7 @@ impl Allocator {
     /// Frees the old slots without destroying their cells, since their copies live on.
     fn release_moved_cells(&self, block: usize) {
         // SAFETY: This thread owns the evacuated block. Copy the moving bits before clearing
-        //         any marks or allocated bits and before calling back into C++.
+        //         any marks or allocated bits.
         let descriptor = unsafe { &*self.descriptor(block) };
         let evacuation = descriptor.evacuation().expect("the block is evacuated");
         let (moving, _) = evacuation.moving_cells(descriptor);
@@ -1114,14 +1167,14 @@ impl Allocator {
                 let cell = self.cell_address(block, word * 64 + bits.trailing_zeros() as usize);
                 bits &= bits - 1;
                 // SAFETY: The cell moved, so nothing uses its old slot.
-                unsafe { (self.config.free_cell)(self.config.context, cell as *mut c_void, false) };
+                unsafe { free_cell(cell, self.config.cell_size as usize, None) };
             }
             // NB: The destinations keep their marks. The old slots can hold young cells after the sweep.
             self.allocated(block)[word] &= !moved;
             self.mark_word(block, word).fetch_and(!moved, Ordering::Relaxed);
         }
         if self.config.cache_external_memory_size {
-            self.cards(block)[0] = 1;
+            self.cards(block).fill(1);
         }
     }
 }
@@ -1352,6 +1405,7 @@ pub unsafe extern "C" fn rust_gc_allocator_keep_cells_pinned(allocator: *const A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block::descriptor_for;
     use crate::block_pool::CHUNK_SIZE;
     use crate::evacuation::{Evacuation, PinReason};
     use core::cell::UnsafeCell;
@@ -1380,7 +1434,8 @@ mod tests {
         allocator: *mut Allocator,
         /// The allocator writes to these through the pointer in its config, so they are in an UnsafeCell.
         local: Box<UnsafeCell<LocalFreeCells>>,
-        freed: RefCell<Vec<(usize, bool)>>,
+        block_sweeps_in_progress: UnsafeCell<usize>,
+        destroyed: RefCell<Vec<usize>>,
         /// How many cells the destructor of the next cells to die allocates.
         allocations_in_destructor: core::cell::Cell<usize>,
         pool: *const BlockPool,
@@ -1388,16 +1443,26 @@ mod tests {
 
     unsafe extern "C" fn initialize_block(_: *mut c_void, _: *mut c_void) {}
 
-    unsafe extern "C" fn free_cell(context: *mut c_void, cell: *mut c_void, destroy: bool) {
-        // SAFETY: The tests pass their heap as the context.
-        let heap = unsafe { &*(context as *const TestHeap) };
-        heap.freed.borrow_mut().push((cell as usize, destroy));
-        if destroy {
-            for _ in 0..heap.allocations_in_destructor.replace(0) {
-                heap.allocate();
-            }
+    unsafe extern "C" fn destroy_cell(cell: *mut c_void) {
+        // SAFETY: The cell is in a block of a test heap, which the descriptor of the block points to.
+        let heap = unsafe { &*descriptor_for(region_base(), cell.addr()).heap().cast::<TestHeap>() };
+        heap.destroyed.borrow_mut().push(cell.addr());
+        for _ in 0..heap.allocations_in_destructor.replace(0) {
+            heap.allocate();
         }
     }
+
+    /// The part of a `CellTypeInfo` that allocators read.
+    #[repr(C)]
+    struct TestTypeInfo {
+        before_destroy: [usize; TYPE_INFO_DESTROY_OFFSET / size_of::<usize>()],
+        destroy: DestroyCell,
+    }
+
+    static TYPE_INFO: TestTypeInfo = TestTypeInfo {
+        before_destroy: [0; _],
+        destroy: destroy_cell,
+    };
 
     impl TestHeap {
         fn new(cell_size: u32) -> Box<TestHeap> {
@@ -1417,14 +1482,15 @@ mod tests {
                     end: 0,
                     stride: cell_size as usize,
                 })),
-                freed: RefCell::new(Vec::new()),
+                block_sweeps_in_progress: UnsafeCell::new(0),
+                destroyed: RefCell::new(Vec::new()),
                 allocations_in_destructor: core::cell::Cell::new(0),
                 pool: block_pool::rust_gc_block_pool_create(),
             });
             let config = AllocatorConfig {
                 heap_region_base: base,
                 heap: &raw mut *heap as *mut c_void,
-                type_info: core::ptr::null(),
+                type_info: (&raw const TYPE_INFO).cast(),
                 pool: heap.pool,
                 local: heap.local.get(),
                 cells_offset: 64,
@@ -1437,7 +1503,7 @@ mod tests {
                 large,
                 context: &raw mut *heap as *mut c_void,
                 initialize_block,
-                free_cell,
+                block_sweeps_in_progress: heap.block_sweeps_in_progress.get(),
             };
             // SAFETY: The config describes this heap, which outlives the allocator.
             heap.allocator = unsafe { rust_gc_allocator_create(&config) };
@@ -1457,15 +1523,22 @@ mod tests {
 
         /// Allocates as the inline fast path does, falling back to the allocator.
         fn allocate(&self) -> usize {
-            {
-                // SAFETY: Only this thread uses the local free cells, and the allocator does not run while this
-                //         reference lives.
-                let local = unsafe { &mut *self.local.get() };
-                if let Some(cell) = local.take() {
-                    return cell;
-                }
-            }
-            self.allocator().allocate(true, false, &mut SweepStats::default())
+            // SAFETY: Only this thread uses the local free cells, and the allocator does not run while this
+            //         reference lives.
+            let local_cell = unsafe { &mut *self.local.get() }.take();
+            let cell = local_cell.unwrap_or_else(|| self.allocator().allocate(true, false, &mut SweepStats::default()));
+            Self::construct(cell)
+        }
+
+        fn allocate_large(&self, size: usize) -> usize {
+            Self::construct(self.allocator().allocate_large(size))
+        }
+
+        /// Writes the part of a cell's header that the allocator reads.
+        fn construct(cell: usize) -> usize {
+            // SAFETY: The cell was just handed out, and every cell has room for the header.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u8>(cell + CELL_STATE_OFFSET).write(CELL_STATE_LIVE) };
+            cell
         }
 
         fn mark(&self, cell: usize) {
@@ -1524,7 +1597,7 @@ mod tests {
         assert_eq!(heap.collect(&[last]).collected_cells, count - 1);
         assert_eq!(heap.allocated_count(), 1);
         assert_eq!(heap.collect(&[]).collected_cells, 1);
-        assert_eq!(heap.freed.borrow().last(), Some(&(last, true)));
+        assert_eq!(heap.destroyed.borrow().last(), Some(&last));
     }
 
     #[test]
@@ -1541,7 +1614,7 @@ mod tests {
         assert!(allocator.sweep_next_block(true, &mut stats));
         assert!(!allocator.sweep_next_block(true, &mut stats));
         assert_eq!(stats.freed_blocks, 1);
-        assert_eq!(heap.freed.borrow().as_slice(), &[(young, true)]);
+        assert_eq!(heap.destroyed.borrow().as_slice(), &[young]);
         assert_eq!(heap.allocated_count(), old.len());
         assert_eq!(heap.collect(&[]).collected_cells, old.len());
     }
@@ -1580,11 +1653,55 @@ mod tests {
     }
 
     #[test]
+    fn dirty_cards_recount_external_memory_of_the_cells_that_share_a_total() {
+        for size in [16, 24, 40, 128, 512, 800, 8192] {
+            let heap = TestHeap::new(size);
+            // SAFETY: The test is the only user of the allocator and has not allocated anything yet.
+            unsafe {
+                (*heap.allocator).config.has_write_barriers = true;
+                (*heap.allocator).config.cache_external_memory_size = true;
+            }
+            let allocator = heap.allocator();
+            let cells: Vec<_> = (0..allocator.cell_count).map(|_| heap.allocate()).collect();
+            heap.collect(&cells);
+            let block = cells[0] & !(BLOCK_SIZE - 1);
+            // SAFETY: The test is the only user of the allocator.
+            let totals = unsafe { &*allocator.descriptor(block) }.external_bytes();
+            // Stands in for the marker, which adds up the cells it visits.
+            let count = |cell: usize| totals[(cell - block) / CARD_SIZE].fetch_add(1, Ordering::Relaxed);
+            for &cell in &cells {
+                count(cell);
+            }
+            for card in 0..CARDS_PER_BLOCK {
+                // Two dirty cards in a row must not count the cells they share twice.
+                let dirty = card..(card + 2).min(CARDS_PER_BLOCK);
+                allocator.cards(block)[dirty.clone()].fill(1);
+                let mut remembered = Vec::new();
+                let bytes = allocator.remember_cells::<false>(|cells| cells.visit(|cell| remembered.push(cell)));
+                assert_eq!(bytes.external + remembered.len(), cells.len());
+                let (start, end) = (block + dirty.start * CARD_SIZE, block + dirty.end * CARD_SIZE);
+                for &cell in &cells {
+                    if cell < end && cell + size as usize > start {
+                        assert!(remembered.contains(&cell));
+                    }
+                }
+                // The cells on a card, and those that start on the card before it.
+                assert!(remembered.len() <= 3 * CARD_SIZE / size as usize + 3);
+                for &cell in &remembered {
+                    count(cell);
+                }
+                let bytes = allocator.remember_cells::<false>(|_| panic!("clean card"));
+                assert_eq!(bytes.external, cells.len());
+            }
+        }
+    }
+
+    #[test]
     fn dirty_cards_in_large_value_arrays_only_visit_changed_ranges() {
         let heap = TestHeap::with_kind(16, true, 16);
         let allocator = heap.allocator();
         let size = 4 * BLOCK_SIZE - allocator.config.cells_offset as usize;
-        let cell = allocator.allocate_large(size);
+        let cell = heap.allocate_large(size);
         // SAFETY: The entire cell has just been allocated.
         unsafe { core::ptr::write_bytes(cell as *mut u8, 0, size) };
         heap.collect(&[cell]);
@@ -1625,13 +1742,13 @@ mod tests {
         let size = |blocks: usize| blocks * BLOCK_SIZE - allocator.config.cells_offset as usize;
 
         // Put six contiguous blocks in this pool, independent of allocations in other tests.
-        allocator.allocate_large(size(6));
+        heap.allocate_large(size(6));
         heap.collect_with(&[], false);
         // SAFETY: The test heap owns this pool for the lifetime of the allocator.
         let pool = unsafe { &*heap.pool };
         pool.return_freed_blocks_to_system();
-        let cell = allocator.allocate_large(size(1));
-        let next = allocator.allocate_large(size(2));
+        let cell = heap.allocate_large(size(1));
+        let next = heap.allocate_large(size(2));
         // The returned blocks after `next` cannot be used to extend `cell` until `next` is free too.
         assert!(!allocator.try_resize_large_storage(cell, size(3)));
         assert_eq!(allocator.block_bytes.get(), 3 * BLOCK_SIZE);
@@ -1668,7 +1785,7 @@ mod tests {
         let heap = TestHeap::new_large(24);
         let allocator = heap.allocator();
         let size = 2 * BLOCK_SIZE - allocator.config.cells_offset as usize;
-        let cells = [(); 6].map(|()| allocator.allocate_large(size));
+        let cells = [(); 6].map(|()| heap.allocate_large(size));
         allocator.free_large_storage(cells[1]);
         allocator.free_large_storage(cells[5]);
         assert_eq!(heap.allocated_count(), 4);
@@ -1693,7 +1810,7 @@ mod tests {
     fn a_large_cell_takes_blocks_of_its_own_that_find_its_start() {
         let heap = TestHeap::new_large(64);
         let size = 5 * BLOCK_SIZE + 100;
-        let cell = heap.allocator().allocate_large(size);
+        let cell = heap.allocate_large(size);
         let block = cell & !(BLOCK_SIZE - 1);
         assert_eq!(cell - block, 64);
         assert_eq!(heap.allocator().block_bytes.get(), 6 * BLOCK_SIZE);
@@ -1720,11 +1837,11 @@ mod tests {
         let blocks = |n: usize| n * BLOCK_SIZE - 64;
         // NB: Other tests take blocks from the region meanwhile, so the cells that must be next to each other come from
         //     one run that this heap's pool holds. Nothing goes to the decommit worker, which would hold runs back.
-        let whole = heap.allocator().allocate_large(blocks(5));
+        let whole = heap.allocate_large(blocks(5));
         heap.collect_with(&[], false);
-        let first = heap.allocator().allocate_large(blocks(2));
-        let second = heap.allocator().allocate_large(blocks(3));
-        let kept = heap.allocator().allocate_large(blocks(1));
+        let first = heap.allocate_large(blocks(2));
+        let second = heap.allocate_large(blocks(3));
+        let kept = heap.allocate_large(blocks(1));
         let stats = heap.collect_with(&[kept], false);
         assert_eq!(stats.collected_cells, 2);
         assert_eq!(stats.collected_bytes, blocks(2) + blocks(3));
@@ -1736,7 +1853,7 @@ mod tests {
             assert_eq!(tail.kind, BLOCK_KIND_CELLS);
         }
         // The two freed runs are next to each other, so they make up one run long enough for a longer cell.
-        let longer = heap.allocator().allocate_large(blocks(5));
+        let longer = heap.allocate_large(blocks(5));
         assert_eq!(longer, whole);
     }
 
@@ -1766,8 +1883,7 @@ mod tests {
         assert_eq!(stats.collected_cells, 50);
         assert_eq!(stats.live_cells, 50);
         assert_eq!(heap.allocated_count(), 50);
-        let freed: Vec<usize> = heap.freed.borrow().iter().map(|&(cell, _)| cell).collect();
-        assert!(freed.iter().all(|cell| !survivors.contains(cell)));
+        assert!(heap.destroyed.borrow().iter().all(|cell| !survivors.contains(cell)));
 
         // The holes come back one run of one cell at a time.
         let first = heap.allocate();
@@ -1835,19 +1951,17 @@ mod tests {
         heap.allocations_in_destructor.set(cell_count + 3);
         heap.collect(&cells[cell_count..cell_count + 1]);
         // NB: The sweep of the second block happened for an allocation of the destructor.
-        let destroyed = heap.freed.borrow().iter().filter(|&&(_, destroy)| destroy).count();
-        assert_eq!(destroyed, cell_count * 2 - 1);
+        assert_eq!(heap.destroyed.borrow().len(), cell_count * 2 - 1);
         // The destructor allocated cell_count + 3 cells, which a new block and the slots the sweep freed already took.
         let allocated_by_destructor = heap.allocated_count() - 1;
         // NB: The cells of the local run that were not handed out yet count as allocated.
         let local_left = (heap.local().end - heap.local().cursor) / heap.local().stride;
         assert_eq!(allocated_by_destructor - local_left, cell_count + 3);
         // No slot that a destructor ran for was handed out before its destructor returned.
-        let freed: Vec<usize> = heap.freed.borrow().iter().map(|&(cell, _)| cell).collect();
-        let mut distinct = freed.clone();
+        let mut distinct = heap.destroyed.borrow().clone();
         distinct.sort();
         distinct.dedup();
-        assert_eq!(distinct.len(), freed.len());
+        assert_eq!(distinct.len(), heap.destroyed.borrow().len());
     }
 
     #[test]
@@ -1875,7 +1989,7 @@ mod tests {
         // Half of each block survives a first collection, which leaves room for the cells that move.
         let survivors: Vec<usize> = cells.iter().copied().step_by(2).collect();
         heap.collect(&survivors);
-        heap.freed.borrow_mut().clear();
+        heap.destroyed.borrow_mut().clear();
 
         // The next collection marks half of the survivors, and evacuates the first block before it sweeps.
         heap.allocator().give_back_local_free_cells();
@@ -1908,12 +2022,7 @@ mod tests {
         while heap.allocator().sweep_next_block(true, &mut stats) {}
         assert_eq!(stats.freed_blocks, 1);
         assert_eq!(heap.allocator().lists.borrow().blocks.len(), 1);
-        let freed = heap.freed.borrow();
-        let destroyed: Vec<usize> = freed
-            .iter()
-            .filter(|&&(_, destroy)| destroy)
-            .map(|&(cell, _)| cell)
-            .collect();
+        let destroyed = heap.destroyed.borrow();
         assert_eq!(destroyed.len(), survivors.len() - marked.len());
         assert!(
             destroyed
@@ -1953,7 +2062,7 @@ mod tests {
         allocator.release_moved_cells(block);
         // SAFETY: Nothing else accesses the evacuation.
         unsafe { (*allocator.descriptor(block)).evacuation = core::ptr::null_mut() };
-        assert_eq!(*heap.freed.borrow(), moving.map(|cell| (cell, false)));
+        assert!(heap.destroyed.borrow().is_empty());
         assert_eq!(heap.allocated_count(), cells.len() - moving.len());
         allocator.start_sweep(false);
         assert!(allocator.sweep_next_block(true, &mut SweepStats::default()));
@@ -1981,7 +2090,7 @@ mod tests {
         // A cell that came after the block was kept dies, which leaves it kept.
         let newcomer = heap.allocate();
         heap.collect(&cells);
-        assert!(heap.freed.borrow().iter().any(|&(cell, _)| cell == newcomer));
+        assert!(heap.destroyed.borrow().contains(&newcomer));
         assert!(kept_by_pins());
 
         // One of the cells it kept dies.

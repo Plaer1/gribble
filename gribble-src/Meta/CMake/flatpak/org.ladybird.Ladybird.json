@@ -18,7 +18,7 @@
     "--socket=session-bus",
     "--system-talk-name=org.bluez",
     "--filesystem=xdg-config/gtk-3.0:ro",
-    "--filesystem=xdg-download"
+    "--filesystem=xdg-download:create"
   ],
   "cleanup": [
     "/sbin",
@@ -33,24 +33,6 @@
     "/share/man"
   ],
   "modules": [
-    {
-      "name": "simdjson",
-      "buildsystem": "cmake-ninja",
-      "sources": [
-        {
-          "type": "git",
-          "url": "https://github.com/simdjson/simdjson.git",
-          "tag": "v5.1.1"
-        }
-      ],
-      "config-opts": [
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_PREFIX_PATH=/app",
-        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
-        "-DSIMDJSON_BUILD_STATIC_LIB=OFF",
-        "-DSIMDJSON_DEVELOPER_MODE=OFF"
-      ]
-    },
     {
       "name": "simdutf",
       "buildsystem": "cmake-ninja",
@@ -319,10 +301,10 @@
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_PREFIX_PATH=/app",
         "-DBUILD_SHARED_LIBS=ON",
-        "-DWEBP_BUILD_ANIM_UTILS=ON",
         "-DWEBP_BUILD_LIBWEBPMUX=ON",
         "-DWEBP_ENABLE_SIMD=ON",
 
+        "-DWEBP_BUILD_ANIM_UTILS=OFF",
         "-DWEBP_BUILD_VWEBP=OFF",
         "-DWEBP_BUILD_WEBPINFO=OFF",
         "-DWEBP_BUILD_GIF2WEBP=OFF",
@@ -957,6 +939,7 @@
         "-DCMAKE_C_COMPILER=clang",
         "-DCMAKE_CXX_COMPILER=clang++",
         "-DLADYBIRD_BASELINE_CPU_TARGET=ON",
+        "-DLADYBIRD_BUNDLED_QT=ON",
         "-DLADYBIRD_ENABLE_LTO=ON",
         "-DLADYBIRD_GENERATE_SYMBOL_FILES=ON",
         "-DENABLE_INSTALL_HEADERS=OFF",

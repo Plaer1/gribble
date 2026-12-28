@@ -52,6 +52,8 @@ pub enum KeptObject {
     /// The DOMImplementation of a document.
     /// https://dom.spec.whatwg.org/#dom-document-implementation
     Implementation,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#doc-history
+    History,
     /// The FragmentDirective of a document.
     /// https://wicg.github.io/scroll-to-text-fragment/#dom-document-fragmentdirective
     FragmentDirective,
@@ -67,6 +69,12 @@ pub enum KeptObject {
     /// The [[computedStyleMapCache]] internal slot of an element.
     /// https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemapcache-slot
     ComputedStyleMap,
+    /// The cached attr-associated elements objects of an element, by the content attribute they are for.
+    /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#cached-attr-associated-elements-object
+    CachedAttrAssociatedElementsObjects,
+    /// The DOMStringMap of an element.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-dataset
+    Dataset,
 }
 
 /// An object that a reflecting IDL attribute of an element returned, and the key it is kept under.

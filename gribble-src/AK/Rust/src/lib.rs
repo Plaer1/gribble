@@ -34,6 +34,7 @@ mod slice;
 pub mod stack;
 mod string_conversions;
 pub mod tearable_atomic;
+pub mod thread_qos;
 pub mod time;
 pub mod unicode_utils;
 mod utf16_view;
@@ -48,17 +49,19 @@ mod zone_map;
 pub use column::{Column, ColumnFull};
 pub use fast_hash::FastHasher;
 pub use generic_lexer::GenericLexer;
+pub use region::{ZeroedMemory, address_space_size};
 pub use row_block::{RowBlock, RowBlockFull, RowList};
 pub use scope_guard::ScopeGuard;
 pub use slice::{Span, SpanMut, slice_from_raw_parts, slice_from_raw_parts_mut};
 pub use string_conversions::{UnsignedInteger, parse_ascii_digits};
-pub use utf16_view::Utf16View;
+pub use utf16_view::{Utf16View, hash_code_units};
 pub use word_chunk::WordChunk;
 pub use zone::{Zone, ZoneVec, ZoneVecIntoIter};
 pub use zone_bit_set::ZoneBitSet;
 pub use zone_map::{ZoneMap, ZoneSet};
 
 use core::mem::MaybeUninit;
+use core::ops::Range;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -74,6 +77,8 @@ pub const STATIC_STRING_OFFSET_SHIFT: u32 = 8;
 pub const SHORT_STRING_BYTE_COUNT_SHIFT: u32 = 2;
 /// Set in `Utf16StringDataHeader::flags` when the storage holds UTF-16 code units rather than Latin-1 bytes.
 pub const HAS_UTF16_STORAGE: u32 = 1;
+/// Set in `Utf16StringDataHeader::flags` once `Utf16StringDataHeader::hash` holds the hash of the string.
+pub const HAS_HASH: u32 = 1 << 1;
 /// Set in `Utf16StringDataHeader::flags` when Latin-1 storage holds a byte above 0x7F. Without it, Latin-1 storage is
 /// ASCII.
 pub const CONTAINS_NON_ASCII: u32 = 1 << 3;
@@ -108,7 +113,7 @@ pub enum Utf16StringUnits<'a> {
     Utf16(&'a [u16]),
 }
 
-impl Utf16StringUnits<'_> {
+impl<'a> Utf16StringUnits<'a> {
     #[inline]
     pub fn len(self) -> usize {
         match self {
@@ -127,6 +132,21 @@ impl Utf16StringUnits<'_> {
         match self {
             Self::Ascii(units) | Self::Latin1(units) => u16::from(units[index]),
             Self::Utf16(units) => units[index],
+        }
+    }
+
+    pub fn substring(self, range: Range<usize>) -> Utf16StringUnits<'a> {
+        match self {
+            Self::Ascii(units) => Self::Ascii(&units[range]),
+            Self::Latin1(units) => {
+                let units = &units[range];
+                if units.is_ascii() {
+                    Self::Ascii(units)
+                } else {
+                    Self::Latin1(units)
+                }
+            }
+            Self::Utf16(units) => Self::Utf16(&units[range]),
         }
     }
 
@@ -317,6 +337,17 @@ macro_rules! impl_utf16_string_owner {
                 unsafe { Self::from_raw_owned(raw) }
             }
 
+            /// Whether this owner has storage outside its word that no other owner shares, at the time of the call.
+            pub fn is_only_owner_of_storage(&self) -> bool {
+                if !has_long_storage(self.raw_identity()) {
+                    return false;
+                }
+                // SAFETY: A string with long storage is the address of its data, which starts with this header.
+                let header =
+                    unsafe { &*std::ptr::with_exposed_provenance::<Utf16StringDataHeader>(self.raw_identity()) };
+                header.reference_count.load(Ordering::Relaxed) == 1
+            }
+
             /// Transfers this owner's existing reference to the caller.
             #[inline]
             pub fn into_raw(self) -> usize {
@@ -458,21 +489,6 @@ impl Utf16String {
         Self::try_from_ascii(string).expect("an ASCII string holds ASCII bytes")
     }
 
-    /// Creates a string from the first `length` bytes of `string`, which must be ASCII.
-    #[inline]
-    pub fn from_ascii_prefix(string: &[u8], length: usize) -> Self {
-        // OPTIMIZATION: If a whole word can be read, mask out the bytes after the prefix instead of
-        //               copying a variable number of bytes into a zero-filled word.
-        if length < size_of::<usize>()
-            && let Some(&word) = string.first_chunk()
-        {
-            let bytes = first_bytes_of_word(word, length);
-            assert!(bytes.is_ascii(), "an ASCII string holds ASCII bytes");
-            return Self::from_short_ascii(bytes, length);
-        }
-        Self::from_ascii(&string[..length])
-    }
-
     /// Creates a string in AK's native representation from bytes that are known to be ASCII, without looking at them.
     ///
     /// # Safety
@@ -564,6 +580,17 @@ impl Utf16String {
         let bytes = unsafe { crate::slice_from_raw_parts(storage.cast_const(), length) };
         assert_eq!(bytes.is_ascii(), is_ascii, "an ASCII string holds ASCII bytes");
         result
+    }
+
+    /// Starts a string of `length` ASCII code units, whose pieces the writer takes in order from the last one to the
+    /// first and copies into the string's storage directly. Returns None for lengths that AK stores without an
+    /// allocation.
+    pub fn write_ascii_in_reverse(length: usize) -> Option<ReverseAsciiWriter> {
+        (length >= size_of::<usize>()).then(|| ReverseAsciiWriter {
+            string: Self::create_uninitialized(length, StorageKind::one_byte(true)),
+            length,
+            start: length,
+        })
     }
 
     /// Creates a string in AK's native representation from `pieces` one after the other, choosing canonical one-byte
@@ -1107,6 +1134,25 @@ impl Utf16FlyString {
         is_static_string(self.0.raw.get())
     }
 
+    /// Returns a fly string when the prefix is ASCII and fits in a word.
+    #[inline(always)]
+    pub fn try_from_short_ascii_prefix(string: &[u8], length: usize) -> Option<Self> {
+        if length >= size_of::<usize>() {
+            return None;
+        }
+        // OPTIMIZATION: If a whole word can be read, mask out the bytes after the prefix instead of
+        //               copying a variable number of bytes into a zero-filled word.
+        let bytes = if let Some(&word) = string.first_chunk() {
+            first_bytes_of_word(word, length)
+        } else {
+            Utf16String::short_string_bytes(string.get(..length)?)
+        };
+        // NB: Short strings already have the canonical representation of a fly string.
+        bytes
+            .is_ascii()
+            .then(|| Self(Utf16String::from_short_ascii(bytes, length).0))
+    }
+
     /// Creates a string through AK's authoritative UTF-8 fly-string table.
     pub fn from_utf8(string: &str) -> Self {
         if let Some(raw) = utf16_short_string_raw(string) {
@@ -1231,6 +1277,38 @@ pub const fn utf16_short_string_raw(string: &str) -> Option<usize> {
     Some(raw)
 }
 
+/// Writes a string of ASCII code units from its end to its start (see `Utf16String::write_ascii_in_reverse()`).
+pub struct ReverseAsciiWriter {
+    string: Utf16String,
+    length: usize,
+    /// How many code units are still to be written, all in front of those that are.
+    start: usize,
+}
+
+impl ReverseAsciiWriter {
+    /// Puts `units` in front of what is written so far.
+    #[inline]
+    pub fn prepend(&mut self, units: &[u8]) {
+        self.start = self
+            .start
+            .checked_sub(units.len())
+            .expect("the pieces add up to the length of the string");
+        // SAFETY: The allocation has space for `length` bytes, and the units fit in front of those written so far.
+        unsafe {
+            let place = self.string.long_storage().add(self.start);
+            std::ptr::copy_nonoverlapping(units.as_ptr(), place, units.len());
+        }
+    }
+
+    pub fn finish(self) -> Utf16String {
+        assert_eq!(self.start, 0, "the pieces add up to the length of the string");
+        // SAFETY: Every byte of the allocation is written.
+        let bytes = unsafe { crate::slice_from_raw_parts(self.string.long_storage().cast_const(), self.length) };
+        assert!(bytes.is_ascii(), "the ASCII pieces are ASCII");
+        self.string
+    }
+}
+
 impl PartialEq for Utf16String {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -1290,20 +1368,9 @@ impl std::fmt::Debug for Utf16String {
 
 impl std::hash::Hash for Utf16String {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Equal strings can be kept in different storage, so the code units are hashed as UTF-16 whichever it is.
         match self.as_units() {
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-                state.write_usize(units.len());
-                for &unit in units {
-                    state.write_u16(u16::from(unit));
-                }
-            }
-            Utf16StringUnits::Utf16(units) => {
-                state.write_usize(units.len());
-                for &unit in units {
-                    state.write_u16(unit);
-                }
-            }
+            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => hash_code_units(units, state),
+            Utf16StringUnits::Utf16(units) => hash_code_units(units, state),
         }
     }
 }
@@ -1342,6 +1409,17 @@ fn has_long_storage(raw: usize) -> bool {
 #[inline]
 pub const fn has_short_ascii_storage(raw: usize) -> bool {
     raw & STATIC_STRING_TAG == SHORT_STRING_FLAG
+}
+
+/// The first ASCII byte of a raw string that holds its bytes inline in the word, or 0 if it is empty.
+#[inline]
+pub const fn first_byte_of_short_ascii_storage(raw: usize) -> u8 {
+    debug_assert!(has_short_ascii_storage(raw));
+    if cfg!(target_endian = "little") {
+        raw.to_ne_bytes()[1]
+    } else {
+        raw.to_ne_bytes()[0]
+    }
 }
 
 /// Whether a raw string is a static string, which has no reference count and has its data in the table of static
@@ -1518,6 +1596,14 @@ mod tests {
     }
 
     #[test]
+    fn substring_of_latin1_units_without_non_ascii_units_is_ascii() {
+        let units = Utf16StringUnits::Latin1(b"caf\xe9s");
+        assert!(matches!(units.substring(0..3), Utf16StringUnits::Ascii(b"caf")));
+        assert!(matches!(units.substring(3..5), Utf16StringUnits::Latin1(b"\xe9s")));
+        assert!(units.substring(5..5).is_empty());
+    }
+
+    #[test]
     fn static_fly_strings_are_constants() {
         const BLOCKQUOTE: Utf16FlyString = fly_string!("blockquote");
         assert!(BLOCKQUOTE.has_static_storage());
@@ -1616,6 +1702,13 @@ mod tests {
         for length in 0..bytes.len() {
             let prefix = first_bytes_of_word(bytes, length);
             assert_eq!(prefix, Utf16String::short_string_bytes(&bytes[..length]));
+            let expected = Utf16String::from_short_ascii(prefix, length);
+            for input in [&bytes[..], &bytes[..length]] {
+                let key = Utf16FlyString::try_from_short_ascii_prefix(input, length).unwrap();
+                assert_eq!(key.raw_identity(), expected.raw_identity());
+            }
+            assert!(Utf16FlyString::try_from_short_ascii_prefix(&bytes, length + 1).is_none());
+            assert!(Utf16FlyString::try_from_short_ascii_prefix(&bytes[..length], length + 1).is_none());
             bytes[length] = length as u8;
         }
     }

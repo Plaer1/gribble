@@ -13,14 +13,16 @@ use core::ops::Deref;
 use std::collections::HashMap;
 
 use ak::Utf16String;
-use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, Trace, Visitor, Vm};
+use libgc_api::visitor::EdgeStores;
+use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, RecordedCell, Trace, Visitor, Vm};
 
 use super::buffer_source::{NumberList, list_bytes};
 use super::canvas::texture_image_frame;
 use super::constants::{
     GL_BROWSER_DEFAULT_WEBGL, GL_BYTE, GL_CONTEXT_LOST_WEBGL, GL_DRAW_FRAMEBUFFER, GL_FLOAT, GL_HALF_FLOAT,
     GL_HALF_FLOAT_OES, GL_INT, GL_INT_2_10_10_10_REV, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE,
-    GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, GL_MAX_DRAW_BUFFERS, GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS,
+    GL_MAX_3D_TEXTURE_SIZE, GL_MAX_ARRAY_TEXTURE_LAYERS, GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,
+    GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_DRAW_BUFFERS, GL_MAX_TEXTURE_SIZE, GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS,
     GL_MAX_UNIFORM_BUFFER_BINDINGS, GL_MAX_VERTEX_ATTRIBS, GL_NO_ERROR, GL_READ_FRAMEBUFFER, GL_SHORT, GL_TEXTURE_2D,
     GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z,
     GL_TEXTURE_CUBE_MAP_POSITIVE_X, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT,
@@ -29,6 +31,7 @@ use super::constants::{
 use super::extensions::{EnabledEmptyExtension, EnabledExtension};
 use super::host::{Frame, RemoteContext};
 use super::indexed_bindings::IndexedBindings;
+use super::object_memory::DroppedObject;
 use super::pixel_unpacking::PixelUnpackState;
 use super::proxy::custom::FrameUpload;
 use super::proxy::recorder::Proxy;
@@ -41,6 +44,7 @@ use super::web_gl_renderbuffer::WebGLRenderbuffer;
 use super::web_gl_rendering_context_base::WebGLContextAttributes;
 use super::web_gl_rendering_context_overloads::TexImageSource;
 use super::web_gl_sampler::WebGLSampler;
+use super::web_gl_shader::WebGLShader;
 use super::web_gl_texture::WebGLTexture;
 use super::web_gl_transform_feedback::{TransformFeedbackActivity, WebGLTransformFeedback};
 use super::web_gl_uniform_location::WebGLUniformLocation;
@@ -49,10 +53,12 @@ use super::web_gl_vertex_array_object_oes::WebGLVertexArrayObjectOES;
 use crate::bindings::interface::{Inherits, Interface, Ref, Wrappable};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::{Canvas, CanvasImageSourceKind, capture_video_frame, image_frame_from_pixels};
+use crate::canvas_2d::compositor_memory::CompositorMemory;
 use crate::html::canvas_bitmap::ReadIn;
 use crate::html::html_canvas_element::{self, canvas_element};
 use libcompositing_rust::display_list::canvas_2d_recorder::ColorSpace;
 use libcompositing_rust::webgl::texture_upload::texture_export_format;
+use libgfx_rust::IntSize;
 
 pub(crate) const MAX_WEBGL_DRAWING_BUFFER_DIMENSION: i32 = 16384;
 
@@ -105,11 +111,21 @@ unsafe impl<V: Version> Trace for RenderingContext<V> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.state.trace(visitor);
     }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_field(|context: &Self| &context.state)
+    }
 }
 
 impl<V: Version> Wrappable for RenderingContext<V> {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.state.canvas().relevant_realm()
+    }
+
+    const OWNS_EXTERNAL_MEMORY: bool = true;
+
+    fn external_memory_size(&self) -> usize {
+        self.state.drawing_buffer_memory.size()
     }
 }
 
@@ -134,7 +150,7 @@ pub(crate) enum VertexArrayBinding {
     Oes(Ref<WebGLVertexArrayObjectOES>),
 }
 
-pub(crate) type Binding<T> = Cell<Option<Ref<T>>>;
+pub(crate) type Binding<T> = RecordedCell<Option<Ref<T>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VertexAttribValueType {
@@ -159,6 +175,14 @@ pub(crate) enum TextureTargets {
     Texture3D,
 }
 
+/// Whether the page lost the context with WEBGL_lose_context, which keeps it lost until the page calls restoreContext().
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LossByPage {
+    None,
+    UntilRestoreContext,
+    RestoreContextCalled,
+}
+
 /// Where a texture upload reads its pixels from.
 #[derive(Clone, Copy)]
 pub(crate) enum UploadSource<'a> {
@@ -173,11 +197,17 @@ pub(crate) struct ContextState {
     pub(crate) proxy: Proxy<RemoteContext>,
     #[gc(untraced)]
     version: WebGLVersion,
-    context_ref: Cell<Option<ContextRef>>,
+    context_ref: RecordedCell<Option<ContextRef>>,
     realm: Gc<Realm>,
     canvas_cell: ForeignCellSlot,
     #[gc(untraced = "canvas_cell keeps the canvas alive")]
     canvas: Canvas,
+    #[gc(untraced)]
+    drawing_buffer_memory: CompositorMemory,
+
+    /// The GL objects to delete once the collection that found them unused is over.
+    #[gc(untraced)]
+    pub(crate) dropped_objects: RefCell<Vec<DroppedObject>>,
 
     /// https://www.khronos.org/registry/webgl/specs/latest/1.0/#context-creation-parameters
     #[gc(untraced)]
@@ -195,6 +225,8 @@ pub(crate) struct ContextState {
     context_lost: Cell<bool>,
     #[gc(untraced)]
     context_restore_requested: Cell<bool>,
+    #[gc(untraced)]
+    loss_by_page: Cell<LossByPage>,
     #[gc(untraced)]
     context_generation: Cell<u64>,
 
@@ -246,7 +278,7 @@ pub(crate) struct ContextState {
     pub(crate) any_samples_passed: Binding<WebGLQuery>,
     pub(crate) any_samples_passed_conservative: Binding<WebGLQuery>,
     pub(crate) transform_feedback_primitives_written: Binding<WebGLQuery>,
-    pub(crate) current_vertex_array: Cell<Option<VertexArrayBinding>>,
+    pub(crate) current_vertex_array: RecordedCell<Option<VertexArrayBinding>>,
     /// The type of the current value of each vertex attribute that the last vertexAttrib*() call set to integers:
     /// Every other attribute's current value is floats.
     #[gc(untraced)]
@@ -258,6 +290,14 @@ pub(crate) struct ContextState {
     max_combined_texture_image_units: Cell<Option<u32>>,
     #[gc(untraced)]
     max_draw_buffers: Cell<Option<u32>>,
+    #[gc(untraced)]
+    max_array_texture_layers: Cell<Option<u32>>,
+    #[gc(untraced)]
+    max_3d_texture_size: Cell<Option<u32>>,
+    #[gc(untraced)]
+    max_texture_size: Cell<Option<u32>>,
+    #[gc(untraced)]
+    max_cube_map_texture_size: Cell<Option<u32>>,
     #[gc(untraced)]
     max_uniform_buffer_bindings: Cell<Option<u32>>,
     #[gc(untraced)]
@@ -283,16 +323,19 @@ impl ContextState {
         Self {
             proxy: parameters.proxy,
             version: parameters.version,
-            context_ref: Cell::new(None),
+            context_ref: RecordedCell::new(None),
             realm: parameters.realm,
             canvas_cell,
             canvas: parameters.canvas,
+            drawing_buffer_memory: CompositorMemory::default(),
+            dropped_objects: RefCell::new(Vec::new()),
             context_creation_parameters: parameters.context_attributes,
             actual_context_parameters: parameters.context_attributes,
             supported_opengl_extensions: RefCell::new(parameters.supported_opengl_extensions),
             error: Cell::new(GL_NO_ERROR),
             context_lost: Cell::new(false),
             context_restore_requested: Cell::new(false),
+            loss_by_page: Cell::new(LossByPage::None),
             context_generation: Cell::new(0),
             unpack_state: Cell::new(PixelUnpackState::default()),
             unpack_flip_y: Cell::new(false),
@@ -301,31 +344,35 @@ impl ContextState {
             enabled_compressed_texture_formats: RefCell::new(Vec::new()),
             enabled_extensions: GcRefCell::new(Vec::new()),
             enabled_empty_extensions: RefCell::new(Vec::new()),
-            array_buffer_binding: Cell::new(None),
+            array_buffer_binding: RecordedCell::new(None),
             default_vertex_array: VertexArrayState::new(defer_gc),
-            current_program: Cell::new(None),
-            draw_framebuffer_binding: Cell::new(None),
-            renderbuffer_binding: Cell::new(None),
+            current_program: RecordedCell::new(None),
+            draw_framebuffer_binding: RecordedCell::new(None),
+            renderbuffer_binding: RecordedCell::new(None),
             texture_2d_units: IndexedBindings::new(defer_gc),
             texture_cube_map_units: IndexedBindings::new(defer_gc),
-            uniform_buffer_binding: Cell::new(None),
-            read_framebuffer_binding: Cell::new(None),
-            copy_read_buffer_binding: Cell::new(None),
-            copy_write_buffer_binding: Cell::new(None),
-            transform_feedback_buffer_binding: Cell::new(None),
-            pixel_pack_buffer_binding: Cell::new(None),
-            pixel_unpack_buffer_binding: Cell::new(None),
+            uniform_buffer_binding: RecordedCell::new(None),
+            read_framebuffer_binding: RecordedCell::new(None),
+            copy_read_buffer_binding: RecordedCell::new(None),
+            copy_write_buffer_binding: RecordedCell::new(None),
+            transform_feedback_buffer_binding: RecordedCell::new(None),
+            pixel_pack_buffer_binding: RecordedCell::new(None),
+            pixel_unpack_buffer_binding: RecordedCell::new(None),
             texture_2d_array_units: IndexedBindings::new(defer_gc),
             texture_3d_units: IndexedBindings::new(defer_gc),
-            transform_feedback_binding: Cell::new(None),
-            any_samples_passed: Cell::new(None),
-            any_samples_passed_conservative: Cell::new(None),
-            transform_feedback_primitives_written: Cell::new(None),
-            current_vertex_array: Cell::new(None),
+            transform_feedback_binding: RecordedCell::new(None),
+            any_samples_passed: RecordedCell::new(None),
+            any_samples_passed_conservative: RecordedCell::new(None),
+            transform_feedback_primitives_written: RecordedCell::new(None),
+            current_vertex_array: RecordedCell::new(None),
             current_vertex_attrib_value_types: RefCell::new(HashMap::new()),
             max_vertex_attribs: Cell::new(None),
             max_combined_texture_image_units: Cell::new(None),
             max_draw_buffers: Cell::new(None),
+            max_array_texture_layers: Cell::new(None),
+            max_3d_texture_size: Cell::new(None),
+            max_texture_size: Cell::new(None),
+            max_cube_map_texture_size: Cell::new(None),
             max_uniform_buffer_bindings: Cell::new(None),
             max_transform_feedback_separate_attribs: Cell::new(None),
             uniform_buffer_offset_alignment: Cell::new(None),
@@ -339,6 +386,31 @@ impl ContextState {
 
     pub(crate) fn set_context_ref(&self, context_ref: ContextRef) {
         self.context_ref.set(Some(context_ref));
+    }
+
+    /// Gives the drawing buffer the size that the canvas has now.
+    pub(crate) fn resize_drawing_buffer(&self, canvas_size: IntSize) {
+        self.proxy.set_drawing_buffer_size(
+            drawing_buffer_dimension(canvas_size.width),
+            drawing_buffer_dimension(canvas_size.height),
+        );
+        if !self.context_lost.get() {
+            self.count_drawing_buffer(canvas_size);
+        }
+    }
+
+    /// Counts the memory of a drawing buffer for a canvas of the size towards the next collection.
+    pub(crate) fn count_drawing_buffer(&self, canvas_size: IntSize) {
+        // NB: The Compositor draws into one buffer while it shows another.
+        let mut bytes_per_pixel = 2 * 4;
+        if self.actual_context_parameters.depth || self.actual_context_parameters.stencil {
+            bytes_per_pixel += 4;
+        }
+        let dimension = |canvas_dimension| usize::try_from(drawing_buffer_dimension(canvas_dimension)).unwrap_or(0);
+        let size = dimension(canvas_size.width)
+            .saturating_mul(dimension(canvas_size.height))
+            .saturating_mul(bytes_per_pixel);
+        self.canvas.set_size_in_compositor(&self.drawing_buffer_memory, size);
     }
 
     pub(crate) fn context_ref(&self) -> ContextRef {
@@ -375,9 +447,13 @@ impl ContextState {
     /// context has no effect, so after the one CONTEXT_LOST_WEBGL, getError() returns NO_ERROR.
     // TODO: The specification of glGetError allows for a queue of errors, which this could keep.
     pub(crate) fn set_error(&self, error: u32) {
-        if self.context_lost.get() {
-            return;
+        if !self.context_lost.get() {
+            self.set_error_even_if_lost(error);
         }
+    }
+
+    /// The methods of WEBGL_lose_context generate their errors on a lost context, too.
+    pub(crate) fn set_error_even_if_lost(&self, error: u32) {
         if self.error.get() == GL_NO_ERROR {
             self.error.set(error);
         }
@@ -482,6 +558,34 @@ impl ContextState {
         self.limit(&self.max_draw_buffers, GL_MAX_DRAW_BUFFERS)
     }
 
+    pub(crate) fn max_array_texture_layers(&self) -> u32 {
+        self.limit(&self.max_array_texture_layers, GL_MAX_ARRAY_TEXTURE_LAYERS)
+    }
+
+    pub(crate) fn max_3d_texture_size(&self) -> u32 {
+        self.limit(&self.max_3d_texture_size, GL_MAX_3D_TEXTURE_SIZE)
+    }
+
+    /// Whether GL attaches the level of the texture to a framebuffer as an image of a texture of `target`. It refuses a
+    /// texture that was never bound, or that was bound to another target, and keeps the attachment that it has.
+    pub(crate) fn can_attach_texture(&self, texture: Ref<WebGLTexture>, target: u32, level: i32) -> bool {
+        if texture.target() != Some(target) {
+            return false;
+        }
+        // NB: Asking for a limit waits for the Compositor, and every texture may have a first level.
+        if level <= 0 {
+            return level == 0;
+        }
+        let max_size = match target {
+            GL_TEXTURE_3D => self.max_3d_texture_size(),
+            GL_TEXTURE_CUBE_MAP => self.limit(&self.max_cube_map_texture_size, GL_MAX_CUBE_MAP_TEXTURE_SIZE),
+            _ => self.limit(&self.max_texture_size, GL_MAX_TEXTURE_SIZE),
+        };
+        max_size
+            .checked_ilog2()
+            .is_some_and(|max_level| level as u32 <= max_level)
+    }
+
     pub(crate) fn max_uniform_buffer_bindings(&self) -> u32 {
         self.limit(&self.max_uniform_buffer_bindings, GL_MAX_UNIFORM_BUFFER_BINDINGS)
     }
@@ -561,6 +665,33 @@ impl ContextState {
         }
     }
 
+    pub(crate) fn set_current_program(&self, program: Option<Ref<WebGLProgram>>) {
+        if let Some(program) = program {
+            program.parent().did_attach();
+        }
+        if let Some(previous_program) = self.current_program.replace(program)
+            && let Some(handle) = previous_program.parent().did_detach()
+        {
+            self.delete_program_in_gl(previous_program, handle);
+        }
+    }
+
+    /// Deleting a program detaches its shaders, which may have been deleted before it.
+    pub(crate) fn delete_program_in_gl(&self, program: Ref<WebGLProgram>, handle: u32) {
+        self.proxy.delete_program(handle);
+        for attached_shader in [&program.attached_vertex_shader, &program.attached_fragment_shader] {
+            if let Some(shader) = attached_shader.take() {
+                self.did_detach_shader(shader);
+            }
+        }
+    }
+
+    pub(crate) fn did_detach_shader(&self, shader: Ref<WebGLShader>) {
+        if let Some(handle) = shader.parent().did_detach() {
+            self.proxy.delete_shader(handle);
+        }
+    }
+
     /// NB: An is*() function answers false for an object of another context, and generates no error for it.
     pub(crate) fn handle_for_query_of<O: Interface + Inherits<WebGLObject>>(&self, object: Ref<O>) -> Option<u32> {
         object.parent().handle_for_query(self).ok().flatten()
@@ -624,7 +755,7 @@ impl ContextState {
                 }
             },
             TexImageSource::HTMLImageElement(object) => format_and_type_upload_images
-                .then(|| texture_image_frame(object).map(Frame::Image))
+                .then(|| texture_image_frame(object, self.unpack_premultiply_alpha.get()).map(Frame::Image))
                 .flatten(),
             TexImageSource::HTMLCanvasElement(object) => format_and_type_upload_images
                 .then(|| {
@@ -648,11 +779,19 @@ impl ContextState {
         // The first pixel transferred from the source to the WebGL implementation corresponds to the upper left
         // corner of the source. This behavior is modified by the UNPACK_FLIP_Y_WEBGL pixel storage parameter,
         // except for ImageBitmap arguments, as described in the abovementioned section.
-        let flip_y = self.unpack_flip_y.get() && !matches!(source, TexImageSource::ImageBitmap(_));
+        // https://registry.khronos.org/webgl/specs/latest/1.0/#PIXEL_STORAGE_PARAMETERS
+        // If the TexImageSource is an ImageBitmap, then these three parameters will be ignored.
+        let (flip_y, premultiply_alpha) = match (source, &frame) {
+            (TexImageSource::ImageBitmap(_), Frame::Image(bitmap)) => (
+                false,
+                bitmap.alpha_type_value() == libimagedecoderclient_rust::image::AlphaType::Premultiplied as i32,
+            ),
+            _ => (self.unpack_flip_y.get(), self.unpack_premultiply_alpha.get()),
+        };
         let upload = FrameUpload {
             destination_size: None,
             flip_y,
-            premultiply_alpha: self.unpack_premultiply_alpha.get(),
+            premultiply_alpha,
         };
         Ok(Some((frame, upload)))
     }
@@ -850,6 +989,7 @@ impl ContextState {
             return false;
         }
         self.proxy.set_lost();
+        self.canvas.set_size_in_compositor(&self.drawing_buffer_memory, 0);
         // NB: The next getError() has to return CONTEXT_LOST_WEBGL, once.
         self.error.set(GL_CONTEXT_LOST_WEBGL);
         true
@@ -859,18 +999,43 @@ impl ContextState {
         self.context_restore_requested.set(requested);
     }
 
+    /// Returns false if the context was lost already.
+    pub(crate) fn mark_lost_by_page(&self) -> bool {
+        if !self.mark_lost() {
+            return false;
+        }
+        self.loss_by_page.set(LossByPage::UntilRestoreContext);
+        self.proxy.destroy_context();
+        true
+    }
+
+    /// Returns false if the page did not lose the context, or has not canceled the "webglcontextlost" event of the loss.
+    pub(crate) fn allow_restoring_context_lost_by_page(&self) -> bool {
+        if self.loss_by_page.get() == LossByPage::None || !self.context_restore_requested.get() {
+            return false;
+        }
+        self.loss_by_page.set(LossByPage::RestoreContextCalled);
+        true
+    }
+
     pub(crate) fn wants_restoring(&self) -> bool {
-        self.context_lost.get() && self.context_restore_requested.get()
+        self.context_lost.get()
+            && self.context_restore_requested.get()
+            && self.loss_by_page.get() != LossByPage::UntilRestoreContext
     }
 
     /// The new replayer context has no GL objects: the page creates its objects anew once told of the restore.
-    pub(crate) fn restore(&self, transport: RemoteContext, supported_opengl_extensions: Vec<Vec<u8>>) {
+    pub(crate) fn restore(&self, vm: &Vm, transport: RemoteContext, supported_opengl_extensions: Vec<Vec<u8>>) {
         self.proxy.restore(transport);
+        self.count_drawing_buffer(self.canvas.bitmap_size());
         self.supported_opengl_extensions.replace(supported_opengl_extensions);
-        self.enabled_extensions.replace(Vec::new());
+        self.enabled_extensions
+            .borrow_mut(vm)
+            .retain(EnabledExtension::stays_enabled_when_context_is_lost);
         self.enabled_empty_extensions.replace(Vec::new());
         self.enabled_compressed_texture_formats.replace(Vec::new());
 
+        self.dropped_objects.take();
         self.context_generation.set(self.context_generation.get() + 1);
         self.unpack_state.set(PixelUnpackState::default());
         self.unpack_flip_y.set(false);
@@ -880,6 +1045,7 @@ impl ContextState {
 
         self.context_lost.set(false);
         self.context_restore_requested.set(false);
+        self.loss_by_page.set(LossByPage::None);
         self.error.set(GL_NO_ERROR);
     }
 
@@ -907,6 +1073,10 @@ impl ContextState {
         self.max_combined_texture_image_units.set(None);
         self.max_draw_buffers.set(None);
         self.max_uniform_buffer_bindings.set(None);
+        self.max_array_texture_layers.set(None);
+        self.max_3d_texture_size.set(None);
+        self.max_texture_size.set(None);
+        self.max_cube_map_texture_size.set(None);
         self.max_transform_feedback_separate_attribs.set(None);
         self.uniform_buffer_offset_alignment.set(None);
         self.default_vertex_array.attribute_buffer_bindings.clear();

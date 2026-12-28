@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ak::Utf16String;
-use libjs_rust::api::{CellRoot, EmbedderCell, GcRefCell, PromiseCapability, Trace, Vm};
-use libweb_rust::web_audio::rendering::offline_audio_renderer::{OfflineAudioRenderer, OfflineAudioRendererClient};
+use libjs_rust::api::{CellRoot, EmbedderCell, GcRefCell, PromiseCapability, RecordedCell, Trace, Vm};
+use libweb_webaudio::rendering::offline_audio_renderer::{OfflineAudioRenderer, OfflineAudioRendererClient};
 
 use super::audio_array::overwrite_float32_array;
 use super::audio_buffer::AudioBuffer;
@@ -28,7 +28,7 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, Wrapped, allocate, with_temporary_execution_context_and_callbacks,
+    Inherits, Ref, Wrappable, Wrapped, allocate, inherits, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
@@ -44,12 +44,13 @@ pub(crate) struct OfflineAudioContextOptions {
 
 // https://webaudio.github.io/web-audio-api/#OfflineAudioContext
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct OfflineAudioContext {
     context: BaseAudioContext,
     length: u32,
     number_of_channels: u32,
     rendering_started: Cell<bool>,
-    rendered_buffer: Cell<Option<Ref<AudioBuffer>>>,
+    rendered_buffer: RecordedCell<Option<Ref<AudioBuffer>>>,
     #[gc(untraced)]
     renderer: RefCell<Option<Arc<OfflineAudioRenderer>>>,
 
@@ -57,11 +58,7 @@ pub(crate) struct OfflineAudioContext {
     suspend_promises: GcRefCell<Vec<(u64, StoredPromise)>>,
 }
 
-impl Inherits<BaseAudioContext> for OfflineAudioContext {
-    fn parent(&self) -> &BaseAudioContext {
-        &self.context
-    }
-}
+inherits!(OfflineAudioContext, BaseAudioContext, context);
 
 impl Wrappable for OfflineAudioContext {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
@@ -136,7 +133,7 @@ impl OfflineAudioContext {
             length: context_options.length,
             number_of_channels: context_options.number_of_channels,
             rendering_started: Cell::new(false),
-            rendered_buffer: Cell::new(None),
+            rendered_buffer: RecordedCell::new(None),
             renderer: RefCell::new(None),
             suspend_promises: GcRefCell::new(Vec::new()),
         });
@@ -345,7 +342,6 @@ impl OfflineAudioContext {
                         // 4.5.2. Queue a media element task to fire an event named complete at the OfflineAudioContext using OfflineAudioCompletionEvent whose renderedBuffer property is set to buffer.
                         context.context.queue_a_media_element_task(vm, context, |vm, context| {
                             let event = Event::new::<OfflineAudioCompletionEvent>(
-                                context.context.realm(),
                                 &Utf16String::from_ascii(b"complete"),
                                 &EventInit::default(),
                             );

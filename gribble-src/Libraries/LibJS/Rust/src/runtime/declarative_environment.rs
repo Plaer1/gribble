@@ -18,7 +18,7 @@ use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::jit::dependencies::{CellId, Dependency};
 use crate::layout::buffer::InterpreterBuffer;
@@ -75,12 +75,8 @@ impl DeclarativeEnvironmentRareData {
     }
 }
 
-// SAFETY: The flags hold no cells; the storage traces the rest.
-unsafe impl Trace for DeclarativeEnvironmentRareData {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.storage.trace(visitor);
-    }
-}
+// SAFETY: The flags hold no cells.
+libgc_api::trace_fields!(unsafe DeclarativeEnvironmentRareData { storage; untraced: header, binding_flags });
 
 define_cell!(DeclarativeEnvironmentRareData, Other);
 
@@ -193,6 +189,12 @@ unsafe impl Trace for DeclarativeEnvironment {
             visitor.visit_values(values);
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The shape and the rare data are members, and the barriers of the runtime, the interpreter and the JIT
+        //         record the stores of binding values and the changes of their storage.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 /// How many binding values the size classes of an environment class have room for after the fields of the class.
@@ -236,11 +238,8 @@ pub fn allocate_environment<T: GcCell>(
     };
     let count = shape.binding_count;
     let environment = if let Some(size_class) = inline_binding_size_class(shape.size()) {
-        let environment = heap.allocate_with_size_class(
-            heap.size_classes(T::CLASS, cell_sizes)[size_class],
-            |_| environment,
-            Value::EMPTY,
-        );
+        let environment =
+            heap.allocate_with_size_class(heap.size_classes(cell_sizes)[size_class], environment, Value::EMPTY);
         let record = declarative(&environment);
         // SAFETY: The size class has room for the bindings after T.
         let values = unsafe { environment.as_ptr().cast::<u8>().add(size_of::<T>()) }.cast::<Value>();
@@ -276,12 +275,8 @@ pub fn allocate_environment<T: GcCell>(
 
 define_cell!(GlobalDeclarativeEnvironment, Other, extends: [DeclarativeEnvironment, Environment]);
 
-// SAFETY: Visits what the declarative environment holds. The serial number is no cell.
-unsafe impl Trace for GlobalDeclarativeEnvironment {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
+// SAFETY: The serial number is no cell.
+libgc_api::trace_fields!(unsafe GlobalDeclarativeEnvironment { base; untraced: serial_number });
 
 impl Deref for GlobalDeclarativeEnvironment {
     type Target = DeclarativeEnvironment;

@@ -56,7 +56,8 @@ TEST_CASE(background_only_survives_hub_changes_restart_and_private_overrides)
     {
         auto hub = WebView::Settings::create(path);
         auto ui = WebView::Settings::create_from_json(hub.serialize_json());
-        ui.on_persist = [&](JsonValue const& next) {
+        ui.on_persist = [&] {
+            auto next = ui.serialize_json();
             auto settings = hub.serialize_json();
             auto changes = WebView::Settings::changes_between(settings.as_object(), next.as_object());
             WebView::Settings::apply_changes(settings.as_object(), changes);

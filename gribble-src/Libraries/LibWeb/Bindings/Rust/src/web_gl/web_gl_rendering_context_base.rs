@@ -15,14 +15,15 @@ use super::constants::{
     GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, GL_ACTIVE_UNIFORM_MAX_LENGTH, GL_ARRAY_BUFFER, GL_COLOR_ATTACHMENT0,
     GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, GL_DEPTH_ATTACHMENT, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT,
     GL_DEPTH24_STENCIL8, GL_DRAW_FRAMEBUFFER, GL_ELEMENT_ARRAY_BUFFER, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER,
-    GL_INFO_LOG_LENGTH, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH,
-    GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS, GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER, GL_READ_FRAMEBUFFER,
-    GL_RENDERBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP_NEGATIVE_X,
-    GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, GL_TEXTURE_CUBE_MAP_POSITIVE_X,
-    GL_TEXTURE_CUBE_MAP_POSITIVE_Y, GL_TEXTURE_CUBE_MAP_POSITIVE_Z, GL_TEXTURE0, GL_TRANSFORM_FEEDBACK_BUFFER,
-    GL_UNIFORM_BUFFER, GL_UNPACK_ALIGNMENT, GL_UNPACK_COLORSPACE_CONVERSION_WEBGL, GL_UNPACK_FLIP_Y_WEBGL,
-    GL_UNPACK_IMAGE_HEIGHT, GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_IMAGES,
-    GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_VERTEX_ATTRIB_ARRAY_POINTER, GL_VERTEX_SHADER,
+    GL_FRAMEBUFFER_UNSUPPORTED, GL_INFO_LOG_LENGTH, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE,
+    GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS, GL_PIXEL_PACK_BUFFER,
+    GL_PIXEL_UNPACK_BUFFER, GL_READ_FRAMEBUFFER, GL_RENDERBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
+    GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_NEGATIVE_X, GL_TEXTURE_CUBE_MAP_NEGATIVE_Y,
+    GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, GL_TEXTURE_CUBE_MAP_POSITIVE_X, GL_TEXTURE_CUBE_MAP_POSITIVE_Y,
+    GL_TEXTURE_CUBE_MAP_POSITIVE_Z, GL_TEXTURE0, GL_TRANSFORM_FEEDBACK_BUFFER, GL_UNIFORM_BUFFER, GL_UNPACK_ALIGNMENT,
+    GL_UNPACK_COLORSPACE_CONVERSION_WEBGL, GL_UNPACK_FLIP_Y_WEBGL, GL_UNPACK_IMAGE_HEIGHT,
+    GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SKIP_PIXELS,
+    GL_UNPACK_SKIP_ROWS, GL_UNSIGNED_BYTE, GL_VERTEX_ATTRIB_ARRAY_POINTER, GL_VERTEX_SHADER,
 };
 use super::gl_string::{utf8_bytes, utf16_string_from_gl_string};
 use super::state::{
@@ -42,7 +43,7 @@ use super::web_gl_texture::WebGLTexture;
 use super::web_gl_uniform_location::WebGLUniformLocation;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::interface::Ref;
+use crate::bindings::interface::{Inherits, Ref};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 use crate::html::offscreen_canvas::OffscreenCanvas;
 
@@ -168,6 +169,9 @@ impl<V: Version> RenderingContext<V> {
         &self,
         _: &BrandedCallContext<'_>,
     ) -> WebIdlResult<Option<Vec<Utf16String>>> {
+        if ContextState::is_context_lost(self) {
+            return Ok(None);
+        }
         Ok(Some(self.supported_extensions()))
     }
 
@@ -176,6 +180,9 @@ impl<V: Version> RenderingContext<V> {
         cx: &mut BrandedCallContext<'w>,
         name: Utf16String,
     ) -> WebIdlResult<Option<world::Object<'w>>> {
+        if ContextState::is_context_lost(self) {
+            return Ok(None);
+        }
         // NB: The object is of the world of the call, see extension().
         Ok(self
             .extension(cx, &name)
@@ -229,6 +236,7 @@ impl<V: Version> RenderingContext<V> {
             GL_FRAGMENT_SHADER => program.attached_fragment_shader.set(Some(shader)),
             _ => unreachable!("a shader is a vertex shader or a fragment shader"),
         }
+        shader.parent().did_attach();
         Ok(())
     }
 
@@ -350,7 +358,13 @@ impl<V: Version> RenderingContext<V> {
         }
 
         self.proxy.bind_renderbuffer(target, renderbuffer_handle);
-        self.renderbuffer_binding.set(renderbuffer);
+        // NB: GL rejects any other target.
+        if target == GL_RENDERBUFFER {
+            if let Some(renderbuffer) = renderbuffer {
+                renderbuffer.parent().note_bound();
+            }
+            self.renderbuffer_binding.set(renderbuffer);
+        }
         Ok(())
     }
 
@@ -434,6 +448,9 @@ impl<V: Version> RenderingContext<V> {
     }
 
     pub(crate) fn check_framebuffer_status(&self, _: &BrandedCallContext<'_>, target: u32) -> WebIdlResult<u32> {
+        if ContextState::is_context_lost(self) {
+            return Ok(GL_FRAMEBUFFER_UNSUPPORTED);
+        }
         Ok(self.proxy.check_framebuffer_status(target))
     }
 
@@ -501,6 +518,7 @@ impl<V: Version> RenderingContext<V> {
         if !self.has_texture_bound_to(target, TextureTargets::Image2D) {
             return Ok(());
         }
+        self.count_texture_image(target, level, (width, height, 1), internalformat, GL_UNSIGNED_BYTE);
         self.proxy
             .copy_tex_image2d(target, level, internalformat, x, y, width, height, border);
         Ok(())
@@ -648,11 +666,7 @@ impl<V: Version> RenderingContext<V> {
         let Some(handle) = self.handle_for_deletion_of(program) else {
             return Ok(());
         };
-        self.proxy.delete_program(handle);
-
-        if holds_object(&self.current_program, program) {
-            self.current_program.set(None);
-        }
+        self.delete_program_in_gl(program, handle);
         Ok(())
     }
 
@@ -668,6 +682,10 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         };
         self.proxy.delete_renderbuffers(1, &[handle]);
+
+        if holds_object(&self.renderbuffer_binding, renderbuffer) {
+            self.renderbuffer_binding.set(None);
+        }
         Ok(())
     }
 
@@ -739,13 +757,18 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         };
 
-        self.proxy.detach_shader(program_handle, shader_handle);
-
-        match shader.r#type() {
-            GL_VERTEX_SHADER => program.attached_vertex_shader.set(None),
-            GL_FRAGMENT_SHADER => program.attached_fragment_shader.set(None),
-            _ => {}
+        let attached_shader = match shader.r#type() {
+            GL_VERTEX_SHADER => &program.attached_vertex_shader,
+            _ => &program.attached_fragment_shader,
+        };
+        if !holds_object(attached_shader, shader) {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
         }
+
+        self.proxy.detach_shader(program_handle, shader_handle);
+        attached_shader.set(None);
+        self.did_detach_shader(shader);
         Ok(())
     }
 
@@ -841,7 +864,10 @@ impl<V: Version> RenderingContext<V> {
         }
         self.proxy
             .framebuffer_renderbuffer(target, attachment, renderbuffertarget, renderbuffer_handle);
-        bound_framebuffer.set_renderbuffer_attachment(cx.vm(), attachment, renderbuffer);
+        // NB: GL refuses a renderbuffer that was never bound, and keeps the attachment that it has.
+        if renderbuffer.is_none_or(|renderbuffer| renderbuffer.parent().was_bound()) {
+            bound_framebuffer.set_renderbuffer_attachment(cx.vm(), attachment, renderbuffer);
+        }
         Ok(())
     }
 
@@ -888,7 +914,14 @@ impl<V: Version> RenderingContext<V> {
         }
         self.proxy
             .framebuffer_texture2d(target, attachment, textarget, texture_handle, level);
-        bound_framebuffer.set_texture_attachment(cx.vm(), attachment, texture, textarget, level);
+        let bind_target = if textarget == GL_TEXTURE_2D {
+            GL_TEXTURE_2D
+        } else {
+            GL_TEXTURE_CUBE_MAP
+        };
+        if texture.is_none_or(|texture| self.can_attach_texture(texture, bind_target, level)) {
+            bound_framebuffer.set_texture_attachment(cx.vm(), attachment, texture, textarget, level);
+        }
         Ok(())
     }
 
@@ -901,6 +934,7 @@ impl<V: Version> RenderingContext<V> {
         if !self.has_texture_bound_to(target, TextureTargets::Texture) {
             return Ok(());
         }
+        self.count_texture_mipmaps(target);
         self.proxy.generate_mipmap(target);
         Ok(())
     }
@@ -1015,6 +1049,9 @@ impl<V: Version> RenderingContext<V> {
         shadertype: u32,
         precisiontype: u32,
     ) -> WebIdlResult<Option<Ref<WebGLShaderPrecisionFormat>>> {
+        if ContextState::is_context_lost(self) {
+            return Ok(None);
+        }
         let mut range = [0i32; 2];
         let mut precision = [0i32; 1];
         self.proxy
@@ -1284,6 +1321,7 @@ impl<V: Version> RenderingContext<V> {
             internalformat
         };
 
+        self.count_renderbuffer_memory(1, width, height);
         self.proxy.renderbuffer_storage(target, internalformat, width, height);
         Ok(())
     }
@@ -1551,11 +1589,15 @@ impl<V: Version> RenderingContext<V> {
             program_handle = handle;
         }
 
-        // NB: GL refuses to change the program while transform feedback is active and not paused.
-        if !self.transform_feedback_activity(|activity| activity.is_active_and_unpaused()) {
-            self.current_program.set(program);
-        }
         self.proxy.use_program(program_handle);
+        // NB: GL refuses to change the program while transform feedback is active and not paused, or to one that was never
+        //     linked.
+        // FIXME: It also refuses a program that failed to link, which only the Compositor knows.
+        if program.is_none_or(|program| program.link_count() != 0)
+            && !self.transform_feedback_activity(|activity| activity.is_active_and_unpaused())
+        {
+            self.set_current_program(program);
+        }
         Ok(())
     }
 

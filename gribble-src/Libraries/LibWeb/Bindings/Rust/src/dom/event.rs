@@ -16,19 +16,25 @@ use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{
-    Array, Gc, MarkedVec, Object, Realm, ThrowCompletionOr, Trace, Value, Vm, host_data_of, is_host_instance_of,
+    Array, Gc, MarkedVec, Object, ThrowCompletionOr, Trace, Value, Vm, host_data_of, is_host_instance_of,
 };
 use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventTargetCell, OnMainThreadByContract};
 use libweb_rust::dom::direct_getters::Field;
 use libweb_rust::dom::event::{EVENT_CORE_OFFSET, EventCore, EventKind};
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, ToJs, window_proxy_in_realm};
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::wrap_wrappable;
-use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Interface, InterfaceWrapper, Ref, Wrappable, Wrapped, allocate, cell_into_abi};
+use crate::bindings::dom_node::{DomNode, wrap_wrappable};
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::interface::{
+    Inherits, InlineParent, Interface, InterfaceWrapper, Ref, Wrappable, Wrapped, allocate, cell_into_abi,
+};
 use crate::bindings::world::BrandedCallContext;
+use crate::high_resolution_time::relative_high_resolution_time;
+use libweb_rust::dom::bindings::EventRef;
+use libweb_rust::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, EVENT_INIT_COMPOSED};
 
 /// https://dom.spec.whatwg.org/#dictdef-eventinit
 #[derive(Clone, Copy, Default)]
@@ -50,26 +56,52 @@ unsafe extern "C" {
     fn web_dom_event_window_proxy(window: *mut c_void, which: EventWindowValue) -> *mut c_void;
 }
 
-/// # Safety
-///
-/// The Event of an implementation must be at its start.
-pub(crate) unsafe trait EventInterface: Interface {
-    #[inline(always)]
-    fn event(&self) -> &Event {
-        // SAFETY: Guaranteed by the implementation of the trait.
-        unsafe { &*core::ptr::from_ref(self).cast() }
+pub(crate) trait EventInterface: Interface + InlineParent<Self::BaseEvent> {
+    type BaseEvent: EventInterface;
+
+    fn event(&self) -> &Event;
+}
+
+impl Inherits<Event> for Event {
+    fn parent(&self) -> &Event {
+        self
     }
 }
 
-// SAFETY: Nothing creates an object without the generated bindings.
-#[cfg(not(web_idl_bindings))]
-unsafe impl<T: Interface> EventInterface for T {}
+// SAFETY: Event is the root of the event hierarchy.
+unsafe impl InlineParent<Event> for Event {}
+
+impl EventInterface for Event {
+    type BaseEvent = Event;
+
+    fn event(&self) -> &Event {
+        self
+    }
+}
+
+macro_rules! inherits_event {
+    ($child:ty, $parent:ty, $field:ident) => {
+        $crate::bindings::interface::inherits!($child, $parent, $field);
+
+        impl $crate::dom::event::EventInterface for $child {
+            type BaseEvent = $parent;
+
+            fn event(&self) -> &$crate::dom::event::Event {
+                <$parent as $crate::dom::event::EventInterface>::event(&self.$field)
+            }
+        }
+    };
+}
+
+pub(crate) use inherits_event;
 
 // https://dom.spec.whatwg.org/#interface-event
 #[derive(Trace)]
 #[repr(C)]
 pub(crate) struct Event {
     core: EventCore,
+    /// The uncoarsened moment on the monotonic clock, in milliseconds.
+    unsafe_creation_time: f64,
     #[gc(untraced)]
     interface_wrapper: InterfaceWrapper,
 }
@@ -122,22 +154,27 @@ impl Event {
     pub(crate) const IS_TRUSTED_GETTER: Field = EventCore::IS_TRUSTED_GETTER;
 
     /// https://dom.spec.whatwg.org/#concept-event-create
-    pub(crate) fn new<T: EventInterface>(realm: Gc<Realm>, r#type: &Utf16String, init: &EventInit) -> Self {
-        Self::new_at::<T>(current_high_resolution_time(realm), r#type, init)
+    pub(crate) fn new<T: EventInterface>(r#type: &Utf16String, init: &EventInit) -> Self {
+        Self::new_at::<T>(unsafe_shared_current_time(), r#type, init)
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-create
-    pub(crate) fn new_at<T: EventInterface>(time_stamp: f64, r#type: &Utf16String, init: &EventInit) -> Self {
+    pub(crate) fn new_at<T: EventInterface>(unsafe_creation_time: f64, r#type: &Utf16String, init: &EventInit) -> Self {
         let r#type = Utf16FlyString::from_utf16_string(r#type);
-        Self::new_of_kind::<T>(EventKind::Other, r#type, init, time_stamp)
+        Self::new_of_kind_at::<T>(EventKind::Other, r#type, init, unsafe_creation_time)
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-create
-    pub(crate) fn new_of_kind<T: EventInterface>(
+    pub(crate) fn new_of_kind<T: EventInterface>(kind: EventKind, r#type: Utf16FlyString, init: &EventInit) -> Self {
+        Self::new_of_kind_at::<T>(kind, r#type, init, unsafe_shared_current_time())
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-event-create
+    pub(crate) fn new_of_kind_at<T: EventInterface>(
         kind: EventKind,
         r#type: Utf16FlyString,
         init: &EventInit,
-        time_stamp: f64,
+        unsafe_creation_time: f64,
     ) -> Self {
         // 1. If realm is not given, then set it to null.
         // 2. Let dictionary be the result of converting the JavaScript value undefined to the dictionary type accepted
@@ -154,13 +191,14 @@ impl Event {
         // 2. Set event’s initialized flag.
         // 3. Initialize event’s timeStamp attribute to the relative high resolution coarse time given time and event’s
         //    relevant global object.
+        // OPTIMIZATION: Keep the moment of creation and only convert it to a relative time if timeStamp is read.
         // 4. For each member → value of dictionary: if event has an attribute whose identifier is member, then
         //    initialize that attribute to value.
         // 5. Run the event constructing steps with event and dictionary.
         // NB: PointerEvent runs its steps as it is constructed.
 
         // 6. Return event.
-        let core = EventCore::new(kind, r#type, init.bubbles, init.cancelable, init.composed, time_stamp);
+        let core = EventCore::new(kind, r#type, init.bubbles, init.cancelable, init.composed);
         core.set_initialized(true);
 
         // https://dom.spec.whatwg.org/#concept-event-create
@@ -171,33 +209,34 @@ impl Event {
         // 5. Return event.
         Self {
             core,
+            unsafe_creation_time,
             interface_wrapper: InterfaceWrapper::of::<T>(),
         }
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-create
-    pub(crate) fn create(realm: Gc<Realm>, r#type: &str, bubbles: bool, cancelable: bool, composed: bool) -> Ref<Self> {
+    pub(crate) fn create(r#type: &str, bubbles: bool, cancelable: bool, composed: bool) -> Ref<Self> {
         let init = EventInit {
             bubbles,
             cancelable,
             composed,
         };
-        let r#type = Utf16FlyString::from_utf8(r#type);
-        let time_stamp = current_high_resolution_time(realm);
+        Self::create_with_interned_type(Utf16FlyString::from_utf8(r#type), &init)
+    }
+
+    fn create_with_interned_type(r#type: Utf16FlyString, init: &EventInit) -> Ref<Self> {
         allocate(Vm::of_this_thread(), |_| {
-            Self::new_of_kind::<Self>(EventKind::Other, r#type, &init, time_stamp)
+            Self::new_of_kind::<Self>(EventKind::Other, r#type, init)
         })
     }
 
-    pub(crate) fn create_for_create_event(vm: &Vm, time_stamp: f64) -> Ref<Self> {
-        allocate(vm, |_| {
-            Self::new_at::<Self>(time_stamp, &Utf16String::default(), &EventInit::default())
-        })
+    pub(crate) fn create_for_create_event() -> Ref<Self> {
+        Self::create_with_interned_type(ak::fly_string!(""), &EventInit::default())
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-constructor
     pub(crate) fn construct(
-        cx: &BrandedCallContext<'_>,
+        _: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: EventInit,
     ) -> WebIdlResult<Self> {
@@ -205,7 +244,7 @@ impl Event {
         //    eventInitDict.
         // 2. Initialize event’s type attribute to type.
         // 3. Return event.
-        Ok(Self::new::<Self>(cx.realm(), &r#type, &event_init_dict))
+        Ok(Self::new::<Self>(&r#type, &event_init_dict))
     }
 
     pub(crate) fn core(&self) -> &EventCore {
@@ -347,8 +386,28 @@ impl Event {
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-timestamp
-    pub(crate) fn time_stamp(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-        Ok(self.core.time_stamp())
+    pub(crate) fn time_stamp(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+        // The timeStamp attribute must return the value it was initialized to.
+        Ok(self.time_stamp_for(&settings_object_of_realm(cx.vm(), cx.realm())))
+    }
+
+    /// The original moment for another event signaling the same occurrence.
+    pub(crate) fn unsafe_creation_time(&self) -> f64 {
+        self.unsafe_creation_time
+    }
+
+    pub(crate) fn time_stamp_for(&self, settings: &CppEnvironmentSettingsObject) -> f64 {
+        let (time_origin, cross_origin_isolated_capability) = match settings.initial_document_timing() {
+            Some(initial)
+                if self.unsafe_creation_time < initial.unsafe_replacement_time
+                    && !self.core.uses_current_document_timing() =>
+            {
+                (initial.time_origin, initial.cross_origin_isolated_capability)
+            }
+            _ => (settings.time_origin(), settings.cross_origin_isolated_capability()),
+        };
+        // INTEROP: Like Blink and WebKit, clamp events that predate their global's time origin to zero.
+        relative_high_resolution_time(self.unsafe_creation_time, time_origin, cross_origin_isolated_capability).max(0.0)
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-initialize
@@ -506,6 +565,11 @@ impl AnyEvent {
         unsafe { self.0.as_non_null().cast().as_ref() }
     }
 
+    /// The event as the dispatch in libweb_rust holds it.
+    pub(crate) fn event_ref(&self) -> EventRef {
+        EventRef::of(on_main_thread(), self.cell())
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         cell_into_abi(self.0)
     }
@@ -529,7 +593,6 @@ pub(crate) unsafe extern "C" fn web_dom_event_create(
     bubbles: bool,
     cancelable: bool,
     composed: bool,
-    time_stamp: f64,
 ) -> *mut c_void {
     let init = EventInit {
         bubbles,
@@ -538,7 +601,27 @@ pub(crate) unsafe extern "C" fn web_dom_event_create(
     };
     // SAFETY: Guaranteed by the caller.
     let r#type = unsafe { Utf16FlyString::from_raw_borrowed(r#type) };
-    cell_into_abi(allocate(Vm::of_this_thread(), |_| {
-        Event::new_of_kind::<Event>(EventKind::Other, r#type, &init, time_stamp)
-    }))
+    cell_into_abi(Event::create_with_interned_type(r#type, &init))
+}
+
+/// Creates a trusted event for the dispatch in libweb_rust, whose bubbles, cancelable and composed attributes are as
+/// the EVENT_INIT_* bits `init` say. https://dom.spec.whatwg.org/#concept-event-create
+pub(crate) fn create_trusted_event(event_type: Utf16FlyString, init: u8) -> EventRef {
+    let init = EventInit {
+        bubbles: init & EVENT_INIT_BUBBLES != 0,
+        cancelable: init & EVENT_INIT_CANCELABLE != 0,
+        composed: init & EVENT_INIT_COMPOSED != 0,
+    };
+    AnyEvent::from(Event::create_with_interned_type(event_type, &init)).event_ref()
+}
+
+/// Dispatches `event`, which must not be an activation triggering input event, to `target`, a node, and answers whether
+/// it was not canceled. https://dom.spec.whatwg.org/#concept-event-dispatch
+pub(crate) fn dispatch_an_event_of_the_user_agent(target: DomNode, event: impl Into<AnyEvent>) -> bool {
+    let event = event.into();
+    dom_bindings::dispatch_event(
+        on_main_thread(),
+        event.cell(),
+        dom_bindings::event_target_of_node(target.cell()),
+    )
 }

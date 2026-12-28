@@ -105,6 +105,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.path == "/policy/main":
                 self.wfile.write(b"<iframe src='/policy/frame'></iframe>")
             return
+        if self.path.startswith("/source/"):
+            content_type, body = {
+                "image": ("image/svg+xml", b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+                "frame": ("text/html", b"<!doctype html>"),
+                "worker": ("text/javascript", b"postMessage('running')"),
+                "nested-worker": ("text/javascript", b"postMessage('running')"),
+                "shared-worker": ("text/javascript", b"onconnect = event => event.ports[0].postMessage('running')"),
+            }[self.path.split("/")[3]]
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/before-stall":
             release_downloads.wait()
         if self.path == "/stall":
@@ -153,6 +167,8 @@ with tempfile.TemporaryDirectory() as directory:
     (profile / "config" / "Settings.json").write_text(
         json.dumps(
             {
+                # External list updates can race the fixture and block loopback requests from opaque frames.
+                "backgroundNetworking": {"features": {"contentBlockerSubscriptionUpdates": False}},
                 "contentBlockers": {"enabled": True, "builtInLists": {"easyList": False}},
             }
         )
@@ -193,7 +209,11 @@ with tempfile.TemporaryDirectory() as directory:
                     if (event.detail.name !== 'loadSettings') return;
                     // Wait for the requested full snapshot rather than a partial broadcast.
                     if (!Object.hasOwn(event.detail.data, 'firstRunComplete')) return;
-                    if (waitForIdle && event.detail.data.contentBlockerListUpdateInProgress) {
+                    // Custom rules are published asynchronously to each renderer, independently of list downloads.
+                    const blockers = event.detail.data.contentBlockers;
+                    const applyingFilters = name === 'setCustomContentBlockerFilters'
+                        && (blockers.customFilters !== data || blockers.proceduralCosmeticsStatus === 'updating');
+                    if (waitForIdle && (event.detail.data.contentBlockerListUpdateInProgress || applyingFilters)) {
                         setTimeout(() => ladybird.sendMessage('loadCurrentSettings'), 50);
                         return;
                     }
@@ -221,6 +241,11 @@ with tempfile.TemporaryDirectory() as directory:
         command("url", {"url": "about:settings#blocking"})
         state = settings()
 
+        # Manual batch refreshes must also stay on the local fixture regardless of catalog defaults.
+        for identifier, enabled in state["contentBlockers"]["builtInLists"].items():
+            if enabled:
+                settings("setContentBlockerListEnabled", {"identifier": identifier, "enabled": False})
+        assert not any(settings()["contentBlockers"]["builtInLists"].values())
         # With only the settings WebContent client live, queue a policy change
         # immediately after importing. The in-flight candidate must be rejected
         # against the new revision, without writing its cache or settings row.
@@ -461,6 +486,107 @@ with tempfile.TemporaryDirectory() as directory:
             {"script": "return [frames[0].document.contentType, frames[0].document.body.innerText]", "args": []},
         ) == ["text/html", ""]
         command("window", {"handle": settings_window})
+        settings(
+            "setCustomContentBlockerFilters",
+            "/source/any/\n/source/third-party/$third-party\n/source/domain/$domain=localhost",
+        )
+        command("window", {"handle": page_window})
+        command("url", {"url": f"http://localhost:{server.server_port}/page"})
+        assert (
+            command(
+                "execute/async",
+                {
+                    "script": """
+                const done = arguments[0];
+                const requests = kind => ["any", "third-party", "domain"].map(rule => {
+                    const url = type => `${location.origin}/source/${rule}/${type}/${kind}`;
+                    return `<img src="${url("image")}"><iframe src="${url("frame")}"></iframe>`;
+                }).join("");
+                const dataURL = html => `data:text/html,${encodeURIComponent(html)}`;
+                const kinds = {
+                    page: null,
+                    data: { src: dataURL(requests("data")) },
+                    blob: {
+                        src: dataURL(`<!doctype html><body><script>
+                            const frame = document.createElement("iframe");
+                            const html = ${JSON.stringify(requests("blob"))};
+                            frame.src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+                            document.body.append(frame);
+                        <\\/script>`),
+                    },
+                    srcdoc: { srcdoc: requests("srcdoc") },
+                    sandboxed: { sandbox: "", srcdoc: requests("sandboxed") },
+                    nested: { srcdoc: `<!doctype html><iframe srcdoc='${requests("nested")}'></iframe>` },
+                    blank: {
+                        srcdoc: `<!doctype html><iframe></iframe><script>
+                            const { body } = frames[0].document;
+                            body.innerHTML = ${JSON.stringify(requests("blank"))};
+                            const loads = [...body.children].map(child => new Promise(resolve => {
+                                child.onload = child.onerror = resolve;
+                            }));
+                            parent.blankFrameLoaded = Promise.all(loads);
+                        <\\/script>`,
+                    },
+                };
+                const loads = [];
+                for (const [kind, attributes] of Object.entries(kinds)) {
+                    const container = document.createElement("div");
+                    if (attributes) {
+                        const frame = Object.assign(document.createElement("iframe"), attributes);
+                        attributes.element = frame;
+                        container.append(frame);
+                    } else
+                        container.innerHTML = requests(kind);
+                    for (const child of container.children)
+                        loads.push(new Promise(resolve => (child.onload = child.onerror = resolve)));
+                    document.body.append(container);
+                }
+                Promise.all(loads).then(() => window.blankFrameLoaded).then(() => {
+                    const windows = {
+                        srcdoc: kinds.srcdoc.element.contentWindow,
+                        blank: kinds.blank.element.contentWindow[0],
+                    };
+                    const results = [];
+                    for (const [kind, { Worker, SharedWorker, Blob, URL }] of Object.entries(windows)) {
+                        for (const rule of ["any", "third-party", "domain"]) {
+                            const url = type => `${location.origin}/source/${rule}/${type}/${kind}`;
+                            const outerScript = `const worker = new Worker("${url("nested-worker")}");
+                                worker.onmessage = worker.onerror = () => postMessage("done");`;
+                            const shared = new SharedWorker(url("shared-worker"));
+                            const workers = [
+                                new Worker(url("worker")),
+                                new Worker(URL.createObjectURL(new Blob([outerScript]))),
+                            ];
+                            results.push(new Promise(resolve => (shared.onerror = shared.port.onmessage = resolve)));
+                            for (const worker of workers)
+                                results.push(new Promise(resolve => (worker.onmessage = worker.onerror = resolve)));
+                        }
+                    }
+                    return Promise.all(results);
+                }).then(() => done(true));
+            """,
+                    "args": [],
+                },
+            )
+            is True
+        )
+        # A frame's document that has no host is third-party to every request it makes.
+        expected = {
+            f"/source/{rule}/{type}/{kind}"
+            for rule, kinds in [
+                ("third-party", ["page", "srcdoc", "sandboxed", "nested", "blank"]),
+                ("domain", ["data", "blob"]),
+            ]
+            for kind in kinds
+            for type in ["image", "frame"]
+        } | {
+            f"/source/third-party/{type}/{kind}"
+            for kind in ["srcdoc", "blank"]
+            for type in ["worker", "nested-worker", "shared-worker"]
+        }
+        requested = {path for path in hits if path.startswith("/source/")}
+        assert requested == expected, sorted(requested ^ expected)
+        command("window", {"handle": settings_window})
         settings("setCustomContentBlockerFilters", "")
         command(
             "execute/sync",
@@ -672,7 +798,8 @@ with tempfile.TemporaryDirectory() as directory:
             release_batch_source.set()
         settings()
         deadline = time.monotonic() + 10
-        while not request_batch_image("batch-first"):
+        # Use a fresh URL so a cached failed image cannot mask publication.
+        while not request_batch_image(f"batch-first&probe={time.monotonic_ns()}"):
             assert time.monotonic() < deadline, "First batch exception not installed"
             time.sleep(0.05)
         assert request_batch_image("batch-second"), "Second batch exception missing from the accepted policy"

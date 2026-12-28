@@ -478,7 +478,7 @@ ErrorOr<u64> BrowserOwnedNavigation::adopt_as_download(LexicalPath destination, 
     if (m_native_fetch || (m_state != State::Ready && m_state != State::Sealed) || !m_request_server || !m_original_request_id.has_value())
         return Error::from_string_literal("The browser-owned response is not ready for download");
     m_state = State::Downloading;
-    DownloadRequestContext context {
+    ManagedDownloadRequestContext context {
         .headers = m_request_data.headers,
         .include_credentials = m_request_data.include_credentials,
     };

@@ -284,6 +284,7 @@ public:
     [[nodiscard]] HTTP::Cookie::SameSiteStatus same_site_status() const;
     [[nodiscard]] HTTP::Cookie::SameSiteContext same_site_context() const;
     [[nodiscard]] URL::Origin const* initiator_origin_other_than_client() const;
+    [[nodiscard]] Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status() const { return m_reloaded_document_same_site_status; }
     void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
     [[nodiscard]] bool uses_top_level_navigation_state() const { return m_uses_top_level_navigation_state; }
     void set_uses_top_level_navigation_state(bool uses_top_level_navigation_state) { m_uses_top_level_navigation_state = uses_top_level_navigation_state; }
@@ -421,7 +422,6 @@ public:
 
     [[nodiscard]] NonnullRefPtr<Request> clone() const;
 
-    void add_range_header(u64 first, Optional<u64> const& last);
     void add_origin_header();
 
     [[nodiscard]] bool cross_origin_embedder_policy_allows_credentials() const;

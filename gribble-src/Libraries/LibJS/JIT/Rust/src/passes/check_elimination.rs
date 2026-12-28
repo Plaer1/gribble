@@ -10,9 +10,9 @@
 //! every node, what is known about values (see `Facts`): what kinds of value
 //! they may be, which shapes and elements kinds objects may have, which
 //! prototype chains are valid, which values passed which value checks, and
-//! what named properties, bindings, element counts and elements hold. Loop
-//! headers start optimistically with what holds on entry and are revisited
-//! until the facts along the back edges stop changing.
+//! what named properties, bindings, element counts, elements and entries of
+//! maps hold. Loop headers start optimistically with what holds on entry and
+//! are revisited until the facts along the back edges stop changing.
 //!
 //! Branches on the kind of a value tell their targets what it is, and
 //! become jumps where what is known decides them. So do branches on values
@@ -60,6 +60,7 @@ use crate::ir::Op;
 use crate::ir::ShapeCheck;
 use crate::ir::value;
 use crate::snapshot::CellId;
+use crate::snapshot::Intrinsic;
 use ak::Zone;
 use ak::ZoneBitSet;
 use ak::ZoneVec;
@@ -631,7 +632,8 @@ fn visit_value_branch<'f>(
             Op::ConcatenateStrings { .. } | Op::IntegerToString => {
                 not_empty.set_value_kind(inputs[0], ValueKind::String);
             }
-            Op::ProbeDirectIndexedGetter => not_empty.set_object(inputs[0]),
+            // NB: A read past the end gives undefined, which is no object.
+            Op::ProbeDirectIndexedGetter { reads_past_end: false } => not_empty.set_object(inputs[0]),
             _ => {}
         }
     }
@@ -644,13 +646,13 @@ fn visit_value_branch<'f>(
 /// (or shape) the node accesses, and nothing else.
 fn accesses_properties(op: &Op, index: usize) -> bool {
     match op {
-        Op::CheckObject | Op::CellAddress | Op::InitializeNamed { .. } => index == 0,
+        Op::CheckObject | Op::CellAddress => index == 0,
         Op::CheckShape { .. }
         | Op::ShapeSwitch { .. }
         | Op::LoadNamed { .. }
         | Op::CheckAccessorFunction { .. }
         | Op::LoadAccessorFunction { .. } => true,
-        Op::StoreNamed { .. } | Op::AddNamed { .. } => index != 1,
+        Op::InitializeNamed { .. } | Op::StoreNamed { .. } | Op::AddNamed { .. } => index != 1,
         _ => false,
     }
 }
@@ -746,10 +748,11 @@ fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: 
                 || facts.is_checked_value(value, expected) && can_remove_check(facts, value, Some(Established::Value));
             if !remove {
                 facts.set_checked_value(value, expected);
-                // A checked load of a property or a global binding makes it
-                // known to hold the constant.
-                if let Some(location @ (Location::Named { .. } | Location::GlobalBinding { .. })) =
-                    loaded_location(graph, decisions, value)
+                // A checked load of a property or a binding makes it known
+                // to hold the constant.
+                if let Some(
+                    location @ (Location::Named { .. } | Location::GlobalBinding { .. } | Location::Binding { .. }),
+                ) = loaded_location(graph, decisions, value)
                     && facts.contents(location) == Some(value)
                 {
                     let constant = graph.constant(expected);
@@ -767,7 +770,10 @@ fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: 
         | Op::LoadTypedArrayLength
         | Op::LoadTypedArrayDataOffset
         | Op::LoadDateValue
-        | Op::LoadElementAt { .. } => {
+        | Op::LoadElementAt { .. }
+        | Op::CallIntrinsic {
+            intrinsic: Intrinsic::MapLookup | Intrinsic::WeakMapLookup,
+        } => {
             let location = loaded_location(graph, decisions, node_id).expect("loads load a location");
             remove = reuse_contents(facts, location, node_id, decisions);
         }
@@ -1101,6 +1107,13 @@ fn loaded_location(graph: &Graph, decisions: &Decisions, load: NodeId) -> Option
         Op::LoadDateValue => Location::DateValue {
             object: storage_object(graph, decisions, input(0)),
         },
+        Op::CallIntrinsic {
+            intrinsic: intrinsic @ (Intrinsic::MapLookup | Intrinsic::WeakMapLookup),
+        } => Location::CollectionEntry {
+            collection: input(0),
+            key: input(1),
+            weak: intrinsic == Intrinsic::WeakMapLookup,
+        },
         ref op => {
             let count = ElementCount::loaded_by(op);
             if count.is_none() && !matches!(op, Op::LoadTypedArrayDataOffset) {
@@ -1131,8 +1144,8 @@ fn index_value(graph: &Graph, decisions: &Decisions, index: NodeId) -> NodeId {
 fn storage_object(graph: &Graph, decisions: &Decisions, address: NodeId) -> NodeId {
     // NB: Before value numbering, an object may have several addresses,
     //     and every access of a typed array computes its data address.
-    //     Writes of element counts, which change the storage offset, forget
-    //     the elements of every storage.
+    //     Writes that change the storage offset of a typed array, or how
+    //     objects store their elements, forget the elements of every storage.
     let node = graph.node(address);
     match node.op {
         Op::CellAddress => decisions.value(graph, node.inputs[0]),

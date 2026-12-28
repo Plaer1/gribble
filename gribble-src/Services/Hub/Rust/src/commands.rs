@@ -160,10 +160,10 @@ impl Handler for Rc<Service> {
         reply: Reply<messages::FetchSearchSuggestionsResponse>,
     ) -> Result<(), Misbehavior> {
         self.start_request(
-            message.request_id,
             crate::requests::RequestOptions::suggestions(),
             |options| message.apply(options),
-            move |response| reply.send(messages::FetchSearchSuggestionsResponse { response }),
+            reply,
+            |response| messages::FetchSearchSuggestionsResponse { response },
         );
         Ok(())
     }
@@ -174,16 +174,11 @@ impl Handler for Rc<Service> {
         reply: Reply<messages::PostReportResponse>,
     ) -> Result<(), Misbehavior> {
         self.start_request(
-            message.request_id,
             crate::requests::RequestOptions::report(),
             |options| message.apply(options),
-            move |response| reply.send(messages::PostReportResponse { response }),
+            reply,
+            |response| messages::PostReportResponse { response },
         );
-        Ok(())
-    }
-
-    fn stop_request(&mut self, message: messages::StopRequest) -> Result<(), Misbehavior> {
-        self.requests.stop(message.request_id);
         Ok(())
     }
 
@@ -376,6 +371,22 @@ impl Handler for Rc<Service> {
         Ok(messages::ViewNeedsBeforeunloadCheckResponse { needs_check })
     }
 
+    fn view_close_preflight_state(
+        &mut self,
+        message: messages::ViewClosePreflightState,
+    ) -> Result<messages::ViewClosePreflightStateResponse, Misbehavior> {
+        let view = self.browser.with_traversable(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_confirm_extension_close(
+        &mut self,
+        message: messages::ViewConfirmExtensionClose,
+    ) -> Result<messages::ViewConfirmExtensionCloseResponse, Misbehavior> {
+        let view = self.browser.with_traversable(message.view_id);
+        Ok(message.apply(view))
+    }
+
     fn view_session_history_traversal_items(
         &mut self,
         message: messages::ViewSessionHistoryTraversalItems,
@@ -384,6 +395,22 @@ impl Handler for Rc<Service> {
             -1 | 1 => self.browser.with_traversable(message.view_id),
             _ => None,
         };
+        Ok(message.apply(view))
+    }
+
+    fn view_bookmark_menu_items(
+        &mut self,
+        message: messages::ViewBookmarkMenuItems,
+    ) -> Result<messages::ViewBookmarkMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_tab_menu_items(
+        &mut self,
+        message: messages::ViewTabMenuItems,
+    ) -> Result<messages::ViewTabMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
         Ok(message.apply(view))
     }
 
@@ -410,7 +437,7 @@ impl Handler for Rc<Service> {
         let discarded_tab_state_id = self
             .browser
             .with_traversable(message.view_id)
-            .and_then(|view| view.keep_state_for_discarding());
+            .and_then(|view| view.keep_state_for_discarding(message.generation));
         Ok(messages::ViewKeepStateForDiscardingResponse { discarded_tab_state_id })
     }
 
@@ -651,6 +678,7 @@ impl Handler for Rc<Service> {
         view_ignore_misspelling => ViewIgnoreMisspelling,
         view_learn_misspelling => ViewLearnMisspelling,
         view_do_context_menu_navigation_action => ViewDoContextMenuNavigationAction,
+        view_hide_extension_menu => ViewHideExtensionMenu,
         view_set_reports_session_history => ViewSetReportsSessionHistory,
         view_set_compositor_layer_hidden => ViewSetCompositorLayerHidden,
         view_set_selected_compositor_layers => ViewSetSelectedCompositorLayers,
@@ -662,6 +690,7 @@ impl Handler for Rc<Service> {
         view_set_viewport => ViewSetViewport,
         view_set_system_theme => ViewSetSystemTheme,
         view_set_screen_rects => ViewSetScreenRects,
+        view_allow_scripts_to_close => ViewAllowScriptsToClose,
         view_set_pinned => ViewSetPinned,
         view_set_current_tab_of_window => ViewSetCurrentTabOfWindow,
         view_get_source => ViewGetSource,
@@ -679,7 +708,6 @@ impl Handler for Rc<Service> {
         view_set_page_background_color_to_system_canvas => ViewSetPageBackgroundColorToSystemCanvas,
         view_load => ViewLoad,
         view_load_search_form => ViewLoadSearchForm,
-        view_load_html => ViewLoadHtml,
         view_find_in_page => ViewFindInPage,
         view_set_window_position => ViewSetWindowPosition,
         view_set_window_size => ViewSetWindowSize,

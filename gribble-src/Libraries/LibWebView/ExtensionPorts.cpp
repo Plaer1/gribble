@@ -10,9 +10,6 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/OwnPtr.h>
 #include <AK/Vector.h>
-#include <LibURL/URL.h>
-#include <LibWebView/CanonicalNavigable.h>
-#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionNativeApplication.h>
@@ -104,10 +101,11 @@ static void open(Extension const& extension, PortEnd opener, ExtensionAPIReply c
         return;
     }
     auto arguments_json = MUST(String::formatted("[{},{}]", port_id, event_arguments_tail));
+    auto event = opener.content_script_extension_uuid == extension.user_script_context_id() ? "runtime.onUserScriptConnect"sv : "runtime.onConnect"sv;
     Port port { extension.uuid(), move(opener), {}, false, {} };
     for (auto& receiver : receivers) {
         // NB: The token of the event is the ID of the port, which the document answers with whether it listens.
-        deliver(receiver, "runtime.onConnect"sv, arguments_json, port_id);
+        deliver(receiver, event, arguments_json, port_id);
         port.receivers.append({ move(receiver), true });
     }
     ports().set(port_id, move(port));
@@ -128,22 +126,17 @@ void connect(Extension const& extension, PortEnd opener, String const& sender_js
     open(extension, move(opener), reply, move(receivers), MUST(String::formatted("{},{}", name_json, sender_json)));
 }
 
-void connect_to_tab(Extension const& extension, PortEnd opener, URL::URL const& sender_url, ExtensionAPIReply const& reply, CanonicalTraversable const& traversable, Optional<u64> frame_id, String const& name_json)
+void connect_to_tab(Extension const& extension, PortEnd opener, String const& sender_json, ExtensionAPIReply const& reply, CanonicalTraversable const& traversable, ExtensionTabsAction const& action)
 {
     if (auto result = check_port_limits(extension, opener); result.is_error()) {
         reply(result.release_error(), {});
         return;
     }
-    JsonObject sender;
-    sender.set("id"sv, extension.id());
-    sender.set("url"sv, sender_url.serialize());
     Vector<PortEnd> receivers;
-    ExtensionContentScripts::for_each_document(extension, [&](WebContentPage& page, CanonicalNavigable const& navigable) {
-        if (&page.traversable() != &traversable || (frame_id.has_value() && navigable.extension_frame_id() != *frame_id))
-            return;
-        receivers.append({ page, navigable.active_document().id(), extension.uuid() });
+    ExtensionContentScripts::for_each_message_target(extension, traversable, action, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id, String const& context_id) {
+        receivers.append({ page, document_id, context_id });
     });
-    open(extension, move(opener), reply, move(receivers), MUST(String::formatted("{},{}", name_json, sender.serialized())));
+    open(extension, move(opener), reply, move(receivers), MUST(String::formatted("{},{}", action.string, sender_json)));
 }
 
 static void close_native_port(u64 port_id, Optional<StringView> error)
@@ -279,6 +272,11 @@ static void close_ends(Function<bool(PortEnd const&)> const& is_gone)
         if (port.receivers.remove_all_matching([&](auto const& receiver) { return is_gone(receiver.end); }))
             close_if_without_receivers(port_id);
     }
+}
+
+void user_scripts_revoked(String const& context_id)
+{
+    close_ends([&](PortEnd const& end) { return end.content_script_extension_uuid == context_id; });
 }
 
 void document_did_go_away(WebContentPage const& page, Web::HTML::CrossProcessId document_id)

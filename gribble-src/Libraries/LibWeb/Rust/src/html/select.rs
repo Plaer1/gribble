@@ -16,12 +16,12 @@ use core::cell::Cell;
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
-use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
@@ -45,7 +45,7 @@ pub const SELECT_USER_VALIDITY: u8 = 1 << 0;
 pub const SELECT_IS_OPEN: u8 = 1 << 1;
 /// Whether the chevron icon of the button of the select element is hidden, as its appearance is none.
 pub const SELECT_CHEVRON_ICON_HIDDEN: u8 = 1 << 2;
-/// Whether a task that builds the rows of the list box of the select element again is queued.
+/// Whether the rows of the list box of the select element are built again before style is next computed.
 pub(crate) const SELECT_LIST_BOX_UPDATE_QUEUED: u8 = 1 << 3;
 /// Whether a task that sends the items of the open drop-down box again is queued.
 pub(crate) const SELECT_PICKER_UPDATE_QUEUED: u8 = 1 << 4;
@@ -147,7 +147,7 @@ pub(crate) fn set_user_validity(main_thread: &mut MainThread<'_>, select: NodeRe
         return;
     }
     set_flag(select, SELECT_USER_VALIDITY, flag);
-    hooks::invalidate_style_after_validity_change(main_thread, select);
+    invalidate_after_validity_change(main_thread, select);
 }
 
 /// Counts an option whose cached nearest ancestor select element is `select` as selected, or no longer as selected.
@@ -403,7 +403,7 @@ pub(crate) fn update_selectedness(main_thread: &mut MainThread<'_>, select: Node
 /// may have changed.
 fn selection_changed(main_thread: &mut MainThread<'_>, select: NodeRef) {
     select_rendering::clone_selected_option_into_select_button(main_thread, select);
-    hooks::invalidate_style_after_validity_change(main_thread, select);
+    invalidate_after_validity_change(main_thread, select);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#reset-a-select%27s-selectedness
@@ -588,7 +588,7 @@ pub(crate) fn set_size(main_thread: &mut MainThread<'_>, select: NodeRef, size: 
     let size = if size > 2147483647 { 0 } else { size };
     let local_name = ak::fly_string!("size");
     let value = ak::Utf16String::from_utf8(&size.to_string());
-    set_an_attribute_value(main_thread, select, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(main_thread, select, BorrowedString::of(&local_name), value, None, None);
 }
 
 /// The attribute change steps of select elements.
@@ -651,6 +651,6 @@ pub(crate) fn attribute_change_steps(
 
     // AD-HOC: Changing the required or multiple attribute can change whether the select satisfies its constraints.
     if local_name == b"required" || local_name == b"multiple" {
-        hooks::invalidate_style_after_validity_change(main_thread, select);
+        invalidate_after_validity_change(main_thread, select);
     }
 }

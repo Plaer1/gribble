@@ -6,11 +6,12 @@
 
 use crate::css::css_pixels::CssPixelPoint;
 use crate::layout::node_data::{DomPaintFact, NodeKind, NodeSlotId};
-use crate::painting::chrome_geometry::{PhysicalAxes, maximum_scroll_offset, minimum_scroll_offset};
+use crate::painting::chrome_geometry::{PhysicalAxes, scroll_offset_bounds};
 use crate::painting::display_list::commands::UniqueNodeId;
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::paint_passes::CompositorScrollRefreshOutcome;
 use crate::painting::paint_read::PaintRead;
+use crate::painting::space::Space;
 use crate::painting::{paintable_geometry, scroll_snap};
 use libcompositing_rust::visual_context::{
     CompositorScrollNodeKind, CompositorScrollNodeRecord, CompositorSnapAreaRecord, CompositorSnapContainerRecord,
@@ -40,7 +41,7 @@ pub(crate) fn compositor_scroll_node_kind(
     let wheel_scrollable_axes = wheel_scrollable_axes(paintable);
     if !(wheel_scrollable_axes.horizontal
         || wheel_scrollable_axes.vertical
-        || minimum_scroll_offset(source, paintable) != maximum_scroll_offset(source, paintable)
+        || scroll_offset_bounds(source, paintable).is_some_and(|(minimum, maximum)| minimum != maximum)
         || (!is_viewport && crate::painting::chrome_geometry::keeps_scrolls_along_some_axis(source, paintable)))
     {
         return None;
@@ -91,13 +92,15 @@ pub(crate) fn compositor_scroll_node_record(
             None => VISUAL_VIEWPORT_NODE_INDEX,
         };
     let is_viewport = source.node_kind_if_live(paintable) == Some(NodeKind::Viewport);
-    let scrollport = paintable_geometry::absolute_padding_box_rect(source, paintable);
+    let scrollport =
+        paintable_geometry::page_padding_box_rect(source, paintable).in_space(Space::inside(source, paintable));
     let scrollport_rect = if is_viewport {
         IntRect::new(0, 0, device_viewport_size.width, device_viewport_size.height)
     } else {
         DevicePixelConverter::new(device_pixels_per_css_pixel).rounded_device_rect(scrollport)
     };
     let scale = device_pixels_per_css_pixel;
+    let (minimum_scroll_offset, maximum_scroll_offset) = scroll_offset_bounds(source, paintable).unwrap_or_default();
     let wheel_scrollable_axes = wheel_scrollable_axes(paintable);
     let scroll_boundary_behavior = crate::painting::chrome_geometry::scroll_boundary_behavior(source, paintable);
     CompositorScrollNodeRecord {
@@ -106,8 +109,8 @@ pub(crate) fn compositor_scroll_node_record(
         parent_scroll_node_index,
         scrollport_rect,
         page_step: css_point_to_device_point(scroll_snap::page_scroll_step(source, paintable, scrollport), scale),
-        min_scroll_offset: css_point_to_device_point(minimum_scroll_offset(source, paintable), scale),
-        max_scroll_offset: css_point_to_device_point(maximum_scroll_offset(source, paintable), scale),
+        min_scroll_offset: css_point_to_device_point(minimum_scroll_offset, scale),
+        max_scroll_offset: css_point_to_device_point(maximum_scroll_offset, scale),
         scroll_node_kind,
         pseudo_element_type: generated_for.saturating_sub(1),
         is_viewport,

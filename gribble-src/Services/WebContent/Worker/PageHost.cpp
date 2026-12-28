@@ -179,7 +179,7 @@ void PageHost::request_extension_resource(URL::URL const& url, StringView method
 
 Web::FileSystem::Response PageHost::page_did_request_file_system_operation(Web::HTML::EnvironmentSettingsObject const& environment, Web::FileSystem::Request const& request)
 {
-    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidRequestFileSystemOperation>(environment.id, request);
+    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidRequestFileSystemOperation>(environment.id(), request);
     if (!response)
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
     return response->take_response();
@@ -187,7 +187,7 @@ Web::FileSystem::Response PageHost::page_did_request_file_system_operation(Web::
 
 Optional<Web::FileAPI::AddedBlobURLEntry> PageHost::page_did_add_blob_url_entry(Web::HTML::EnvironmentSettingsObject const& environment, Web::FileAPI::SerializedBlobURLEntry const& entry)
 {
-    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidAddBlobUrlEntry>(environment.id, entry);
+    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidAddBlobUrlEntry>(environment.id(), entry);
     if (!response || !response->url().has_value())
         return {};
     return Web::FileAPI::AddedBlobURLEntry { .url = response->take_url().release_value(), .token = response->token() };
@@ -195,7 +195,7 @@ Optional<Web::FileAPI::AddedBlobURLEntry> PageHost::page_did_add_blob_url_entry(
 
 void PageHost::page_did_remove_blob_url_entries(Web::HTML::EnvironmentSettingsObject const& environment, Vector<Utf16String> const& urls)
 {
-    (void)m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidRemoveBlobUrlEntries>(environment.id, urls);
+    (void)m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidRemoveBlobUrlEntries>(environment.id(), urls);
 }
 
 Optional<Web::FileAPI::SerializedBlobURLEntry> PageHost::page_did_request_blob_url_entry(Utf16String const& url, Optional<URL::BlobURLEntry::Token> token)
@@ -217,7 +217,7 @@ RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageHost::start_dedicated_worker(We
         dbgln("Unable to start a dedicated worker: {}", started_thread.error());
         return {};
     }
-    m_client.async_register_dedicated_worker(move(request), move(started_thread.value().browser_end_of_worker_connection));
+    m_client.async_register_dedicated_worker(move(request), move(started_thread.value().browser_end));
     return move(started_thread.value().link);
 }
 
@@ -329,7 +329,7 @@ void PageHost::page_did_request_service_worker_client_navigation(String client_i
     }));
 }
 
-void PageHost::page_did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId const& client, Web::ServiceWorker::ServiceWorkerId service_worker_id, Function<void(bool, Optional<IPC::TransportHandle>)> on_channel)
+void PageHost::page_did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId const& client, Web::ServiceWorker::ServiceWorkerId service_worker_id, Function<void(bool, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>>)> on_channel)
 {
     m_client.async_did_request_service_worker_fetch_channel(client, service_worker_id, m_client.agent_requests().track([on_channel = move(on_channel)](IPC::ReplyOr<Messages::WebWorkerClient::DidRequestServiceWorkerFetchChannelResponse> reply) {
         if (reply.is_error())

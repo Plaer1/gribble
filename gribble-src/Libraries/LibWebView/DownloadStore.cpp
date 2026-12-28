@@ -59,7 +59,7 @@ static bool is_allowed_request_context_header(StringView name)
     return any_of(allowed_headers, [&](auto allowed) { return name.equals_ignoring_ascii_case(allowed); });
 }
 
-static ErrorOr<void> validate_download_request_context(DownloadRequestContext const& context)
+static ErrorOr<void> validate_download_request_context(ManagedDownloadRequestContext const& context)
 {
     if (context.include_credentials != HTTP::Cookie::IncludeCredentials::Yes
         && context.include_credentials != HTTP::Cookie::IncludeCredentials::No)
@@ -98,7 +98,7 @@ static ErrorOr<void> validate_download_request_context(DownloadRequestContext co
     return {};
 }
 
-ErrorOr<String> serialize_download_request_context(DownloadRequestContext const& context)
+ErrorOr<String> serialize_download_request_context(ManagedDownloadRequestContext const& context)
 {
     TRY(validate_download_request_context(context));
 
@@ -111,7 +111,22 @@ ErrorOr<String> serialize_download_request_context(DownloadRequestContext const&
     }
 
     JsonObject serialized;
-    serialized.set("version"sv, 3);
+    serialized.set("version"sv, context.network_context.has_value() ? 4 : 3);
+    if (auto const& network = context.network_context; network.has_value()) {
+        JsonObject saved;
+        saved.set("page"sv, network->is_started_by_page);
+        saved.set("sameSite"sv, network->same_site_context.status == HTTP::Cookie::SameSiteStatus::SameSite);
+        saved.set("top"sv, network->same_site_context.is_top_level_navigation);
+        saved.set("safe"sv, network->same_site_context.is_safe_method);
+        saved.set("originalSameSite"sv, network->original_same_site_status == HTTP::Cookie::SameSiteStatus::SameSite);
+        saved.set("fixed"sv, network->has_fixed_same_site_status);
+        saved.set("subframe"sv, network->is_subframe_document);
+        saved.set("crossSiteAncestor"sv, network->has_cross_site_ancestor);
+        saved.set("topSite"sv, network->top_level_site.has_value() ? network->top_level_site->to_utf8() : String {});
+        saved.set("frameSite"sv, network->frame_site.has_value() ? network->frame_site->to_utf8() : String {});
+        saved.set("parentSite"sv, network->parent_site.has_value() ? network->parent_site->to_utf8() : String {});
+        serialized.set("network"sv, move(saved));
+    }
     serialized.set("includeCredentials"sv, context.include_credentials == HTTP::Cookie::IncludeCredentials::Yes ? "include"sv : "omit"sv);
     serialized.set("headers"sv, move(headers));
     serialized.set("maximumRetries"sv, context.maximum_retries);
@@ -123,7 +138,7 @@ ErrorOr<String> serialize_download_request_context(DownloadRequestContext const&
     return result;
 }
 
-ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serialized)
+ErrorOr<ManagedDownloadRequestContext> parse_download_request_context(StringView serialized)
 {
     if (serialized.bytes().size() > maximum_request_context_json_bytes)
         return Error::from_string_literal("Serialized download request context exceeds the byte limit");
@@ -133,7 +148,7 @@ ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serial
 
     auto const& object = json.value().as_object();
     auto version = object.get_integer<u32>("version"sv);
-    if (!version.has_value() || (*version != 1u && *version != 2u && *version != 3u) || object.size() != (*version == 1u ? 3uz : *version == 2u ? 5uz : 6uz))
+    if (!version.has_value() || *version < 1u || *version > 4u || object.size() != (*version == 1u ? 3uz : *version + 3uz))
         return Error::from_string_literal("Unsupported serialized download request context");
     auto credential_mode = object.get_string("includeCredentials"sv);
     auto serialized_headers = object.get_array("headers"sv);
@@ -148,7 +163,7 @@ ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serial
     if (!include_credentials.has_value())
         return Error::from_string_literal("Invalid serialized download credential mode");
 
-    DownloadRequestContext context;
+    ManagedDownloadRequestContext context;
     context.include_credentials = *include_credentials;
     if (*version >= 2u) {
         auto maximum_retries = object.get_integer<u8>("maximumRetries"sv);
@@ -158,7 +173,45 @@ ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serial
         context.maximum_retries = *maximum_retries;
         context.retry_delay_ms = *retry_delay_ms;
     }
-    if (*version == 3u) {
+    if (*version == 4u) {
+        auto saved = object.get_object("network"sv);
+        if (!saved.has_value() || saved->size() != 11)
+            return Error::from_string_literal("Invalid download network context");
+        auto flag = [&](StringView name) -> ErrorOr<bool> {
+            auto value = saved->get_bool(name);
+            if (!value.has_value())
+                return Error::from_string_literal("Invalid download context flag");
+            return *value;
+        };
+        auto site = [&](StringView name) -> ErrorOr<Optional<Utf16String>> {
+            auto text = saved->get_string(name);
+            if (!text.has_value())
+                return Error::from_string_literal("Invalid download context site");
+            if (text->is_empty())
+                return Optional<Utf16String> {};
+            auto url = URL::Parser::basic_parse(*text);
+            if (!url.has_value() || url->includes_credentials())
+                return Error::from_string_literal("Invalid download site URL");
+            return Optional<Utf16String> { Utf16String::from_utf8(*text) };
+        };
+        using Status = HTTP::Cookie::SameSiteStatus;
+        context.network_context = DownloadRequestContext::Saved {
+            .is_started_by_page = TRY(flag("page"sv)),
+            .same_site_context = {
+                .status = TRY(flag("sameSite"sv)) ? Status::SameSite : Status::CrossSite,
+                .is_top_level_navigation = TRY(flag("top"sv)),
+                .is_safe_method = TRY(flag("safe"sv)),
+            },
+            .original_same_site_status = TRY(flag("originalSameSite"sv)) ? Status::SameSite : Status::CrossSite,
+            .has_fixed_same_site_status = TRY(flag("fixed"sv)),
+            .top_level_site = TRY(site("topSite"sv)),
+            .frame_site = TRY(site("frameSite"sv)),
+            .is_subframe_document = TRY(flag("subframe"sv)),
+            .parent_site = TRY(site("parentSite"sv)),
+            .has_cross_site_ancestor = TRY(flag("crossSiteAncestor"sv)),
+        };
+    }
+    if (*version >= 3u) {
         auto referrer_text = object.get_string("referrer"sv);
         if (!referrer_text.has_value() || referrer_text->bytes().size() > maximum_request_referrer_bytes)
             return Error::from_string_literal("Invalid serialized download referrer");
@@ -539,7 +592,7 @@ Vector<DownloadRecord> DownloadStore::resumable_downloads()
             if (!segments.has_value())
                 return {};
 
-            Optional<DownloadRequestContext> request_context;
+            Optional<ManagedDownloadRequestContext> request_context;
             if (m_database->result_column<bool>(statement_id, 12)) {
                 if (!m_database->result_column<bool>(statement_id, 14))
                     return {};

@@ -10,6 +10,7 @@
 #include <LibWeb/CSS/StyleEngineBridge.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
@@ -93,59 +94,16 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
             return layout_node->is_anonymous() || layout_node->dom_node(); },
         .attach_generated_image = [](void* context, Compositing::RustFFI::NodeSlotId slot, void const* image) {
             auto& document = *static_cast<Document*>(context);
-            if (Layout::RustFFI::layout_attach_generated_image(document.layout_node_arena().host(), slot, &document, &document.css_image_resources(), image, document.page().client().device_pixels_per_css_pixel()))
+            if (Layout::RustFFI::layout_attach_generated_image(document.layout_node_arena().host(), slot, &document, &document.css_image_resources(), image, document.page().client().device_pixels_per_css_pixel_for_style()))
                 document.m_owed_image_provider_arrived_with_image = true; },
         .attach_style_resources = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, Layout::RustFFI::FfiStyleImageFacts images) {
             auto& document = *static_cast<Document*>(context);
             auto& layout_node = as<Layout::NodeWithStyle>(*static_cast<Layout::Node*>(Layout::RustFFI::render_state_node_shell_if_live(document.layout_node_arena().host(), read, slot)));
-            layout_node.attach_style_resources(CSS::StyleRecordID { images.style_record }, images.holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No); },
+            layout_node.attach_style_resources(CSS::StyleRecordID { images.style_record }, images.holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No, layout_node.dom_node()); },
         .attach_style_images = [](void* context, Compositing::RustFFI::NodeSlotId slot, CSS::ComputedValuesFFI::StyleRecordGroups const* style, DOM::Node const* element) {
             auto& document = *static_cast<Document*>(context);
-            Layout::RustFFI::layout_attach_style_images(document.layout_node_arena().host(), slot, style, &document, &document.css_image_resources(), document.page().client().device_pixels_per_css_pixel(), element); },
+            Layout::RustFFI::layout_attach_style_images(document.layout_node_arena().host(), slot, style, &document, &document.css_image_resources(), document.page().client().device_pixels_per_css_pixel_for_style(), element); },
     };
-}
-
-void Document::update_layout(UpdateLayoutReason reason)
-{
-    update_layout(reason, ThrottledAnimationSamplingScope::Document);
-}
-
-}
-
-namespace Web::DOM {
-
-void Document::update_layout(UpdateLayoutReason reason, ThrottledAnimationSamplingScope animation_sampling_scope)
-{
-    // NB: While the document reads as the layout that flew left it, its layout is up to date as of that frame, and the
-    //     writes made since are set aside behind the ones made meanwhile. A style update now would submit the style
-    //     inputs recorded since ahead of the writes they go with, such as an inline style's declarations, and settle
-    //     the elements over what those writes replace. What was written since is the next layout update's.
-    if (m_reads_layout_as_it_flew)
-        return;
-
-    // The update's waits for the render state are one read, which takes a frame in flight in.
-    Layout::ForcedReadScope read { style_computer().style_engine().render_document() };
-    drain_flown_style_update(read);
-
-    // An image box that owns its image's provider is handed it once the layout update that built the box is over, and
-    // the update lays it out without an image. If the image was already there, the box lays out again with it before
-    // the read goes on. Likewise, a web face a layout reached is requested once the update is over, and the update
-    // runs again in case the face is already there. Only an update that builds another such box or reaches a face no
-    // update reached before can leave one behind again, so this settles.
-    auto update_style_and_layout = [&] {
-        update_style_and_layout_once(read, reason, animation_sampling_scope);
-        while (exchange(m_owed_image_provider_arrived_with_image, false) || exchange(m_requested_wanted_font_faces, false))
-            update_style_and_layout_once(read, reason, animation_sampling_scope);
-    };
-
-    update_style_and_layout();
-
-    // AD-HOC: A scroll-state() query against a container that has not been snapshotted yet reads no state. Like other
-    //         engines, take such a container's first snapshot as soon as its layout is known, so that the style it
-    //         decides is right before the next rendering update. Later changes of its state wait for that update. A
-    //         document no such query asked about has nothing to snapshot, which is known without asking for layout.
-    while (has_scroll_state_query_containers() && layout_is_up_to_date() && RustFFI::rust_css_snapshot_post_layout_state(this, read, true))
-        update_style_and_layout();
 }
 
 Layout::RustFFI::FfiLayoutUpdateInputs Document::first_layout_round_inputs() const
@@ -170,32 +128,103 @@ bool Document::let_layout_fly(Layout::RustFFI::FfiFlightBlocker blocker)
         style_computer().end_style_record_view_epoch();
     };
     update_style();
-    auto navigable = this->navigable();
-    if (!navigable || navigable->active_document().ptr() != this || !m_layout_node_arena)
-        return false;
-    // The style update may have given the document what keeps its layout in step, such as the first animation that
-    // names its timeline.
-    blocker = HTML::main_thread_event_loop().style_flight_blocker(*this);
-    if (blocker != Layout::RustFFI::FfiFlightBlocker::None)
-        return false;
-    Layout::ForcedReadScope read { *this };
-    update_highlight_states_if_needed(read);
-    auto inputs = first_layout_round_inputs();
-    if (!Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, &inputs, blocker))
-        return false;
-    m_svg_paint_resource_changes_when_layout_flew = m_svg_paint_resource_changes;
-    return true;
+    return let_first_layout_round_fly() == FirstLayoutRound::Flies;
 }
 
-bool Document::take_flown_layout_in()
+// What script writes beside a style update comes after the whole rendering update, so the update's layout goes on from the
+// style as it flew: the writes wait, those of style held as they were beside the update, and the others set aside.
+Document::LayoutOfFlownStyle Document::let_layout_of_flown_style_fly()
+{
+    auto& event_loop = HTML::main_thread_event_loop();
+    auto navigable = this->navigable();
+    if (!has_flown_style_update() || !m_layout_node_arena || !navigable || navigable->active_document().ptr() != this
+        || event_loop.style_flight_blocker(*this) != Layout::RustFFI::FfiFlightBlocker::None)
+        return LayoutOfFlownStyle::TakesInWritesBeside;
+    auto* host = m_layout_node_arena->host();
+    // NB: A read that waited for the style update but left it undrained had what was written before it applied, all but the
+    //     style held for the drain.
+    if (Layout::RustFFI::document_host_applied_writes_beside_flown_style(host))
+        return LayoutOfFlownStyle::TakesInWritesBeside;
+    // NB: The layout takes these in from the document rather than from its writes.
+    if (!m_elements_with_pending_top_layer_membership_change.is_empty() || !m_list_owners_pending_item_renumber.is_empty() || !m_list_owners_with_stale_item_counters.is_empty())
+        return LayoutOfFlownStyle::TakesInWritesBeside;
+
+    style_computer().begin_style_record_view_epoch();
+    ScopeGuard end_style_record_view_epoch = [&] {
+        style_computer().end_style_record_view_epoch();
+    };
+    auto const svg_paint_resource_changes_beside_style = m_svg_paint_resource_changes - m_svg_paint_resource_changes_when_style_flew;
+    // NB: The layout is not up to date until the round that flies here has landed, and the drain asks whether it is.
+    WritesSetAside writes_set_aside { *this };
+    {
+        Layout::ForcedReadScope read { *this };
+        drain_flown_style_update(read);
+        // NB: What the drain published waits behind what script published beside the update, so they can not be told
+        //     apart.
+        if (Layout::RustFFI::document_host_holds_publication_of_style_drain(host))
+            return LayoutOfFlownStyle::TakesInWritesBeside;
+        if (!m_elements_with_pending_top_layer_membership_change.is_empty() || !m_list_owners_pending_item_renumber.is_empty() || !m_list_owners_with_stale_item_counters.is_empty())
+            return LayoutOfFlownStyle::TakesInWritesBeside;
+    }
+    auto record_last_remembered_sizes = [&] {
+        Layout::RustFFI::render_state_record_last_remembered_sizes(host, false);
+    };
+    if (let_first_layout_round_fly() == FirstLayoutRound::Flies) {
+        // NB: The changes script made to the paint resources beside the style update are not the layout's.
+        m_svg_paint_resource_changes_when_layout_flew = m_svg_paint_resource_changes - svg_paint_resource_changes_beside_style;
+        record_last_remembered_sizes();
+        return LayoutOfFlownStyle::Flies;
+    }
+    if (event_loop.style_flight_blocker(*this) != Layout::RustFFI::FfiFlightBlocker::None || !layout_is_up_to_date())
+        return LayoutOfFlownStyle::TakesInWritesBeside;
+    m_flown_layout_may_go_on = false;
+    // NB: Style alone may have made the focused area not focusable, as where it hides it in place.
+    m_focus_fixup_rule_may_apply_after_flown_layout = DOM::RustFFI::rust_html_focus_fixup_rule_may_apply_after_layout(focused_area().ptr());
+    m_svg_paint_resource_changes_when_layout_flew = m_svg_paint_resource_changes - svg_paint_resource_changes_beside_style;
+    record_last_remembered_sizes();
+    return LayoutOfFlownStyle::UpToDate;
+}
+
+Document::FirstLayoutRound Document::let_first_layout_round_fly()
 {
     auto navigable = this->navigable();
     if (!navigable || navigable->active_document().ptr() != this || !m_layout_node_arena)
-        return false;
+        return FirstLayoutRound::DoesNotFly;
+    // The style update may have given the document what keeps its layout in step, such as the first animation that
+    // names its timeline.
+    auto blocker = HTML::main_thread_event_loop().style_flight_blocker(*this);
+    if (blocker != Layout::RustFFI::FfiFlightBlocker::None)
+        return FirstLayoutRound::DoesNotFly;
+    Layout::ForcedReadScope read { *this };
+    update_highlight_states_if_needed(read);
+    bool focus_fixup_rule_may_apply = DOM::RustFFI::rust_html_focus_fixup_rule_may_apply_after_layout(focused_area().ptr());
+    auto inputs = first_layout_round_inputs();
+    auto flight = Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, &inputs, blocker);
+    if (flight == Layout::RustFFI::FfiFirstLayoutRoundFlight::DoesNotFly)
+        return FirstLayoutRound::DoesNotFly;
+    // NB: Intersections are observed in the layout that flies, so no read has it skipped.
+    if (has_intersection_observation_targets())
+        Layout::RustFFI::document_host_keep_unbegun_round(m_layout_node_arena->host());
+    m_focus_fixup_rule_may_apply_after_flown_layout = focus_fixup_rule_may_apply;
+    m_flown_layout_may_go_on = flight == Layout::RustFFI::FfiFirstLayoutRoundFlight::FliesAndMayNotBeTheLast;
+    m_svg_paint_resource_changes_when_layout_flew = m_svg_paint_resource_changes;
+    return FirstLayoutRound::Flies;
+}
+
+Document::FlownLayout Document::take_flown_layout_in(StyleLeftNothingToLayOut style_left_nothing_to_lay_out)
+{
+    auto navigable = this->navigable();
+    if (!navigable || navigable->active_document().ptr() != this || !m_layout_node_arena)
+        return FlownLayout::GoesOn;
     Layout::ForcedReadScope read { *this };
     auto* host = m_layout_node_arena->host();
     style_computer().begin_style_record_view_epoch();
-    bool laid_out = Layout::RustFFI::render_state_take_flown_layout_in(host, read);
+    // NB: A frame that is waited for skips the layout it has not begun, as what waits lays out again. The rendering update
+    //     goes on from that layout, so it runs first.
+    Layout::RustFFI::document_host_take_whole_frame_in(host, read);
+    bool laid_out = style_left_nothing_to_lay_out == StyleLeftNothingToLayOut::Yes
+        ? !has_size_containers_needing_evaluation_after_layout(read)
+        : Layout::RustFFI::render_state_take_flown_layout_in(host, read);
     style_computer().end_style_record_view_epoch();
     hand_svg_root_natural_size_to_container(read);
     page().client().flush_pending_dom_mutations();
@@ -204,75 +233,65 @@ bool Document::take_flown_layout_in()
     // lay the document out.
     if (CSS::web_css_request_wanted_pending_faces())
         m_requested_wanted_font_faces = true;
-    return laid_out && !m_owed_image_provider_arrived_with_image && !m_requested_wanted_font_faces;
+    if (!laid_out || m_owed_image_provider_arrived_with_image)
+        return FlownLayout::GoesOn;
+    // As after a layout update, the scroll offsets follow the layout before intersections are observed in it.
+    navigable->clamp_viewport_scroll_offset();
+    if (m_needs_scroll_container_resnap) {
+        navigable->re_snap_scroll_containers_after_layout_change(read);
+        page().client().flush_pending_dom_mutations();
+    }
+    return m_requested_wanted_font_faces ? FlownLayout::RequestedFontFaces : FlownLayout::LaidOut;
+}
+
+bool Document::layout_may_move_scroll_offsets() const
+{
+    auto navigable = this->navigable();
+    if (!navigable || !m_layout_node_arena)
+        return false;
+    return m_may_have_scroll_snap_areas || !navigable->viewport_scroll_offset().is_zero()
+        || Layout::RustFFI::document_host_may_have_scrolled_boxes(m_layout_node_arena->host());
+}
+
+bool Document::wrote_style_beside_flown_style_update() const
+{
+    return Layout::RustFFI::document_host_wrote_style(style_computer().style_engine().render_document().host());
+}
+
+bool Document::has_queued_writes_that_may_stale_layout() const
+{
+    return !m_elements_with_pending_top_layer_membership_change.is_empty()
+        || (m_layout_node_arena && Layout::RustFFI::document_host_queued_writes_may_stale_layout(m_layout_node_arena->host()));
+}
+
+Document::WritesSetAside::WritesSetAside(Document& document)
+    : m_document(document)
+{
+    // NB: Script reads the document as it wrote it, so the reactions to a promise that is resolved meanwhile wait.
+    HTML::main_thread_event_loop().defer_microtask_checkpoints();
+    Layout::RustFFI::document_host_set_writes_aside(m_document->layout_node_arena().host());
+}
+
+Document::WritesSetAside::~WritesSetAside()
+{
+    // A recording made while the writes were set aside painted without them, and took the requests to record they made.
+    if (Layout::RustFFI::document_host_queue_writes_set_aside(m_document->layout_node_arena().host()))
+        m_document->set_needs_repaint(InvalidateDisplayList::PaintCommandsAndHitTestList);
+    m_document->style_computer().style_engine().did_queue_writes_set_aside();
+    HTML::main_thread_event_loop().resume_microtask_checkpoints();
 }
 
 Document::LayoutAsItFlew::LayoutAsItFlew(Document& document)
     : m_document(document)
+    , m_writes_set_aside(document)
 {
     VERIFY(!m_document->m_reads_layout_as_it_flew);
-    Layout::RustFFI::document_host_set_writes_aside(m_document->layout_node_arena().host());
     m_document->m_reads_layout_as_it_flew = true;
 }
 
 Document::LayoutAsItFlew::~LayoutAsItFlew()
 {
     m_document->m_reads_layout_as_it_flew = false;
-    // A recording made while the writes were set aside painted without them, and took the requests to record they made.
-    if (Layout::RustFFI::document_host_queue_writes_set_aside(m_document->layout_node_arena().host()))
-        m_document->set_needs_repaint(InvalidateDisplayList::PaintCommandsAndHitTestList);
-}
-
-void Document::update_style_and_layout_once(Layout::BegunRead const& read, UpdateLayoutReason reason, ThrottledAnimationSamplingScope animation_sampling_scope)
-{
-    auto navigable = this->navigable();
-    if (!navigable || navigable->active_document().ptr() != this)
-        return;
-
-    // Internal layout dependencies do not observe compositor animation values.
-    if (reason != UpdateLayoutReason::HTMLEventLoopRenderingUpdate
-        && reason != UpdateLayoutReason::ChildDocumentStyleUpdate
-        && animation_sampling_scope == ThrottledAnimationSamplingScope::Document)
-        flush_throttled_animation_style_update();
-
-    // The stabilization epoch defers microtask checkpoints. It ends after the cleanup below, so that a checkpoint that a
-    // re-snap's scroll reaches doesn't run script while the update is still going, which could leave its caller reading
-    // layout that the script made stale.
-    begin_style_stabilization_epoch();
-    ScopeGuard end_stabilization_epoch = [&] {
-        end_style_stabilization_epoch();
-    };
-
-    auto& arena = layout_node_arena();
-    ScopeGuard guard = [&] {
-        if (m_needs_scroll_container_resnap) {
-            if (auto navigable = this->navigable(); navigable && navigable->active_document().ptr() == this)
-                navigable->re_snap_scroll_containers_after_layout_change(read);
-        }
-
-        page().client().flush_pending_dom_mutations();
-    };
-
-    // Keep shared style records alive across both style and layout, so temporary views
-    // during layout tree construction and layout do not need individual record pins.
-    style_computer().begin_style_record_view_epoch();
-    ScopeGuard end_style_record_view_epoch = [&] {
-        style_computer().end_style_record_view_epoch();
-    };
-
-    Layout::RustFFI::FfiLayoutUpdateInputs inputs {
-        .reason_is_inspect_devtools_layout_data = reason == UpdateLayoutReason::InspectDevToolsLayoutData,
-        .is_template_contents_document = created_for_appropriate_template_contents(),
-    };
-    Layout::RustFFI::render_state_update_layout(arena.host(), &read, &inputs);
-    // A pass that reached a web face still waiting on its load cannot start the fetch itself: the fetch, the
-    // font-display timer and the load-event delayer are all document state. It leaves the face's number behind instead,
-    // and the request happens here, once the pass has ended and in the same rendering update. A face that resolves as it
-    // is requested, as a local() one does, changes the fonts the pass picked.
-    if (CSS::web_css_request_wanted_pending_faces())
-        m_requested_wanted_font_faces = true;
-
-    hand_svg_root_natural_size_to_container(read);
 }
 
 // An <embed> or <object> showing this document is sized from its <svg> document element, whose natural size only this
@@ -300,7 +319,7 @@ void Document::hand_svg_root_natural_size_to_container(Layout::BegunRead const& 
             if (!container)
                 navigable->set_natural_size_of_active_document_for_remote_container(size);
             else
-                container->set_natural_size_of_content_document(size);
+                HTML::set_natural_size_of_content_document(*container, size);
         }
     }
 }

@@ -943,7 +943,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             AvailableSpace {
                 inline_size: self.flex_items[index]
                     .main_size
-                    .map(|size| AvailableSize::definite(clamp_to_max_dimension_value(size)))
+                    .map(AvailableSize::definite)
                     .unwrap_or(AvailableSize::Indefinite),
                 block_size: AvailableSize::Indefinite,
             }
@@ -2485,10 +2485,18 @@ impl<'pass> FlexFormattingContext<'pass> {
         }
         // NB: Across a horizontal cross axis, only an item in a vertical writing mode, whose baselines run along that
         //     axis, aligns by its last baseline. Other items take its fallback alignment.
-        if self.cross_axis_is_horizontal()
-            && (self.run.pass.frame.is_transposed() || style.writing_mode() == writing_mode::HORIZONTAL_TB)
-        {
-            return false;
+        //     In a transposed frame, that axis is the physical vertical one, along which an item in horizontal-tb has
+        //     its baselines, and where the dominant baseline is central, the other items synthesize theirs.
+        if self.cross_axis_is_horizontal() {
+            let has_baselines_across_cross_axis = if self.run.pass.frame.is_transposed() {
+                style.writing_mode() == writing_mode::HORIZONTAL_TB
+                    || formatting_context::dominant_baseline_is_central(self.style(self.run.box_))
+            } else {
+                style.writing_mode() != writing_mode::HORIZONTAL_TB
+            };
+            if !has_baselines_across_cross_axis {
+                return false;
+            }
         }
         if style.align_self() == align_self::AUTO {
             self.container.style.align_items_is_last_baseline()
@@ -2574,7 +2582,41 @@ impl<'pass> FlexFormattingContext<'pass> {
         sizing.measure_content_inline_sizes_ahead(measurements);
     }
 
+    /// Whether the flex base size or the automatic minimum size of an item of a column container is the block size of the
+    /// item's content.
+    fn main_size_needs_content_block_size(&self, index: usize) -> bool {
+        match self.used_flex_basis_for_item(index) {
+            UsedFlexBasis::Content => true,
+            UsedFlexBasis::Size { .. } => {
+                !self.is_legacy_webkit_box()
+                    && !self.has_main_min_size(index)
+                    && !self.flex_item_details[index].inputs.is_scroll_container
+                    && self.specified_size_suggestion(index).is_none()
+            }
+        }
+    }
+
+    fn lay_out_main_size_measurements_ahead(&self) {
+        if self.main_axis_is_horizontal() {
+            return;
+        }
+        self.lay_out_block_size_measurements_ahead(|index| {
+            self.main_size_needs_content_block_size(index)
+                .then(|| self.intrinsic_block_inline_size(index))
+        });
+    }
+
     fn lay_out_fit_content_cross_size_measurements_ahead(&self) {
+        self.lay_out_block_size_measurements_ahead(|index| {
+            if !self.hypothetical_cross_size_is_fit_content_block_size(index) {
+                return None;
+            }
+            self.flex_items[index].main_size.map(clamp_to_max_dimension_value)
+        });
+    }
+
+    /// Measures the content block sizes of items ahead, each at the inline size that `measured_inline_size` gives for it.
+    fn lay_out_block_size_measurements_ahead(&self, measured_inline_size: impl Fn(usize) -> Option<CssPixels>) {
         let candidates = self.fork_candidates();
         if candidates.is_empty() {
             return;
@@ -2583,12 +2625,10 @@ impl<'pass> FlexFormattingContext<'pass> {
         let constraints = self.item_containing_block_constraints();
         let shapes = candidates
             .into_iter()
-            .filter(|&index| self.hypothetical_cross_size_is_fit_content_block_size(index))
             .filter_map(|index| {
-                let inline_size = clamp_to_max_dimension_value(self.flex_items[index].main_size?);
                 sizing.max_content_block_size_run_shape(
                     sizing_context::SizedBox::new(self.flex_items[index].box_, &self.flex_item_details[index].cells),
-                    inline_size,
+                    measured_inline_size(index)?,
                     constraints,
                 )
             })
@@ -2695,7 +2735,7 @@ impl<'pass> FlexFormattingContext<'pass> {
                 AvailableSpace {
                     inline_size: self.flex_items[index]
                         .main_size
-                        .map(|size| AvailableSize::definite(clamp_to_max_dimension_value(size)))
+                        .map(AvailableSize::definite)
                         .unwrap_or(AvailableSize::Indefinite),
                     block_size: AvailableSize::Indefinite,
                 },
@@ -3342,7 +3382,7 @@ impl<'pass> FlexFormattingContext<'pass> {
                 largest = largest.max(outer);
                 continue;
             };
-            let group = &mut collected[usize::from(self.item_aligns_by_last_baseline(index))];
+            let group = &mut collected[usize::from(self.item_baseline_group_aligns_at_end(index))];
             let after = outer - baseline;
             *group = Some(group.map_or((baseline, after), |(before_max, after_max)| {
                 (before_max.max(baseline), after_max.max(after))
@@ -3359,19 +3399,13 @@ impl<'pass> FlexFormattingContext<'pass> {
     }
 
     /// The distance from the item's hypothetical outer cross-start edge to its baseline, as the item lays out at its
-    /// used main size, for the items whose baselines size the line: those with a horizontal inline axis that
-    /// participate in baseline alignment in a vertical cross axis.
+    /// used main size, for the items whose baselines size the line: those that participate in baseline alignment in a
+    /// vertical cross axis.
     fn measured_baseline_from_cross_start(&self, index: usize) -> Option<CssPixels> {
-        if self.cross_axis_is_horizontal()
-            || self.run.pass.frame.is_transposed()
-            || !self.item_participates_in_baseline_alignment(index)
-        {
-            return None;
-        }
-        // NB: The measurement lays the item out with an indefinite block size, which an item with a definite cross size
-        //     may lay out differently (a percentage block size inside it resolves only against the definite size), so
-        //     such an item sizes the line by its outer size.
-        if self.has_definite_cross_size(index) {
+        let synthesizes_central_baseline_in_transposed_frame = self.run.pass.frame.is_transposed()
+            && self.item_baseline_is_synthesized(index)
+            && formatting_context::dominant_baseline_is_central(self.style(self.run.box_));
+        if self.cross_axis_is_horizontal() || !self.item_participates_in_baseline_alignment(index) {
             return None;
         }
         let item = &self.flex_items[index];
@@ -3385,23 +3419,45 @@ impl<'pass> FlexFormattingContext<'pass> {
             Some(item.hypothetical_cross_size),
         );
         let collapsed = metrics.uses_collapsing_borders_model();
+        if synthesizes_central_baseline_in_transposed_frame {
+            return Some(
+                self.synthesized_baseline_of_item(index)
+                    .distance_from_margin_box_start(&metrics),
+            );
+        }
         if self.item_baseline_is_synthesized(index) {
             return Some(
                 metrics.margin_box_top(collapsed) + item.hypothetical_cross_size + metrics.border_box_bottom(collapsed),
             );
+        }
+        // FIXME: The content baselines of a line-clamp container don't stop at its clamp point yet, so it sizes the line
+        //        by its outer size.
+        if block_formatting_context::is_line_clamp_container(&self.facts(item.box_)) {
+            return None;
         }
         let baseline_set = self.item_baseline_set_in_frame(index);
         // NB: Where the measurement gives no baselines to go by, the item's laid-out baseline may still come from its
         //     contents (a size-contained box keeps them), so it sizes the line by its outer size. So does an item the
         //     measurement lays out at another block size than its hypothetical cross size (where a minimum size or an
         //     aspect ratio sizes it), as its contents may then lay out differently.
+        // NB: An item with a definite cross size lays out at it, as a percentage block size inside it resolves only
+        //     against the definite size.
+        let definite_cross_size = self
+            .has_definite_cross_size(index)
+            .then_some(item.hypothetical_cross_size);
         let (content_baselines, measured_block_size) = self.sizing().content_baselines_at_inline_size(
             item.box_,
             item.main_size?,
+            definite_cross_size,
             self.item_containing_block_constraints(),
         )?;
-        if measured_block_size != item.hypothetical_cross_size {
+        if definite_cross_size.is_none() && measured_block_size != item.hypothetical_cross_size {
             return None;
+        }
+        if baseline_set == formatting_context::BaselineSet::Last
+            && let Some(baseline) = self.scroll_container_last_baseline_with(index, content_baselines, &metrics)
+        {
+            return Some(baseline);
         }
         Some(formatting_context::box_baseline_with_content_baselines(
             &self.run.pass,
@@ -3484,7 +3540,10 @@ impl<'pass> FlexFormattingContext<'pass> {
         item.alignment_facts.alignment.position == SelfPosition::Baseline
             && !item.margins.cross_before_is_auto
             && !item.margins.cross_after_is_auto
-            && (!self.item_baseline_is_synthesized(index) || !self.run.pass.frame.is_transposed())
+            && (!self.item_baseline_is_synthesized(index)
+                || !self.run.pass.frame.is_transposed()
+                || self.cross_axis_is_horizontal()
+                || formatting_context::dominant_baseline_is_central(self.style(self.run.box_)))
     }
 
     /// Whether the item is placed flush against the right edge of the line, aligned with the other items there by the
@@ -3541,6 +3600,16 @@ impl<'pass> FlexFormattingContext<'pass> {
                 // https://drafts.csswg.org/css-align-3/#synthesize-baseline
                 // The alphabetic baseline is synthesized from the line-under edge of the border box: its left edge
                 // across the physical horizontal axis, and its bottom edge across the physical vertical one.
+                // NB: Where the dominant baseline is central, it is synthesized halfway between the border box edges.
+                None if self.run.pass.frame.is_transposed()
+                    && formatting_context::dominant_baseline_is_central(self.style(self.run.box_)) =>
+                {
+                    metrics.margin_left()
+                        + (metrics.border_box_left(collapsed)
+                            + metrics.content_inline_size()
+                            + metrics.border_box_right(collapsed))
+                            / 2
+                }
                 None if self.run.pass.frame.is_transposed() => {
                     margin_box_left + metrics.content_inline_size() + metrics.border_box_right(collapsed)
                 }
@@ -3549,6 +3618,14 @@ impl<'pass> FlexFormattingContext<'pass> {
         }
         if self.item_baseline_is_synthesized(index) {
             let collapsed = metrics.uses_collapsing_borders_model();
+            // NB: Where the dominant baseline is central, it is synthesized halfway between the border box edges.
+            if self.run.pass.frame.is_transposed()
+                && formatting_context::dominant_baseline_is_central(self.style(self.run.box_))
+            {
+                return self
+                    .synthesized_baseline_of_item(index)
+                    .distance_from_margin_box_start(metrics);
+            }
             return metrics.margin_box_top(collapsed)
                 + metrics.content_block_size()
                 + metrics.border_box_bottom(collapsed);
@@ -3562,12 +3639,12 @@ impl<'pass> FlexFormattingContext<'pass> {
             baseline_set,
             extras.content_baselines,
         );
-        if !self.run.pass.frame.is_transposed() {
-            return baseline;
-        }
         if baseline_set == formatting_context::BaselineSet::Last
             && let Some(baseline) = self.scroll_container_last_baseline(index)
         {
+            return baseline;
+        }
+        if !self.run.pass.frame.is_transposed() {
             return baseline;
         }
         // https://drafts.csswg.org/css-writing-modes-4/#line-orientation
@@ -3597,27 +3674,38 @@ impl<'pass> FlexFormattingContext<'pass> {
         }
     }
 
-    /// For an item that is a scroll container in a vertical container, the last baseline of its contents, from its
-    /// margin-box block-start edge, both to align by and to give the container.
+    /// For an item that is a scroll container, the last baseline of its contents, from its margin-box block-start edge,
+    /// both to align by and to give the container.
     fn scroll_container_last_baseline(&self, index: usize) -> Option<CssPixels> {
+        let extras = &self.flex_item_details[index];
+        self.scroll_container_last_baseline_with(index, extras.content_baselines, &extras.cells)
+    }
+
+    /// The last baseline `scroll_container_last_baseline` gives an item whose contents give it `content_baselines`, at
+    /// the size `metrics` gives it.
+    fn scroll_container_last_baseline_with(
+        &self,
+        index: usize,
+        content_baselines: formatting_context::DerivedBaselines,
+        metrics: &impl BoxMetricCells,
+    ) -> Option<CssPixels> {
         let box_ = self.flex_items[index].box_;
         let extras = &self.flex_item_details[index];
-        let last = extras.content_baselines.last?;
-        // INTEROP: In a vertical flex container, other engines align a scroll container by the last baseline of its
-        //          contents, rather than by its block-end margin edge.
+        let last = content_baselines.last?;
+        // INTEROP: Like other engines, a scroll container is aligned by the last baseline of its contents, rather than
+        //          by its block-end margin edge. A flex item is no block-level or inline-level box, which the legacy
+        //          rule for scroll containers covers.
         // FIXME: So would a line-clamp container, by its last line before the clamp point, but its content baselines
         //        don't stop there yet.
-        if !self.run.pass.frame.is_transposed()
-            || !self.facts(box_).is_scroll_container()
+        if !self.facts(box_).is_scroll_container()
             || block_formatting_context::is_line_clamp_container(&self.facts(box_))
         {
             return None;
         }
-        let metrics = &extras.cells;
         let collapsed = metrics.uses_collapsing_borders_model();
         // https://drafts.csswg.org/css-writing-modes-4/#line-orientation
         let last = if extras.inputs.style.writing_mode() == writing_mode::VERTICAL_LR {
-            last + extras.content_baselines.last_mirror_shift
+            last + content_baselines.last_mirror_shift
         } else {
             last
         };
@@ -3732,7 +3820,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             //     cross-start edge is moved, as a whole, to that edge.
             // NB: Across a horizontal cross axis, the lines are aligned already, so the start of this one is half its
             //     cross size before its center. Otherwise the items are still placed around the center of their line.
-            let line_start = if self.cross_axis_is_horizontal() && !self.run.pass.frame.is_transposed() {
+            let line_start = if self.cross_axis_is_horizontal() {
                 self.flex_lines[line_index].cross_center - line_cross_size / 2
             } else {
                 -(line_cross_size / 2)
@@ -4076,11 +4164,7 @@ impl<'pass> FlexFormattingContext<'pass> {
                 .percentage_block_insets_of_root_children_have_definite_basis(&self.container_cells),
         );
         debug_assert_eq!(plan.fc_type, formatting_context::FormattingContextType::Block);
-        Some(formatting_context::ChildRunShape {
-            node,
-            key: fc_run_cache::LayoutRequest::new(&self.run.pass, plan.fc_type, plan.input, cells),
-            root_containing_block: plan.root_containing_block,
-        })
+        Some(plan.into_shape(&self.run.pass, node, cells))
     }
 
     /// Whether the table box in the wrapper of item `index` has a block size of its own that gives its rows a minimum,
@@ -4317,11 +4401,11 @@ impl<'pass> FlexFormattingContext<'pass> {
                     flex_basis: if style.flex_basis_is_content() {
                         "content".to_string()
                     } else {
-                        crate::css::serialize::serialize_computed_size(style.flex_basis())
+                        style.flex_basis().serialize()
                     },
-                    main_size_property: crate::css::serialize::serialize_computed_size(main_size_property),
-                    main_min_size_property: crate::css::serialize::serialize_computed_size(main_min_size_property),
-                    main_max_size_property: crate::css::serialize::serialize_computed_size(main_max_size_property),
+                    main_size_property: main_size_property.serialize(),
+                    main_min_size_property: main_min_size_property.serialize(),
+                    main_max_size_property: main_max_size_property.serialize(),
                     flex_grow: self.flex_item_details[index].inputs.flex_grow_factor,
                     flex_shrink: self.flex_item_details[index].inputs.flex_shrink_factor,
                 });
@@ -4973,6 +5057,7 @@ impl<'pass> FlexFormattingContext<'pass> {
 
         self.offer_runs_of_items_measured_in_their_main_axis();
         self.measure_content_inline_sizes_of_items_ahead();
+        self.lay_out_main_size_measurements_ahead();
 
         // 4. Determine the main size of the flex container
         // Determine the main size of the flex container using the rules of the formatting context in which it participates.
@@ -5460,9 +5545,16 @@ impl<'pass> FlexFormattingContext<'pass> {
             formatting_context::BaselineSet::First => formatting_context::BaselineSet::Last,
             formatting_context::BaselineSet::Last => formatting_context::BaselineSet::First,
         };
-        let participating = participant_in_group(baseline_set)
-            .map(|index| (index, baseline_set))
-            .or_else(|| participant_in_group(other_set).map(|index| (index, other_set)));
+        // NB: A column container's inline axis is its cross axis, and its baselines then come from its startmost and
+        //     endmost items, as in other engines, whatever the items' baseline alignment across that axis.
+        let participating = self
+            .is_row_layout()
+            .then(|| {
+                participant_in_group(baseline_set)
+                    .map(|index| (index, baseline_set))
+                    .or_else(|| participant_in_group(other_set).map(|index| (index, other_set)))
+            })
+            .flatten();
         // 2. Otherwise, the flex container's first (last) main-axis baseline set is generated from the alignment
         //    baseline of the startmost (endmost) flex item. If that item has no alignment baseline, then one is first
         //    synthesized from its border edges.

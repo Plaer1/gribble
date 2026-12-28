@@ -10,46 +10,25 @@
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
+#include <LibWebCommon/RustFFI.h>
 
 namespace Web::HTML {
 
 // https://wicg.github.io/scroll-to-text-fragment/#extracting-the-fragment-directive
 Optional<String> remove_the_fragment_directive(URL::URL& url)
 {
-    // 1. Let raw fragment be equal to url's fragment.
-    auto const& raw_fragment = url.fragment();
-
-    // 2. Let fragment directive be null.
-    Optional<String> fragment_directive;
-
-    // 3. If raw fragment is non-null and contains the fragment directive delimiter as a substring:
-    if (raw_fragment.has_value()) {
-        // 1. Let position be the string position variable pointing to the first code point of the first instance,
-        //    if one exists, of the fragment directive delimiter in raw fragment, or past the end of raw fragment
-        //    otherwise.
-        auto position = raw_fragment->find(":~:"sv);
-        if (position.has_value()) {
-            // 2. Let new fragment be the code point substring by positions of raw fragment from the start of raw
-            //    fragment to position.
-            auto new_fragment = raw_fragment->substring_view(0, *position);
-
-            // 3. Advance position by the code point length of the fragment directive delimiter.
-            *position += 3;
-
-            // 4. If position does not point past the end of raw fragment:
-            if (*position < raw_fragment->length()) {
-                // 1. Set fragment directive to the code point substring to the end of the string raw fragment
-                //    starting from position.
-                fragment_directive = MUST(String::from_utf8(raw_fragment->substring_view(*position)));
-            }
-
-            // 5. Set url's fragment to new fragment.
-            url.set_fragment(new_fragment);
-        }
-    }
-
-    // 4. Return fragment directive.
-    return fragment_directive;
+    struct Result {
+        URL::URL& url;
+        Optional<String> fragment_directive;
+    } result { url, {} };
+    auto rust_url = url.to_rust();
+    FFI::html_remove_the_fragment_directive(&rust_url, &result, [](void* context, URL::FFI::RustUrl const* url, ReadonlyBytes const* fragment_directive) {
+        auto& result = *static_cast<Result*>(context);
+        result.url.set_from_rust(*url);
+        if (fragment_directive)
+            result.fragment_directive = MUST(String::from_utf8(StringView { *fragment_directive }));
+    });
+    return move(result.fragment_directive);
 }
 
 static Utf16String generate_a_random_uuid()
@@ -129,23 +108,23 @@ NavigationPopulationRequest create_navigation_population_request(CrossProcessId 
 namespace IPC {
 
 template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::BrowserOwnedHistoryNavigationContext const& context)
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::JavaScriptURLTarget const& target)
 {
-    TRY(encoder.encode(context.navigation_id));
-    TRY(encoder.encode(context.document_identity));
-    TRY(encoder.encode(context.browser_owned_get_network_seam));
-    TRY(encoder.encode(context.is_reload_navigation));
+    TRY(encoder.encode(target.document_id));
+    TRY(encoder.encode(target.target_snapshot_params.sandboxing_flags));
+    TRY(encoder.encode(target.target_snapshot_params.iframe_element_referrer_policy));
     return {};
 }
 
 template<>
-ErrorOr<Web::HTML::BrowserOwnedHistoryNavigationContext> decode(Decoder& decoder)
+ErrorOr<Web::HTML::JavaScriptURLTarget> decode(Decoder& decoder)
 {
-    return Web::HTML::BrowserOwnedHistoryNavigationContext {
-        .navigation_id = TRY(decoder.decode<Utf16String>()),
-        .document_identity = TRY(decoder.decode<String>()),
-        .browser_owned_get_network_seam = TRY(decoder.decode<bool>()),
-        .is_reload_navigation = TRY(decoder.decode<bool>()),
+    return Web::HTML::JavaScriptURLTarget {
+        .document_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
+        .target_snapshot_params = {
+            .sandboxing_flags = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),
+            .iframe_element_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
+        },
     };
 }
 
@@ -183,107 +162,6 @@ ErrorOr<Web::HTML::NavigationStartRequest> decode(Decoder& decoder)
         .history_handling = TRY(decoder.decode<Web::HTML::HistoryHandlingBehavior>()),
         .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
         .checked_if_unloading_is_canceled = TRY(decoder.decode<bool>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationResponseLoadsADocument const& handling)
-{
-    TRY(encoder.encode(handling.algorithm));
-    TRY(encoder.encode(handling.type));
-    return {};
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationResponseLoadsADocument> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationResponseLoadsADocument {
-        .algorithm = TRY(decoder.decode<Web::HTML::DocumentLoadingAlgorithm>()),
-        .type = TRY(decoder.decode<String>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationErrorPage const& page)
-{
-    TRY(encoder.encode(page.failed_url));
-    return encoder.encode(page.message);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationErrorPage> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationErrorPage {
-        .failed_url = TRY(decoder.decode<URL::URL>()),
-        .message = TRY(decoder.decode<Utf16String>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationPDFViewer const& viewer)
-{
-    TRY(encoder.encode(viewer.response));
-    return encoder.encode(viewer.fetch_timing_info);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationPDFViewer> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationPDFViewer {
-        .response = TRY(decoder.decode<Web::HTML::NavigationResponseDescriptor>()),
-        .fetch_timing_info = TRY(decoder.decode<Optional<Web::HTML::NavigationFetchTimingInfoDescriptor>>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationDocument const& document)
-{
-    TRY(encoder.encode(document.navigation_id));
-    TRY(encoder.encode(document.initialization));
-    TRY(encoder.encode(document.response));
-    TRY(encoder.encode(document.fetch_timing_info));
-    TRY(encoder.encode(document.policy_container));
-    TRY(encoder.encode(document.iframe_element_referrer_policy));
-    TRY(encoder.encode(document.about_base_url));
-    return encoder.encode(document.content);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationDocument> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationDocument {
-        .navigation_id = TRY(decoder.decode<Optional<Utf16String>>()),
-        .initialization = TRY(decoder.decode<Web::HTML::DocumentInitialization>()),
-        .response = TRY(decoder.decode<Web::HTML::NavigationResponseDescriptor>()),
-        .fetch_timing_info = TRY(decoder.decode<Optional<Web::HTML::NavigationFetchTimingInfoDescriptor>>()),
-        .policy_container = TRY(decoder.decode<Web::HTML::SerializedPolicyContainer>()),
-        .iframe_element_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
-        .about_base_url = TRY(decoder.decode<Optional<URL::URL>>()),
-        .content = TRY(decoder.decode<Web::HTML::NavigationDocumentContent>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationPopulation const& population)
-{
-    TRY(encoder.encode(population.navigable_id));
-    TRY(encoder.encode(population.navigation_id));
-    TRY(encoder.encode(population.navigation_timing_type));
-    TRY(encoder.encode(population.history_handling));
-    TRY(encoder.encode(population.user_involvement));
-    return encoder.encode(population.document);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationPopulation> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationPopulation {
-        .navigable_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
-        .navigation_id = TRY(decoder.decode<Optional<Utf16String>>()),
-        .navigation_timing_type = TRY(decoder.decode<Web::Bindings::NavigationTimingType>()),
-        .history_handling = TRY(decoder.decode<Web::HTML::HistoryHandlingBehavior>()),
-        .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
-        .document = TRY(decoder.decode<Optional<Web::HTML::NavigationDocument>>()),
     };
 }
 

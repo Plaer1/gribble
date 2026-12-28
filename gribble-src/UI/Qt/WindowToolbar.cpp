@@ -18,6 +18,7 @@
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/DownloadDrag.h>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/BrowserCommandDispatcher.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
@@ -26,6 +27,7 @@
 #include <UI/Qt/ElidedLabel.h>
 #include <UI/Qt/ExtensionPopover.h>
 #include <UI/Qt/FeedbackPopover.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/LadybirdButton.h>
 #include <UI/Qt/LocationEdit.h>
@@ -62,6 +64,7 @@
 #include <QGraphicsOpacityEffect>
 #include <QBoxLayout>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QIcon>
 #include <QLineEdit>
 #include <QKeyEvent>
@@ -1570,6 +1573,17 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     toolbar_container_layout->setSpacing(0);
     toolbar_container_layout->setContentsMargins(0, 0, 0, TOOLBAR_BOTTOM_LINE_HEIGHT);
 
+    m_identity_button = new ToolbarButton(m_toolbar);
+    m_identity_button->setObjectName("GribbleIdentityButton");
+    m_identity_button->setToolTip(QObject::tr("Switch user agent for this tab"));
+    m_identity_button->setAccessibleName(m_identity_button->toolTip());
+    m_identity_button->setFocusPolicy(Qt::TabFocus);
+    m_identity_button->setAutoRaise(true);
+    m_identity_button->setIconSize({ TOOLBAR_ICON_SIZE, TOOLBAR_ICON_SIZE });
+    m_identity_button->setFixedSize(TOOLBAR_BUTTON_SIZE);
+    m_identity_button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+    QObject::connect(m_identity_button, &QToolButton::clicked, this, &WindowToolbar::show_identity_menu);
+
     m_downloads_button = new DownloadsButton(m_toolbar);
     QObject::connect(m_downloads_button, &QToolButton::clicked, this, [this] {
         if (m_downloads_popover && m_downloads_popover->isVisible()) {
@@ -1946,6 +1960,7 @@ void WindowToolbar::lay_out_as_row()
     toolbar_layout->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_extension_buttons_bar, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_extensions_button, 0, Qt::AlignVCenter);
+    toolbar_layout->addWidget(m_identity_button, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
     if (!m_menu_drag_region) {
         m_menu_drag_region = new QWidget(m_toolbar);
@@ -2007,6 +2022,7 @@ void WindowToolbar::lay_out_in_sidebar()
     auto* footer_layout = static_cast<QBoxLayout*>(m_sidebar_footer->layout());
     footer_layout->addWidget(m_extension_buttons_bar, 0, Qt::AlignVCenter);
     footer_layout->addWidget(m_extensions_button, 0, Qt::AlignVCenter);
+    footer_layout->addWidget(m_identity_button, 0, Qt::AlignVCenter);
     if (m_feedback_button)
         footer_layout->addWidget(m_feedback_button, 0, Qt::AlignVCenter);
     footer_layout->addWidget(m_update_button, 0, Qt::AlignVCenter);
@@ -2322,6 +2338,9 @@ void WindowToolbar::bind(Tab* tab)
     // The popup of an extension is part of the tab that it opened for, so it closes as another tab is shown.
     if (m_extension_popover && m_tab != tab)
         m_extension_popover->dismiss();
+    if (m_identity_menu && m_tab != tab)
+        m_identity_menu->close();
+    m_identity_button->setEnabled(tab && tab->is_loaded());
     m_tab = tab;
     if (auto* provider = static_cast<SuggestionProvider*>(m_search_field_suggestion_provider.ptr()))
         provider->set_local_tab_context(browser_window().session_window_id(), tab ? tab->session_tab_id() : Optional<WebView::SessionTabId> {});
@@ -2350,6 +2369,7 @@ void WindowToolbar::bind(Tab* tab)
 
 void WindowToolbar::show_tab(Tab& tab)
 {
+    m_identity_button->setEnabled(true);
     auto& location_edit = tab.location_edit();
     if (m_location_edit_layout->indexOf(&location_edit) == -1)
         m_location_edit_layout->addWidget(&location_edit);
@@ -2951,6 +2971,7 @@ void WindowToolbar::recreate_icons()
     m_reload_action->setIcon(create_chrome_icon(ChromeIcon::Reload, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     m_stop_action->setIcon(create_chrome_icon(ChromeIcon::Stop, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     m_home_action->setIcon(create_chrome_icon(ChromeIcon::Home, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
+    m_identity_button->setIcon(create_chrome_icon(ChromeIcon::IdentityMask, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     m_downloads_button->setIcon(create_chrome_icon(ChromeIcon::Download, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     if (m_feedback_button)
         m_feedback_button->setIcon(create_chrome_icon(ChromeIcon::Feedback, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
@@ -3125,14 +3146,11 @@ void WindowToolbar::show_extension_button_menu(String const& extension_id)
                 HubConnection::the().async_open_extension_options_page(m_tab->view().view_id(), extension_id);
         });
     }
-    // NB: The items that the extension made for the menu of its button come after those of the browser, in the menu
-    //     itself, as other browsers show them.
     if (m_tab && m_tab->is_loaded()) {
-        auto view_id = m_tab->view().view_id();
-        for (auto const& extension_menu : HubConnection::the().extension_button_menu_items(view_id, extension_id)) {
-            menu->addSeparator();
-            add_extension_menu_items(*menu, view_id, extension_menu.items);
-        }
+        auto& view = m_tab->view();
+        auto request_id = allocate_browser_menu_request_id();
+        auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ExtensionButtonMenuItems>(view.view_id(), request_id, extension_id);
+        add_extension_menus(*menu, view, ExtensionMenuLocation::Button, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
     }
     menu->popup(QCursor::pos());
 }
@@ -3207,6 +3225,83 @@ void WindowToolbar::update_extensions_menu_rows(Optional<u64> tab_id)
             show_extension_menu_row_state(*open_button, state, state.enabled && runs_in(m_is_private, action));
         }
     }
+}
+
+void WindowToolbar::show_identity_menu()
+{
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub || !m_tab || !m_tab->is_loaded())
+        return;
+
+    // Keep the switch scoped to the page that opened the menu, including in a split window.
+    auto view_id = m_tab->view().view_id();
+    auto current = [this, owner = m_tab, view_id, url = m_tab->view().url()] {
+        return owner && owner == m_tab && owner->is_loaded() && owner->view().view_id() == view_id
+            && owner->view().url() == url && browser_window().current_tab() == owner;
+    };
+    auto state = hub->view_identity_menu_state(view_id);
+    if (!current())
+        return;
+
+    auto* menu = new QMenu(m_identity_button);
+    m_identity_menu = menu;
+    menu->setObjectName("GribbleIdentityMenu");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    if (!state.error_message.is_empty()) {
+        menu->addAction(translated_ui_text(state.error_message))->setEnabled(false);
+    } else {
+        menu->addSection(QObject::tr("User agent for this tab"));
+        auto add_choice = [&](QMenu& parent, QString const& title, bool selected, bool follow, Optional<String> profile_id) {
+            auto* action = parent.addAction(title);
+            action->setCheckable(true);
+            action->setChecked(selected);
+            QObject::connect(action, &QAction::triggered, this, [this, current, view_id, revision = state.revision, selected, follow, profile_id] {
+                auto* connection = HubConnection::the_if_connected();
+                if (selected || !connection || !current())
+                    return;
+                // Hub validates the policy revision and reloads the same tab on success.
+                auto result = connection->view_apply_tab_identity(view_id, revision, follow, profile_id);
+                if (!result.error_message().is_empty())
+                    browser_window().statusBar()->showMessage(translated_ui_text(result.error_message()), 8000);
+            });
+        };
+        add_choice(*menu, QObject::tr("Follow site and browser settings"), state.follows_settings, true, {});
+        add_choice(*menu, QObject::tr("Use native user agent"), state.native_override, false, {});
+        if (!state.profiles.is_empty())
+            menu->addSeparator();
+
+        // Keep the presets one click away. Larger imported collections use their named groups.
+        QHash<QString, QMenu*> groups;
+        auto label = [menu](String const& text) {
+            return menu->fontMetrics().elidedText(qstring_from_ak_string(text).simplified(), Qt::ElideRight, 320).replace('&', "&&");
+        };
+        for (auto const& profile : state.profiles) {
+            auto* target = menu;
+            auto selected = state.selected_profile_id == profile.id;
+            if (state.profiles.size() > 16) {
+                auto group = profile.group.is_empty() ? QObject::tr("Other profiles") : label(profile.group);
+                auto*& submenu = groups[group];
+                if (!submenu)
+                    submenu = menu->addMenu(group);
+                if (selected)
+                    submenu->setIcon(m_identity_button->icon());
+                target = submenu;
+            }
+            add_choice(*target, label(profile.label), selected, false, profile.id);
+        }
+    }
+    menu->addSeparator();
+    QObject::connect(menu->addAction(QObject::tr("Manage profiles and site rules…")), &QAction::triggered, this, [this, current] {
+        if (current())
+            BrowserCommandDispatcher::dispatch(*m_tab, "COMMAND_OPEN_IDENTITY_SETTINGS"sv, {});
+    });
+
+    auto below = m_arrangement == ToolbarArrangement::Row;
+    auto position = m_identity_button->mapToGlobal(below ? m_identity_button->rect().bottomRight() : m_identity_button->rect().topRight());
+    position.rx() -= menu->sizeHint().width();
+    if (!below)
+        position.ry() -= menu->sizeHint().height();
+    menu->popup(position);
 }
 
 void WindowToolbar::show_extensions_menu()
@@ -3296,6 +3391,8 @@ void WindowToolbar::open_extension_popup(RemoteView const& owner_view, u64 view_
             popover->dismiss();
             return;
         }
+        // NB: A Wayland compositor may not move a popup that is open, so the popover has to be in place as it is shown.
+        move_popover_to_button(*popover, extension_popup_anchor());
         popover->show();
         move_popover_to_button(*popover, extension_popup_anchor());
         popover->raise();

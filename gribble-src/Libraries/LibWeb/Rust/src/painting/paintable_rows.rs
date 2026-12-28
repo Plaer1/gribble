@@ -14,6 +14,7 @@ use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 use crate::painting::published_frame::PublishedRows;
 use crate::painting::record::change_ticks::{PaintChangeStamps, PaintGenerations, RowPaintChange};
+use crate::painting::space::PageRect;
 use crate::painting::stacking_context::entries::StackingContextEntryColumn;
 use crate::painting::visual_context::dirty::{RemovedBoxBlocks, VisualContextBoxDirtyKind, VisualContextUpdateScope};
 use crate::painting::visual_context::{
@@ -139,18 +140,22 @@ mod tests {
         arena.populate_paintable_row(node);
         let filter = Arc::new(FragmentOwnershipFilter::default());
         arena.committed_side_data_mut(node).fragment_ownership = Some(filter.clone());
+        assert!(arena.has_previous_fragment_ownership(node));
         arena.paintable_rows_mut().begin_paintable_row_recommit(node);
         assert!(arena.committed_side_data(node).fragment_ownership.is_none());
+        assert!(arena.has_previous_fragment_ownership(node));
         assert!(Arc::ptr_eq(
             &arena.take_previous_fragment_ownership(node).unwrap(),
             &filter
         ));
+        assert!(!arena.has_previous_fragment_ownership(node));
         assert!(arena.take_previous_fragment_ownership(node).is_none());
 
         arena.committed_side_data_mut(node).fragment_ownership = Some(filter);
         arena.paintable_rows_mut().begin_paintable_row_recommit(node);
         arena.clear_committed_box(node);
         arena.populate_paintable_row(node);
+        assert!(!arena.has_previous_fragment_ownership(node));
         assert!(arena.take_previous_fragment_ownership(node).is_none());
     }
 
@@ -159,6 +164,7 @@ mod tests {
         use crate::css::css_pixels::{CssPixelRect, CssPixels};
         use crate::layout::node_data::NodeKind;
         use crate::painting::paintable_geometry;
+        use crate::painting::space::PageRect;
 
         let mut arena = LayoutNodeArena::new();
         let node = arena.allocate_for_test().slot;
@@ -172,13 +178,16 @@ mod tests {
         );
         give_inline_box_a_piece(&mut arena, node, rect);
         assert_eq!(
-            paintable_geometry::scrollable_overflow_rect(&arena.paintable_rows(), node),
+            paintable_geometry::page_scrollable_overflow_rect(&arena.paintable_rows(), node),
             None
         );
 
         arena.set_node_flag(node, NodeFlag::HasScrollOffset, true);
         let rows = arena.paintable_rows();
-        assert_eq!(paintable_geometry::scrollable_overflow_rect(&rows, node), Some(rect));
+        assert_eq!(
+            paintable_geometry::page_scrollable_overflow_rect(&rows, node),
+            Some(PageRect::new(rect))
+        );
         assert!(!paintable_geometry::has_scrollable_overflow(&rows, node));
     }
 }
@@ -289,6 +298,12 @@ impl UniqueNodeIdColumn {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RowReset {
+    pub(crate) site: &'static std::panic::Location<'static>,
+    pub(crate) generation: u8,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintableRowStore {
     rows: CowColumn<PaintableData, PAINTABLE_SLOTS_PER_CHUNK>,
@@ -305,6 +320,9 @@ pub(crate) struct PaintableRowStore {
     previous_fragment_ownership: CowVec<Option<Arc<FragmentOwnershipFilter>>, PAINTABLE_SLOTS_PER_CHUNK>,
     committed_side_data: CowColumn<CommittedSideData, PAINTABLE_SLOTS_PER_CHUNK>,
     pub(crate) paint_change_stamps: CowColumn<PaintChangeStamps, PAINTABLE_SLOTS_PER_CHUNK>,
+    /// Where each row was last reset, and the generation that reset ended, for the message of a panic on a read of a
+    /// row that's no longer there.
+    reset_sites: CowColumn<Option<RowReset>, PAINTABLE_SLOTS_PER_CHUNK>,
     pub(crate) paint_generations: PaintGenerations,
     // NB: Boxed, as most rows have no record, and a row holds no more than a pointer for one.
     visual_context_records: CowColumn<Option<Box<HeldVisualContextRecord>>, PAINTABLE_SLOTS_PER_CHUNK>,
@@ -316,7 +334,7 @@ pub(crate) struct PaintableRowStore {
     pub(crate) stacking_context_roots_flagged_for_resort: Vec<NodeSlotId>,
     pub(crate) stacking_contexts_whose_overlays_may_move: Vec<NodeSlotId>,
     line_roots_needing_fragment_ownership: Vec<NodeSlotId>,
-    absolute_rect_memo_epoch: u64,
+    page_rect_memo_epoch: u64,
     committed_fragment_links: CowColumn<CommittedFragmentLinkSlot, PAINTABLE_SLOTS_PER_CHUNK>,
     image_map_areas: crate::painting::image_map_areas::ImageMapAreaColumn,
     unique_node_ids: UniqueNodeIdColumn,
@@ -347,7 +365,7 @@ fn set_visual_context_node_handles(
 pub(crate) struct PaintableRows<Arena> {
     arena: Arena,
     /// The absolute rects this view computed, each valid for the geometry epoch of the arena it was computed at.
-    absolute_rects: RefCell<crate::painting::record::recorder_state::AbsoluteRectMemo>,
+    page_rects: RefCell<crate::painting::record::recorder_state::PageRectMemo>,
 }
 
 pub(crate) type PaintableRowsRef<'a> = PaintableRows<&'a LayoutNodeArena>;
@@ -357,7 +375,7 @@ impl Clone for PaintableRowsRef<'_> {
     fn clone(&self) -> Self {
         Self {
             arena: self.arena,
-            absolute_rects: RefCell::default(),
+            page_rects: RefCell::default(),
         }
     }
 }
@@ -507,18 +525,13 @@ impl<Arena> PaintableRows<Arena>
 where
     Arena: Deref<Target = LayoutNodeArena>,
 {
-    pub(crate) fn memoized_absolute_rect_of_view(
-        &self,
-        id: NodeSlotId,
-    ) -> Option<crate::css::css_pixels::CssPixelRect> {
-        self.absolute_rects
-            .borrow()
-            .get(id, self.arena.absolute_rect_memo_epoch())
+    pub(crate) fn memoized_page_rect_of_view(&self, id: NodeSlotId) -> Option<PageRect> {
+        self.page_rects.borrow().get(id, self.arena.page_rect_memo_epoch())
     }
 
-    pub(crate) fn memoize_absolute_rect_of_view(&self, id: NodeSlotId, rect: crate::css::css_pixels::CssPixelRect) {
-        let epoch = self.arena.absolute_rect_memo_epoch();
-        self.absolute_rects.borrow_mut().set(id, epoch, rect);
+    pub(crate) fn memoize_page_rect_of_view(&self, id: NodeSlotId, rect: PageRect) {
+        let epoch = self.arena.page_rect_memo_epoch();
+        self.page_rects.borrow_mut().set(id, epoch, rect);
     }
 }
 
@@ -553,6 +566,7 @@ impl PaintableRowStore {
             self.ink_overflow.release_chunk_if_default(chunk);
             self.committed_side_data.release_chunk_if_default(chunk);
             self.paint_change_stamps.release_chunk_if_default(chunk);
+            self.reset_sites.release_chunk_if_default(chunk);
             self.visual_context_records.release_chunk_if_default(chunk);
             self.visual_context_node_handles.release_chunk_if_default(chunk);
             self.stacking_context_entries.release_chunk_if_default(chunk);
@@ -584,6 +598,7 @@ impl PaintableRowStore {
                 row.svg_filter_bounds.as_deref().map_or(0, size_of_val)
             })
             + self.paint_change_stamps.heap_size(&mut report.sizer, |_, _| 0)
+            + self.reset_sites.heap_size(&mut report.sizer, |_, _| 0)
             + self.stacking_context_entries.heap_size(&mut report.sizer, |_, _| 0)
             + self.unique_node_ids.ids.row_bytes()
             + crate::heap_size::vec_bytes(&self.ink_overflow_requests)
@@ -638,23 +653,6 @@ impl PaintableRowStore {
             return None;
         }
         Some(read(slot.link.as_ref()?))
-    }
-
-    /// Whether the slot holds `link` already, placed the same way, with geometry current for `geometry_epoch`.
-    pub(crate) fn holds_current_committed_fragment_link(
-        &self,
-        layout_slot_index: u32,
-        layout_slot_generation: u8,
-        geometry_epoch: u32,
-        link: &fragment_tree::FragmentLink,
-    ) -> bool {
-        self.with_current_committed_fragment_link(
-            layout_slot_index,
-            layout_slot_generation,
-            geometry_epoch,
-            |committed| link.places_same_fragment_identically_to(committed),
-        )
-        .unwrap_or(false)
     }
 
     pub(crate) fn invalidate_committed_geometry(&mut self, layout_slot_index: u32) {
@@ -777,7 +775,7 @@ impl LayoutNodeArena {
     pub(crate) fn paintable_rows(&self) -> PaintableRowsRef<'_> {
         PaintableRows {
             arena: self,
-            absolute_rects: RefCell::default(),
+            page_rects: RefCell::default(),
         }
     }
 
@@ -789,11 +787,12 @@ impl LayoutNodeArena {
         let paint_facts = self.publish_paint_facts();
         let store = &mut self.paintable_rows;
         PublishedRows {
-            geometry_epoch: store.absolute_rect_memo_epoch,
+            geometry_epoch: store.page_rect_memo_epoch,
             ink_overflow: store.ink_overflow.publish(),
             ink_overflow_stamp: store.ink_overflow_stamp,
             hit_test_items_stamp: store.hit_test_items_stamp,
             paint_change_stamps: store.paint_change_stamps.publish(),
+            reset_sites: store.reset_sites.publish(),
             nodes,
             paint_facts,
             rows: store.rows.publish(),
@@ -824,7 +823,7 @@ impl LayoutNodeArena {
     pub(crate) fn paintable_rows_mut(&mut self) -> PaintableRowsMut<'_> {
         PaintableRows {
             arena: self,
-            absolute_rects: RefCell::default(),
+            page_rects: RefCell::default(),
         }
     }
 
@@ -840,12 +839,12 @@ impl LayoutNodeArena {
     }
 
     /// What the absolute rects memoized for the rows are valid for, which moves on with every write that moves a row.
-    pub(crate) fn absolute_rect_memo_epoch(&self) -> u64 {
-        self.paintable_rows.absolute_rect_memo_epoch
+    pub(crate) fn page_rect_memo_epoch(&self) -> u64 {
+        self.paintable_rows.page_rect_memo_epoch
     }
 
-    pub(crate) fn clear_absolute_rect_memo(&mut self) {
-        let epoch = &mut self.paintable_rows.absolute_rect_memo_epoch;
+    pub(crate) fn clear_page_rect_memo(&mut self) {
+        let epoch = &mut self.paintable_rows.page_rect_memo_epoch;
         *epoch = epoch.checked_add(1).expect("absolute rect memo epoch overflowed");
     }
 
@@ -864,6 +863,7 @@ impl LayoutNodeArena {
             store.visual_context_node_handles.grow_to(index + 1);
             store.stacking_context_entries.grow_to(index + 1);
             store.paint_change_stamps.grow_to(index + 1);
+            store.reset_sites.grow_to(index + 1);
         }
         if store.previous_fragment_ownership.len() <= index {
             store.previous_fragment_ownership.resize_with_default(index + 1);
@@ -896,9 +896,11 @@ impl LayoutNodeArena {
         self.notify_committed_box_changed(layout_node);
     }
 
+    #[track_caller]
     fn reset_paintable_row(&mut self, id: NodeSlotId) {
+        let reset_site = std::panic::Location::caller();
         // A surviving box's absolute rect can depend on this row as its containing block.
-        self.clear_absolute_rect_memo();
+        self.clear_page_rect_memo();
         self.forget_ink_overflow_of_row_being_reset(id);
         self.note_hit_test_items_changed();
         let index = id.slot_index() as usize;
@@ -941,6 +943,13 @@ impl LayoutNodeArena {
         }
         store.committed_side_data.set(index, CommittedSideData::default());
         store.paint_change_stamps.set(index, PaintChangeStamps::default());
+        store.reset_sites.set(
+            index,
+            Some(RowReset {
+                site: reset_site,
+                generation: id.generation(),
+            }),
+        );
         self.notify_committed_box_changed(id);
     }
 
@@ -1139,6 +1148,7 @@ impl LayoutNodeArena {
             .request_full_rebuild(scope);
     }
 
+    #[track_caller]
     pub(crate) fn free_paintable_row(&mut self, id: NodeSlotId) {
         // An image can publish its map before layout populates its row.
         self.paintable_rows.image_map_areas.forget(id);
@@ -1149,6 +1159,7 @@ impl LayoutNodeArena {
 
     /// Clear a box's committed link and paintable row. Its caller invalidates any
     /// ancestor whose geometry depends on the box.
+    #[track_caller]
     pub(crate) fn clear_committed_box(&mut self, id: NodeSlotId) {
         self.clear_committed_fragment_link(id);
         if self.paintable_row_is_populated(id) {
@@ -1247,6 +1258,11 @@ impl LayoutNodeArena {
         debug_assert!(self.paintable_row_is_populated(id));
         RowMut::new(&mut self.paintable_rows.committed_side_data, id.slot_index() as usize)
             .expect("a populated row has side data")
+    }
+
+    pub(crate) fn has_previous_fragment_ownership(&self, id: NodeSlotId) -> bool {
+        self.committed_side_data(id).fragment_ownership.is_some()
+            || self.paintable_rows.previous_fragment_ownership[id.slot_index() as usize].is_some()
     }
 
     /// Takes the filter a row was assigned or the one it held before its recommit.

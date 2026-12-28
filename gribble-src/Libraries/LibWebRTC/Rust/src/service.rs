@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use libipc_rust::{Connection, Endpoint, Reply, ReplyTo};
+use libwebrtcclient_rust::{webrtc_client_client, webrtc_client_server};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
@@ -42,9 +43,7 @@ use crate::ipc::{
     to_optional_string, to_string,
 };
 
-use crate::ipc_types::{web_rtcclient_client, web_rtcclient_server};
-
-type SharedWriter = Arc<Connection<web_rtcclient_server::Endpoint, web_rtcclient_client::Endpoint>>;
+type SharedWriter = Arc<Connection<webrtc_client_server::Endpoint, webrtc_client_client::Endpoint>>;
 
 // A page controls everything below, so these bound what one renderer can make its helper hold.
 const MAX_PEER_CONNECTIONS: usize = 256;
@@ -62,6 +61,8 @@ const MAX_PENDING_OUTGOING_MESSAGES: usize = 2048;
 const MAX_PENDING_MESSAGES_FOR_VIDEO: usize = 64;
 // Limit key frame requests to bound encoding and bandwidth costs.
 const MIN_KEY_FRAME_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+// Receivers whose key frame requests are being held back, past which further requests are dropped.
+const MAX_RECENT_KEY_FRAME_REQUESTS: usize = 1024;
 // Messages from the renderer waiting to be handled. Past this, the renderer's sends wait instead.
 const INCOMING_QUEUE_CAPACITY: usize = 256;
 // Requests waiting behind a connection's host lookups. Past this, they're dropped.
@@ -104,6 +105,8 @@ struct Registry {
     video_tracks: HashMap<u64, (u64, Arc<NegotiatedVideoTrack>)>,
     channel_owners: HashMap<u64, u64>,
     transceivers: HashMap<u64, (u64, Arc<webrtc::rtp_transceiver::RTCRtpTransceiver>)>,
+    // Keyed by connection and receiver, and only kept while a request would still be held back.
+    last_key_frame_requests: HashMap<(u64, u64), std::time::Instant>,
 }
 
 impl Registry {
@@ -246,7 +249,7 @@ pub async fn run(transport: Transport, network_access: NetworkAccess) -> Result<
             if deferred.len() >= MAX_DEFERRED_REQUESTS {
                 log::warn!("dropping a request: too many are waiting for a peer connection's host lookups");
                 if let Deferred::Message(incoming) = next {
-                    incoming.reply_to.abandon(web_rtcclient_server::Endpoint::MAGIC);
+                    incoming.reply_to.abandon(webrtc_client_server::Endpoint::MAGIC);
                 }
                 continue;
             }
@@ -348,9 +351,8 @@ fn parse_configuration(json: &str, network_access: NetworkAccess) -> Result<Peer
     })
 }
 
-/// Keeps the ICE servers this helper can reach: STUN and TURN over UDP, which is all ICE gathers. Like Chromium, it
-/// refuses ports below 1024 other than those of DNS, HTTP and HTTPS, so pages can't aim STUN and TURN traffic at
-/// local services.
+/// Keeps the ICE servers this helper supports: STUN and TURN over UDP. Like Chromium, it refuses ports below 1024 other
+/// than those of DNS, HTTP and HTTPS, so pages can't aim STUN and TURN traffic at local services.
 fn validate_ice_servers(servers: Vec<RTCIceServer>) -> Result<Vec<RTCIceServer>> {
     if servers.iter().map(|server| server.urls.len()).sum::<usize>() > MAX_ICE_SERVER_URLS {
         return Err(anyhow!("Too many ICE server URLs"));
@@ -621,7 +623,8 @@ async fn begin_peer_connection(
     parsed.ok()
 }
 
-/// Validate without applying: webrtc-rs cannot change an existing gatherer's ICE servers or transport policy.
+/// Checks a new configuration without applying it.
+/// FIXME: Apply it as well, so that the next ICE gathering uses its servers.
 fn check_new_configuration(
     state: &State,
     reply: Reply<Server::SetConfigurationResponse>,
@@ -695,7 +698,7 @@ async fn dispatch(state: &Arc<State>, Incoming { message, reply_to }: Incoming) 
             Reply::new(reply_to).send(response);
         }
         Message::SetReceivedAudioWriter(req) => {
-            let writer = Arc::new(Transport::from_handle(req.writer.0)?);
+            let writer = Arc::new(req.writer.into_transport()?);
             if state.received_audio_writer.set(writer).is_err() {
                 log::warn!("the renderer already receives audio");
             }
@@ -1003,7 +1006,31 @@ async fn dispatch(state: &Arc<State>, Incoming { message, reply_to }: Incoming) 
         }
         Message::RequestKeyFrame(req) => {
             // FIXME: A receiver's id is its track's SSRC for now.
-            if let (Some(pc), Ok(media_ssrc)) = (find_pc(state, req.pc_id).await, u32::try_from(req.receiver_id)) {
+            let Ok(media_ssrc) = u32::try_from(req.receiver_id) else {
+                return Ok(());
+            };
+            let pc = {
+                let mut registry = state.registry.lock().await;
+                let now = std::time::Instant::now();
+                registry
+                    .last_key_frame_requests
+                    .retain(|_, last| now.duration_since(*last) < MIN_KEY_FRAME_REQUEST_INTERVAL);
+                if registry.last_key_frame_requests.len() >= MAX_RECENT_KEY_FRAME_REQUESTS
+                    || registry
+                        .last_key_frame_requests
+                        .contains_key(&(req.pc_id, req.receiver_id))
+                {
+                    return Ok(());
+                }
+                let pc = registry.pcs.get(&req.pc_id).cloned();
+                if pc.is_some() {
+                    registry
+                        .last_key_frame_requests
+                        .insert((req.pc_id, req.receiver_id), now);
+                }
+                pc
+            };
+            if let Some(pc) = pc {
                 send_picture_loss_indication(&pc, media_ssrc).await;
             }
         }

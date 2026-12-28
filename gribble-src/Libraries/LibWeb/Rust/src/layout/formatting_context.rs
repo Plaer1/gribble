@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::partial_relayout::PlannedBoundary;
 use super::*;
 
 pub(super) const CALC_NUMERIC_KIND_LENGTH: u8 = 4;
@@ -155,14 +156,12 @@ pub(crate) fn run_root_without_parent_fragments(
         "an item run leaves its root's input cells to its parent, so they would come back unchanged"
     );
     let fc_type = independent_formatting_context_type(node, &pass);
-    let root_containing_block = pass.containing_block_for_child_run(node, &input.participation);
     let request = RunRequest::new(
         &pass,
         node,
         fc_type,
         input,
         root_cells,
-        root_containing_block,
         RunCaller::Parent {
             collects_fragments: false,
         },
@@ -186,11 +185,9 @@ pub(crate) fn run_fragmentainer(
 ) -> fragmentation::FragmentainerRunResult {
     debug_assert_eq!(input.participation, ParticipationInParentFormattingContext::Root);
     let box_ = outer.box_;
-    let root_containing_block = outer.pass.containing_block_for_child_run(box_, &input.participation);
     let request = RunRequest {
         node: box_,
         key: fc_run_cache::LayoutRequest::new(&outer.pass, FormattingContextType::Block, input, outer_root_cells),
-        root_containing_block,
         caller: RunCaller::Parent {
             collects_fragments: outer.mode.builds_fragments(),
         },
@@ -372,16 +369,39 @@ pub(crate) enum BaselineSet {
 pub(crate) fn lay_out_pending_abspos_child(
     run: &FormattingContextRun,
     entry: abspos_inputs::PendingAbsposChild,
+    laid_out_ahead: &mut abspos_engine::PendingChildrenLaidOutAhead,
 ) -> CssPixels {
-    let frame = frame_established_by(&run.pass, entry.containing_block());
-    let framed_run;
-    let run = if frame == run.pass.frame {
-        run
-    } else {
-        framed_run = run.in_frame_of(frame);
-        &framed_run
+    with_run_in_frame_established_by(run, entry.containing_block(), |run| {
+        abspos_engine::AbsposEngine::for_run(run).layout_pending_child(run, entry, laid_out_ahead)
+    })
+}
+
+/// Lays out those of the pending absolutely positioned boxes `entries` ahead on several threads that find no stored
+/// layout, where they have enough to lay out. They still have to be placed one at a time, with
+/// `lay_out_pending_abspos_child()`.
+pub(crate) fn lay_out_pending_abspos_children_ahead(
+    run: &FormattingContextRun,
+    entries: &[abspos_inputs::PendingAbsposChild],
+) -> abspos_engine::PendingChildrenLaidOutAhead {
+    let [first, _, ..] = entries else {
+        return Default::default();
     };
-    abspos_engine::AbsposEngine::for_run(run).layout_pending_child(run, entry)
+    with_run_in_frame_established_by(run, first.containing_block(), |run| {
+        abspos_engine::AbsposEngine::for_run(run).lay_out_pending_children_ahead(run, entries)
+    })
+}
+
+fn with_run_in_frame_established_by<T>(
+    run: &FormattingContextRun,
+    containing_block: Node,
+    callback: impl FnOnce(&FormattingContextRun) -> T,
+) -> T {
+    let frame = frame_established_by(&run.pass, containing_block);
+    if frame == run.pass.frame {
+        callback(run)
+    } else {
+        callback(&run.in_frame_of(frame))
+    }
 }
 
 /// What placing a child takes from its layout and from its parent: what the child's fragment shows of the box's own
@@ -430,7 +450,7 @@ impl PlacedChild {
     /// anything about it.
     pub(crate) fn laid_out_here(
         cells: used_values::RootInputCells,
-        lines: Option<used_values::LineData>,
+        mut lines: used_values::LineDataState,
         run: &FormattingContextRun,
     ) -> Self {
         let pass = &run.pass;
@@ -440,16 +460,7 @@ impl PlacedChild {
             line_data: run
                 .fragments
                 .is_some()
-                .then(|| {
-                    lines.map(|lines| {
-                        std::sync::Arc::new(inline_content::InlineContent::finish(
-                            lines,
-                            pass.arena(),
-                            cells.content_inline_size,
-                            pass.frame.writing_mode(),
-                        ))
-                    })
-                })
+                .then(|| lines.finish(pass.arena(), cells.content_inline_size, pass.frame.writing_mode()))
                 .flatten(),
         })
     }
@@ -653,9 +664,10 @@ fn place_child_slow(
         if batch.is_empty() {
             break;
         }
+        let mut laid_out_ahead = lay_out_pending_abspos_children_ahead(run, &batch);
         for entry in batch {
             let child = entry.child_box;
-            let block_end = lay_out_pending_abspos_child(run, entry);
+            let block_end = lay_out_pending_abspos_child(run, entry, &mut laid_out_ahead);
             // Only a break inside the parent needs the extent of these children.
             if facts_decided_by_parent.fragment_facts.breaks.continues_in_next && pass.parent(child) == node {
                 abspos_block_end = Some(abspos_block_end.map_or(block_end, |end: CssPixels| end.max(block_end)));
@@ -704,7 +716,7 @@ fn place_child_slow(
 
 /// The sizes and box sides `cells_in_run_frame` of `node`, which `run` is placing, where the box may be the containing
 /// block of absolutely positioned boxes the run lays out at its placement or later.
-fn cells_kept_for_contained_abspos(
+pub(super) fn cells_kept_for_contained_abspos(
     run: &FormattingContextRun,
     node: Node,
     data: &NodeData,
@@ -806,8 +818,6 @@ fn baseline_set_derives_from_content(facts: &NodeFacts<'_>, style: StyleValues<'
     // baseline-source is auto (the initial value) a block-level or inline-level block container that is a scroll
     // container always has a last baseline set, whose baselines all correspond to its block-end margin edge". First
     // baseline sets always derive from content; so do flex and grid containers, which are not block containers.
-    // FIXME: Per CSS Align, a scroll container's content-derived baseline position should be clamped to its border
-    //        edge.
     // AD-HOC: A box with button layout derives its baselines from its content even when its overflow makes it a
     //         scroll container, rather than taking its block-end margin edge, so that a button with overflow: hidden
     //         sits on the line by the text it shows, as pages expect.
@@ -940,8 +950,7 @@ pub(crate) fn box_baseline_and_source(
         // https://drafts.csswg.org/css-align-3/#baseline-export
         // "if the position of a scroll container's first/last baseline is outside its border edge, that baseline's
         // position is clamped to the border edge."
-        // NB: Only a button takes a scroll container's baseline from its content here.
-        if facts.uses_button_layout() && facts.is_scroll_container() {
+        if facts.is_scroll_container() {
             let border_box_top = metrics.margin_top();
             let border_box_bottom = border_box_top + metrics.border_box_block_size(collapsed);
             return (
@@ -1404,8 +1413,8 @@ pub(crate) fn mirror_shift_of_child_baseline(
     if !baseline_set_derives_from_content(&facts, facts.style(), baseline_set) {
         return CssPixels::default();
     }
-    // NB: box_baseline_with_content_baselines clamps the baselines of a scroll container with button layout.
-    if facts.uses_button_layout() && facts.is_scroll_container() {
+    // NB: box_baseline_with_content_baselines clamps the baselines of a scroll container.
+    if facts.is_scroll_container() {
         return shift(content_baselines.clamped_to_border_edge(metrics));
     }
     mirror_shift
@@ -2611,25 +2620,23 @@ fn body_input_with_inner_available_space(root: &impl BoxMetricCells, input: &Lay
     body_input
 }
 
-/// What a layout run is asked to lay out: its root, the key the run cache describes the run by, the root's containing
-/// block, which containing block searches from inside the run stop at, who takes in the run's outputs, and what the run
-/// lays out for.
+/// The root and cache key of a layout run, who requested it and which outputs to collect.
 #[derive(Clone, Debug)]
 pub(crate) struct RunRequest {
     pub(crate) node: Node,
     pub(crate) key: fc_run_cache::LayoutRequest,
-    pub(crate) root_containing_block: Node,
     pub(crate) caller: RunCaller,
     pub(crate) mode: RunMode,
 }
 
 /// Who takes in the outputs of a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum RunCaller {
     /// The parent of the root, which places the root, and takes in its fragments where it collects fragments itself.
     Parent { collects_fragments: bool },
-    /// A query for the run's result alone, which the run cache keeps for later queries, even of a root laid out as one.
-    ResultQuery,
+    /// A result query can run outside the pass that described the child, so it carries the
+    /// containing block found in that pass.
+    ResultQuery { root_containing_block: Node },
 }
 
 impl RunCaller {
@@ -2654,14 +2661,12 @@ pub(crate) struct RunSideInputs<'a> {
 
 impl RunRequest {
     /// The request of a run of `node`, which `pass` lays out in the frame of the root's parent.
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         pass: &LayoutPass<'_>,
         node: Node,
         fc_type: FormattingContextType,
         input: LayoutInput,
         root_cells: used_values::RootInputCells,
-        root_containing_block: Node,
         caller: RunCaller,
         devtools: bool,
     ) -> Self {
@@ -2669,7 +2674,6 @@ impl RunRequest {
             node,
             mode: RunMode::of(&input, caller.collects_fragments(), devtools),
             key: fc_run_cache::LayoutRequest::new(pass, fc_type, input, root_cells),
-            root_containing_block,
             caller,
         }
     }
@@ -2687,7 +2691,6 @@ impl RunRequest {
             plan.fc_type,
             plan.input,
             root_cells,
-            plan.root_containing_block,
             RunCaller::Parent {
                 collects_fragments: run.mode.builds_fragments(),
             },
@@ -2706,8 +2709,7 @@ impl RunRequest {
             node,
             mode: RunMode::of(&key.input, false, false),
             key,
-            root_containing_block,
-            caller: RunCaller::ResultQuery,
+            caller: RunCaller::ResultQuery { root_containing_block },
         }
     }
 
@@ -2732,14 +2734,14 @@ impl RunRequest {
             self.node,
             side.subgrid_parent.is_some(),
             self.mode,
-            self.caller == RunCaller::ResultQuery,
+            matches!(self.caller, RunCaller::ResultQuery { .. }),
             pass,
             &self.key,
         )
     }
 
     fn trace_action_of_reuse(&self, pass: &LayoutPass<'_>, entry: &fc_run_cache::FcRunCacheEntry) -> &'static str {
-        if self.caller == RunCaller::ResultQuery || !self.mode.builds_fragments() {
+        if matches!(self.caller, RunCaller::ResultQuery { .. }) || !self.mode.builds_fragments() {
             "READ RESULT"
         } else if entry.holds_committed_fragments(pass.arena(), self.node) {
             "REUSE SUBTREE"
@@ -2848,7 +2850,6 @@ fn execute_run(
     previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
 ) -> (LayoutResult, Option<FragmentainerRunParts>) {
     let box_ = request.node;
-    let root_containing_block = request.root_containing_block;
     let fc_run_cache::LayoutRequest {
         fc_type,
         ref input,
@@ -2856,6 +2857,12 @@ fn execute_run(
         ..
     } = request.key;
     assert!(!box_.is_invalid());
+    // OPTIMIZATION: A cache hit needs no containing block search. For a table this saves a walk
+    //               through the row and row group for every cell we reuse.
+    let root_containing_block = match request.caller {
+        RunCaller::Parent { .. } => pass.containing_block_for_child_run(box_, &input.participation),
+        RunCaller::ResultQuery { root_containing_block } => root_containing_block,
+    };
     let parent_owns_root_input_cells = parent_owns_root_input_cells(&pass, box_, input);
     let checks_root_input_cells_its_parent_owns =
         parent_owns_root_input_cells && (cfg!(debug_assertions) || run_repeatability::verification_is_enabled());
@@ -3373,9 +3380,9 @@ fn result_of_empty_root(
     }
 }
 
-/// Lays out the absolutely positioned boxes whose containing block is the root of `body_run`, against the root's
-/// final sizes and box sides `root_in_own_frame`. Returns whether there were any.
-fn lay_out_abspos_contained_by_run_root(
+/// Lays out the absolutely positioned boxes whose containing block is the root of the fragments `body_run` builds,
+/// against the root's final sizes and box sides `root_in_own_frame`. Returns whether there were any.
+pub(super) fn lay_out_abspos_contained_by_run_root(
     body_run: &FormattingContextRun,
     root_in_own_frame: used_values::RootInputCells,
     own_frame: geometry::Frame,
@@ -3397,10 +3404,11 @@ fn lay_out_abspos_contained_by_run_root(
     //     after all of them.
     // NB: What a box hands the root lies inside it, so it comes right after the box in tree order, before every box still
     //     to lay out.
+    let mut laid_out_ahead = lay_out_pending_abspos_children_ahead(body_run, &batch);
     let mut ready = std::collections::VecDeque::from(batch);
     while let Some(entry) = ready.pop_front() {
         let handed_by = entry.child_box;
-        lay_out_pending_abspos_child(body_run, entry);
+        lay_out_pending_abspos_child(body_run, entry, &mut laid_out_ahead);
         let mut handed = fragments.take_abspos_contained_by_root(&body_run.pass);
         debug_assert!(handed.iter().all(|handed| {
             body_run.pass.is_before(handed_by, handed.child_box)
@@ -3855,6 +3863,10 @@ pub(crate) fn layout_inside_child_with_input_cells(
         );
         return sized_in_parent_run(cells_of_this_layout.get(), None);
     }
+    if !force_independent_context_run && is_empty_item_sized_in_parent_run(run, facts, created_fc_type, &input) {
+        // OPTIMIZATION: The parent supplied both final sizes and can build the fragment during placement.
+        return sized_in_parent_run(child_input_cells, None);
+    }
     let childless = is_childless_box_sized_in_parent_run(facts, created_fc_type);
     let empty_block = if !childless
         && !force_independent_context_run
@@ -3936,6 +3948,26 @@ fn is_empty_atomic_block_sized_in_parent_run(
         && run.pass.first_child(child).is_invalid()
 }
 
+fn is_empty_item_sized_in_parent_run(
+    run: &FormattingContextRun,
+    facts: NodeFacts<'_>,
+    created_fc_type: Option<FormattingContextType>,
+    input: &LayoutInput,
+) -> bool {
+    input.participation == ParticipationInParentFormattingContext::Item
+        && input.sizing.content_block_size_after_run == geometry::ContentBlockSizeAfterRun::HandedOver
+        && created_fc_type == Some(FormattingContextType::Block)
+        && facts.parent_is_flex_or_grid_container()
+        && !facts.node_has_size_containment()
+        && empty_root_needs_no_formatting_context_algorithm(
+            &run.pass,
+            facts.node(),
+            FormattingContextType::Block,
+            input,
+            run.mode,
+        )
+}
+
 fn is_childless_box_sized_in_parent_run(facts: NodeFacts<'_>, created_fc_type: Option<FormattingContextType>) -> bool {
     let creates_replaced_context = matches!(
         created_fc_type,
@@ -3982,6 +4014,7 @@ pub(crate) fn plan_child_run(
     let facts = NodeFacts::new(&run.pass, child);
     let created_fc_type = formatting_context_type_created_by_box(facts);
     if is_empty_atomic_block_sized_in_parent_run(run, child, facts, created_fc_type, &input, false)
+        || is_empty_item_sized_in_parent_run(run, facts, created_fc_type, &input)
         || is_childless_box_sized_in_parent_run(facts, created_fc_type)
     {
         return PlannedChildRun::Unplanned(child_input_cells, input);
@@ -4157,23 +4190,32 @@ impl ChildRunShape {
         input: LayoutInput,
     ) -> Self {
         debug_assert_eq!(input.participation, ParticipationInParentFormattingContext::Root);
-        Self {
-            node,
-            root_containing_block: pass.containing_block_for_child_run(node, &input.participation),
-            key: fc_run_cache::LayoutRequest::new(
-                pass,
-                independent_formatting_context_type(node, pass),
-                input,
-                root_cells,
-            ),
+        ChildRunPlan {
+            fc_type: independent_formatting_context_type(node, pass),
+            input,
         }
+        .into_shape(pass, node, root_cells)
     }
 }
 
 pub(crate) struct ChildRunPlan {
     pub(crate) fc_type: FormattingContextType,
-    pub(crate) root_containing_block: Node,
     pub(crate) input: LayoutInput,
+}
+
+impl ChildRunPlan {
+    pub(crate) fn into_shape(
+        self,
+        pass: &LayoutPass<'_>,
+        node: Node,
+        cells: used_values::RootInputCells,
+    ) -> ChildRunShape {
+        ChildRunShape {
+            node,
+            root_containing_block: pass.containing_block_for_child_run(node, &self.input.participation),
+            key: fc_run_cache::LayoutRequest::new(pass, self.fc_type, self.input, cells),
+        }
+    }
 }
 
 /// How `child` is laid out by a run of its own, where the block-axis percentage insets of the boxes in the child's
@@ -4199,16 +4241,11 @@ pub(crate) fn child_run_plan(
         );
         FormattingContextType::Block
     });
-    let root_containing_block = run.pass.containing_block_for_child_run(child, &input.participation);
     // NB: Percentages see through an anonymous root to the block size of its containing block.
     input.sizing.treat_block_axis_percentage_insets_as_auto_beyond_root = child_facts.is_anonymous()
         && !child_facts.is_table_cell()
         && !percentage_block_insets_of_containing_block_have_definite_basis;
-    ChildRunPlan {
-        fc_type,
-        root_containing_block,
-        input,
-    }
+    ChildRunPlan { fc_type, input }
 }
 
 pub(crate) fn lay_out_measurement_root_for_its_result(
@@ -4329,34 +4366,60 @@ pub(crate) fn lay_out_root(
         &facts,
     );
     super::layout_node_arena::sync_enrolled_content_for_layout(state.arena_mut());
-    LayoutStageJob {
-        kind: LayoutStageKind::Root {
-            should_collect_devtools_layout_data,
-            document_element_to_measure: measures_content_inline_size.then_some(facts.root_layout_node),
-        },
+    state.arena_mut().clear_partial_relayout_escape();
+    prepare_layout_stage(state);
+    let input = LayoutStageInput {
+        arena: state.arena(),
+        scratch: state.layout_scratch(),
         root,
         stage,
-    }
-    .run(state)
+    };
+    let output = compute_root_layout(input, should_collect_devtools_layout_data, measures_content_inline_size);
+    let content_inline_size =
+        measures_content_inline_size.then(|| measure_content_inline_size(input, &output, facts.root_layout_node));
+    let notifications = output.commit(state.arena_mut(), root);
+    state.arena_mut().note_content_inline_size(content_inline_size);
+    finish_layout_stage(state);
+    state.arena_mut().clear_pending_rebuilt_subtree_roots();
+    notifications
 }
 
-/// Lays out one partial relayout boundary over the arena and layout scratch of `state`, in the
-/// containing block the planner found it still has, and commits its fragments. Answers what
-/// committing them owes the host. Enrolled content is not synced here: the caller syncs once
-/// ahead of a batch of boundaries.
-pub(crate) fn lay_out_boundary(
+/// The planner removes nested roots and rules out dependencies between boundaries.
+/// Compute their fragments against the same committed tree, then publish the results
+/// and host notifications in the order the planner gave us.
+pub(crate) fn lay_out_boundaries(
     state: &mut super::ArenaHandle,
-    boundary: super::partial_relayout::PlannedBoundary,
+    boundaries: Vec<PlannedBoundary>,
     stage: LayoutStageFacts,
-) -> commit::CommitNotifications {
-    LayoutStageJob {
-        kind: LayoutStageKind::Boundary {
-            containing_block: boundary.containing_block(),
-        },
-        root: boundary.root(),
-        stage,
+    commits: &mut Vec<commit::CommitNotifications>,
+) {
+    prepare_layout_stage(state);
+    let findings = run_state::HostFindingsSink::default();
+    let pass = LayoutPass::new(state.arena(), state.layout_scratch(), &findings, stage).forking_runs();
+    let outputs = if parallel_layout::boundaries_have_enough_work_to_fork(&pass, &boundaries) {
+        parallel_layout::lay_out_in_parallel(
+            &pass,
+            boundaries,
+            |boundary| boundary.root(),
+            compute_subtree_layout_fragments,
+        )
+    } else {
+        Err(boundaries)
+    };
+    let outputs = outputs.unwrap_or_else(|boundaries| {
+        boundaries
+            .into_iter()
+            .map(|boundary| compute_subtree_layout_fragments(pass, boundary))
+            .collect()
+    });
+    for (root, output) in outputs {
+        let arena = state.arena_mut();
+        commits.push(output.commit(arena, root));
+        // SVG content boxes would need layout instead of an overflow update.
+        debug_assert!(!node_facts::kind_is_svg_box(arena.data(root).kind.get()));
+        arena.request_fragment_overflow_recalculation_of_containing_block(root);
     }
-    .run(state)
+    finish_layout_stage(state);
 }
 
 /// What every layout stage of a round reads besides the arena: the document's viewport and quirks
@@ -4388,93 +4451,31 @@ struct LayoutStageOutput {
     max_content_inline_size: Option<CssPixels>,
 }
 
-/// One layout stage: computes the fragments of the whole document from its viewport, or of one
-/// partial relayout boundary in the containing block the planner found it still has.
-struct LayoutStageJob {
-    kind: LayoutStageKind,
-    root: NodeSlotId,
-    stage: LayoutStageFacts,
-}
-
-#[derive(Clone, Copy)]
-enum LayoutStageKind {
-    Root {
-        should_collect_devtools_layout_data: bool,
-        /// The box of the document element, or the invalid slot if it has none, where the stage measures the inline
-        /// size of the document's content, as for a page that is as big as its content.
-        document_element_to_measure: Option<NodeSlotId>,
-    },
-    Boundary {
-        containing_block: NodeSlotId,
-    },
-}
-
-impl LayoutStageJob {
-    /// Runs the stage over the arena and layout scratch of `state`, commits the fragments it
-    /// computed, and settles the arena-local bookkeeping every stage owes its caller: cache
-    /// maintenance, and the reset of the update flags the committed subtree satisfied. Answers what
-    /// committing them owes the host.
-    fn run(self, state: &mut super::ArenaHandle) -> commit::CommitNotifications {
-        let Self { kind, root, stage } = self;
-        prepare_layout_stage(state, kind);
-        let input = LayoutStageInput {
-            arena: state.arena(),
-            scratch: state.layout_scratch(),
-            root,
-            stage,
-        };
-        let mut content_inline_size = None;
-        let output = match kind {
-            LayoutStageKind::Root {
-                should_collect_devtools_layout_data,
-                document_element_to_measure,
-            } => {
-                let output = compute_root_layout(
-                    input,
-                    should_collect_devtools_layout_data,
-                    document_element_to_measure.is_some(),
-                );
-                content_inline_size = document_element_to_measure
-                    .map(|document_element| measure_content_inline_size(input, &output, document_element));
-                output
-            }
-            LayoutStageKind::Boundary { containing_block } => compute_subtree_layout_fragments(input, containing_block),
-        };
-        let mut notifications = commit::commit_replacing(root, state.arena_mut(), &output.fragments);
+impl LayoutStageOutput {
+    fn commit(self, arena: &mut LayoutNodeArena, root: Node) -> commit::CommitNotifications {
+        let mut notifications = commit::commit_replacing(root, arena, &self.fragments);
         let super::run_state::HostFindings {
             messages,
             document_svg_root_natural_size,
             container_length_reads,
-        } = output.host_findings;
+        } = self.host_findings;
         if let Some((root_box, natural_size)) = document_svg_root_natural_size {
-            state
-                .arena_mut()
-                .note_document_svg_root_natural_size(root_box, natural_size);
+            arena.note_document_svg_root_natural_size(root_box, natural_size);
         }
-        state
-            .arena_mut()
-            .note_container_bases_read_by_committed_layout(container_length_reads);
+        arena.note_container_bases_read_by_committed_layout(container_length_reads);
         notifications.prepend_layout_messages(messages);
-        if matches!(kind, LayoutStageKind::Root { .. }) {
-            state.arena_mut().note_content_inline_size(content_inline_size);
-        }
-        let (arena, scratch) = state.arena_mut_and_layout_scratch();
-        scratch.layout_trace.hand_back_to(&mut arena.layout_trace);
-        scratch.end_layout_pass(arena);
         arena.reset_layout_update_flags_in_subtree(root);
-        arena.leave_active_layout_pass();
-        arena.mark_container_length_readers_whose_bases_moved_for_layout();
-        match kind {
-            // NB: The full pass covered every subtree the last build rebuilt.
-            LayoutStageKind::Root { .. } => arena.clear_pending_rebuilt_subtree_roots(),
-            LayoutStageKind::Boundary { .. } => {
-                // SVG content boxes would need layout instead of an overflow update.
-                debug_assert!(!node_facts::kind_is_svg_box(arena.data(root).kind.get()));
-                arena.request_fragment_overflow_recalculation_of_containing_block(root);
-            }
-        }
         notifications
     }
+}
+
+/// Settles what the commits of a stage leave to its end.
+fn finish_layout_stage(state: &mut super::ArenaHandle) {
+    let (arena, scratch) = state.arena_mut_and_layout_scratch();
+    scratch.layout_trace.hand_back_to(&mut arena.layout_trace);
+    scratch.end_layout_pass(arena);
+    arena.leave_active_layout_pass();
+    arena.mark_container_length_readers_whose_bases_moved_for_layout();
 }
 
 /// The full layout stage: computes the fragments of the document from its viewport, without the
@@ -4510,7 +4511,7 @@ fn compute_root_layout(
         None,
         Some(fragment_tree::RunFragmentBuilder::new_entry_accumulator(&pass, root)),
         |entry_run_state, pass| {
-            let _trace = scratch.layout_trace.pass(None);
+            let _trace = pass.layout_trace().pass(None);
             let entry_fragments = entry_run_state
                 .fragments()
                 .expect("an entry pass accumulates fragments");
@@ -4581,7 +4582,6 @@ fn compute_root_layout(
                 independent_formatting_context_type(root_for_layout, &pass),
                 input,
                 root_cells,
-                pass.in_flow_containing_block(root_for_layout),
                 RunCaller::Parent {
                     collects_fragments: true,
                 },
@@ -4651,13 +4651,9 @@ fn measure_content_inline_size(
     widened_to_positioned_boxes(&output.fragments)
 }
 
-/// Brings the arena up to date for a stage before the stage borrows it: a root stage covers whatever kept pending
-/// updates from a partial relayout, and the stage's memos take the arena's memo invalidations.
-fn prepare_layout_stage(state: &mut super::ArenaHandle, kind: LayoutStageKind) {
+/// Apply pending invalidations once before the pass borrows the arena and the memo tables.
+fn prepare_layout_stage(state: &mut super::ArenaHandle) {
     let (arena, scratch) = state.arena_mut_and_layout_scratch();
-    if matches!(kind, LayoutStageKind::Root { .. }) {
-        arena.clear_partial_relayout_escape();
-    }
     arena.mark_container_length_readers_whose_bases_moved_for_layout();
     scratch.apply_memo_invalidations(arena);
     scratch.layout_trace.take_over_from(&mut arena.layout_trace);
@@ -4695,15 +4691,11 @@ fn finish_entry_pass(
 
 /// The partial layout stage: computes the fragments of one partial relayout boundary in place,
 /// without the host, in the containing block the planner found the boundary still has.
-fn compute_subtree_layout_fragments(input: LayoutStageInput<'_>, containing_block: NodeSlotId) -> LayoutStageOutput {
-    let LayoutStageInput {
-        arena,
-        scratch,
-        root,
-        stage,
-    } = input;
-    let host_findings_outside_runs = super::run_state::HostFindingsSink::default();
-    let pass = LayoutPass::new(arena, scratch, &host_findings_outside_runs, stage).forking_runs();
+fn compute_subtree_layout_fragments(pass: LayoutPass<'_>, boundary: PlannedBoundary) -> (Node, LayoutStageOutput) {
+    let root = boundary.root();
+    let containing_block = boundary.containing_block();
+    let host_findings_outside_runs = run_state::HostFindingsSink::default();
+    let pass = pass.noting_host_findings_in(&host_findings_outside_runs);
 
     // NB: Either way, the boundary root's own geometry lies in the frame of its containing block.
     let pass = if containing_block.is_invalid() {
@@ -4720,7 +4712,7 @@ fn compute_subtree_layout_fragments(input: LayoutStageInput<'_>, containing_bloc
     } else {
         (root, containing_block)
     };
-    RunState::with_root_building_fragments(
+    let output = RunState::with_root_building_fragments(
         pass,
         entry_root,
         entry_root_containing_block,
@@ -4729,7 +4721,7 @@ fn compute_subtree_layout_fragments(input: LayoutStageInput<'_>, containing_bloc
             &pass, entry_root,
         )),
         |entry_run_state, pass| {
-            let _trace = scratch.layout_trace.pass(Some(root));
+            let _trace = pass.layout_trace().pass(Some(root));
             let entry_fragments = entry_run_state
                 .fragments()
                 .expect("an entry pass accumulates fragments");
@@ -4754,7 +4746,8 @@ fn compute_subtree_layout_fragments(input: LayoutStageInput<'_>, containing_bloc
                 false,
             )
         },
-    )
+    );
+    (root, output)
 }
 
 fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
@@ -4785,7 +4778,6 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         fc_type,
         input,
         root_cells,
-        pass.in_flow_containing_block(root),
         RunCaller::Parent {
             collects_fragments: true,
         },

@@ -42,6 +42,14 @@ class TestIPCGenerator(unittest.TestCase):
         self.assertIn("static_assert(__is_empty(IPC::SenderClaimReceiver<u32>),", header)
         self.assertNotIn("IPC::SenderClaimReceiver<u64>)", header)
 
+    def test_messages_received_in_rust_have_no_decoder_in_cpp(self) -> None:
+        header, _ = generate_files(
+            "endpoint Test { [RustReceiver] query(u32 value) => (u32 answer) other(u64 value) =| }"
+        )
+        self.assertNotIn("static ErrorOr<NonnullOwnPtr<Query>> decode(", header)
+        self.assertIn("static ErrorOr<NonnullOwnPtr<QueryResponse>> decode(", header)
+        self.assertIn("static ErrorOr<NonnullOwnPtr<Other>> decode(", header)
+
     def test_responses_to_synchronous_messages_sent_from_rust_arrive_raw(self) -> None:
         generated = generate("endpoint Test { [RustSender] query(u32 value) => (u32 answer) other() => (u32 answer) }")
         decoder = generated.split("decode_message(")[2].split("name_of_request_that_arrives_raw")[0]
@@ -636,6 +644,15 @@ class TestIPCRustGenerator(unittest.TestCase):
         self.assertIn("pub values: ::std::vec::Vec<::std::option::Option<i64>>", generated)
         self.assertIn("pub r#type: u32", generated)
 
+    def test_channel_ends_name_the_endpoint_that_their_holder_receives(self) -> None:
+        contents = "endpoint Test { connect(Optional<IPC::ChannelEnd<AudioServerEndpoint>> end) =| }"
+        header, _ = generate_files(contents)
+        self.assertIn("#include <LibIPC/ChannelEnd.h>\n\nclass AudioServerEndpoint;\n", header)
+        magic = parse("endpoint AudioServer { }").endpoints[0].magic
+        self.assertEqual(rust_type("IPC::ChannelEnd<AudioServerEndpoint>"), f"::libipc_rust::ChannelEnd<{magic}>")
+        with self.assertRaises(RuntimeError):
+            rust_type("IPC::ChannelEnd<AudioServer>")
+
     def test_unmapped_types_are_rejected(self) -> None:
         for cpp_type in [
             "u128",
@@ -749,6 +766,12 @@ class TestIPCRustGenerator(unittest.TestCase):
         self.assertNotIn("Other", generated)
 
         self.assertNotIn("Stub", self.generate("endpoint Test { [RustSender] update(u32 value) =| }"))
+
+    def test_endpoints_naming_rust_for_every_message_get_a_handler_beside_the_stub(self) -> None:
+        generated = self.generate("endpoint Test { [RustReceiver, RustSender] update(u32 value) =| }")
+        self.assertIn("pub trait Stub", generated)
+        self.assertIn("pub trait Handler", generated)
+        self.assertIn("impl ::libipc_rust::Endpoint for Endpoint", generated)
 
     def test_synchronous_messages_sent_from_rust_name_their_response(self) -> None:
         generated = self.generate("endpoint Test { [RustSender] query(u32 value) => (u32 answer) other() =| }")

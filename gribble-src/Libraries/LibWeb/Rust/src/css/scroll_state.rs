@@ -7,6 +7,7 @@
 //! The scroll state of a document: its pending scroll events, the snap areas its scroll containers are snapped to, and
 //! its scroll-state() query containers with the state their queries read.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, OnceCell, UnsafeCell};
 use std::collections::HashMap;
 
@@ -23,7 +24,6 @@ use crate::css::style::boundary::StyleChange;
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::box_description::{FfiAsyncScrollNodeStableId, async_scroll_node_stable_id, dom_node_of_row};
 use crate::dom::cssom_view::{PendingScrollEvents, last_relative_scroll_direction, set_last_relative_scroll_direction};
-use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::NodeRef;
@@ -31,11 +31,11 @@ use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts::{kind_and_style_make_scroll_container, kind_is_text};
 use crate::layout::render_state_row_scroll_offset;
-use crate::layout::shell_reads::{layout_row_bound_to_style_node, layout_row_containing_block_if_live};
+use crate::layout::shell_reads::layout_row_containing_block_if_live;
 use crate::painting::ffi::{
-    FfiOptionalOverflowData, layout_row_paintable_maximum_scroll_offset, layout_row_paintable_minimum_scroll_offset,
-    layout_row_paintable_wheel_scrollable_axes, render_state_has_paintable_row, render_state_is_scroll_snap_container,
-    render_state_paintable_scrollable_overflow, render_state_sticky_device_offset,
+    FfiOptionalOverflowData, is_scroll_snap_container, layout_row_paintable_maximum_scroll_offset,
+    layout_row_paintable_minimum_scroll_offset, layout_row_paintable_wheel_scrollable_axes,
+    render_state_has_paintable_row, render_state_paintable_scrollable_overflow, render_state_sticky_device_offset,
 };
 use crate::painting::host::FfiSnapAreaIdentity;
 use crate::painting::paint_read::{PaintRead, PaintRow};
@@ -149,7 +149,11 @@ fn style_node_id(main_thread: &MainThread<'_>, element: NodeRef) -> u32 {
 }
 
 fn row_of(host: &DocumentHost, read: &BegunRead, style_node: u32) -> Option<NodeSlotId> {
-    Some(layout_row_bound_to_style_node(host, read, style_node)).filter(|row| !row.is_invalid())
+    let style_node = StyleNodeID::from_raw(style_node)?;
+    let identities = host.row_identities(read);
+    identities
+        .bound_row(style_node)
+        .filter(|&row| identities.shell_facts(row).is_some())
 }
 
 fn is_scroll_container(host: &DocumentHost, read: &BegunRead, row: NodeSlotId) -> bool {
@@ -265,10 +269,7 @@ fn snapped_axes(
     while !snap_container.is_invalid() && !is_scroll_container(host, read, snap_container) {
         snap_container = layout_row_containing_block_if_live(host, snap_container);
     }
-    // SAFETY: The document is live, and the row is one its layout bound.
-    if snap_container.is_invalid()
-        || !unsafe { render_state_is_scroll_snap_container(document.cell(), host, snap_container, false) }
-    {
+    if snap_container.is_invalid() || !is_scroll_snap_container(main_thread, document, host, snap_container) {
         return 0;
     }
 
@@ -326,27 +327,12 @@ fn record_size_container_query_dependents(document: NodeRef, container: u32) {
     }));
 }
 
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-unsafe fn main_thread_and_node(node: &NodeCell) -> (MainThread<'_>, NodeRef) {
-    // SAFETY: Guaranteed by the caller.
-    crate::dom::bindings::main_thread_and_node(unsafe { crate::dom::bindings::OnMainThreadByContract::new() }, node)
-}
-
 /// Has a scroll-state() query of a style ask about `container`, whose snapshot it reads. The container is snapshotted
 /// from the first query on, so a container queried for the first time reads no state until the next snapshot.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_css_scroll_state_container_queried(container: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, container) = unsafe { main_thread_and_node(container) };
+pub(crate) fn scroll_state_container_queried(main_thread: &mut MainThread<'_>, container: NodeRef) {
     let document = container.document();
-    let id = unique_id(&mut main_thread, container);
-    let state = ensure_scroll_state(&mut main_thread, document);
+    let id = unique_id(main_thread, container);
+    let state = ensure_scroll_state(main_thread, document);
     // SAFETY: Nothing borrows the containers across a call out of this module, and publishing calls nothing outside it.
     let entry = unsafe { &mut *state.containers.get() }
         .entry(id)
@@ -359,8 +345,8 @@ pub unsafe extern "C" fn rust_css_scroll_state_container_queried(container: &Nod
     if entry.element.get().is_none() {
         entry.element.set(Some(container.pointer()));
     }
-    if entry.published_style_node_id != style_node_id(&main_thread, container) {
-        entry.published_style_node_id = publish_scroll_state(&main_thread, container, entry.snapshot);
+    if entry.published_style_node_id != style_node_id(main_thread, container) {
+        entry.published_style_node_id = publish_scroll_state(main_thread, container, entry.snapshot);
     }
     set_has_containers(document, state);
 }
@@ -423,22 +409,28 @@ pub(crate) fn did_scroll_relatively(
     }
 }
 
-// https://github.com/whatwg/html/pull/11613
-/// Snapshots the scroll state of the containers, or only of those not snapshotted yet, invalidating the styles that
-/// queried a state that changed. Returns whether any did.
-///
 /// # Safety
 ///
 /// The document must be live, `read` a read of it, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_css_snapshot_post_layout_state(
-    document: &NodeCell,
+    document: EntryNode<'_>,
     read: &BegunRead,
     new_containers_only: bool,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    let main_thread = &mut main_thread;
+    let (mut main_thread, document) = document.enter();
+    snapshot_post_layout_state(&mut main_thread, document, read, new_containers_only)
+}
+
+// https://github.com/whatwg/html/pull/11613
+/// Snapshots the scroll state of the containers, or only of those not snapshotted yet, invalidating the styles that
+/// queried a state that changed. Returns whether any did.
+pub(crate) fn snapshot_post_layout_state(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    read: &BegunRead,
+    new_containers_only: bool,
+) -> bool {
     let host = document
         .document_core()
         .style_engine_host()
@@ -562,13 +554,12 @@ pub(crate) fn record_snapped_areas<Area: Copy + Into<SnapAreaIdentity>>(
 /// The document must be live, `host` its host, `read` a read of it, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_css_forget_snapped_areas(
-    document: &NodeCell,
+    document: EntryNode<'_>,
     host: &DocumentHost,
     read: &BegunRead,
     row: NodeSlotId,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    let (mut main_thread, document) = document.enter();
     let Some(state) = scroll_state(document) else {
         return;
     };

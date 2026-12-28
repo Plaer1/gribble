@@ -40,8 +40,7 @@ pub(super) fn create_remote_context(
         antialias: context_attributes.antialias,
     };
     let connection = canvas.compositor_connection()?;
-    // SAFETY: The canvas handed over a reference to the connection.
-    unsafe { RemoteContext::create(connection, &creation) }
+    RemoteContext::create(connection, &creation)
 }
 
 /// Creates the WebGL context of the version for the canvas, or fires a "webglcontextcreationerror" event at the canvas
@@ -82,6 +81,7 @@ pub(crate) fn create_context(
         })),
     };
     context.state().set_context_ref(context);
+    context.state().count_drawing_buffer(canvas.bitmap_size());
     register_context(vm, context);
     Some(context)
 }

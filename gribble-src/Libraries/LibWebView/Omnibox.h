@@ -12,6 +12,7 @@
 #include <AK/String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Export.h>
@@ -283,8 +284,21 @@ private:
     Optional<AutocompleteSearchTarget> m_search_target_for_last_commit;
 };
 
+struct OmniboxNavigation {
+    URL::URL url;
+};
+struct OmniboxSearch {
+    URL::URL url;
+    Optional<Web::HTML::PreparedNavigationDescriptor> navigation {};
+};
+struct OmniboxExternalURL {
+    URL::URL url;
+    Optional<URL::URL> fallback_search_url;
+};
+using OmniboxDestination = Variant<Empty, OmniboxNavigation, OmniboxSearch, OmniboxExternalURL>;
+
 // Where the text the omnibox committed goes. A search goes to the search engine, even for text that also reads as an
 // address, such as "setup.py" or "localhost:631", unless the user asked for an address with AppendTLD.
-WEBVIEW_API Optional<URL::URL> url_for_omnibox_destination(StringView text, OmniboxDestinationKind, Optional<SearchEngine> const&, AppendTLD);
+WEBVIEW_API OmniboxDestination resolve_omnibox_destination(StringView text, OmniboxDestinationKind, Optional<SearchEngine> const&, AppendTLD);
 
 }

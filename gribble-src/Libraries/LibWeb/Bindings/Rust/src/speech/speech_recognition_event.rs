@@ -7,15 +7,14 @@
 
 //! SpeechRecognitionEvent, https://wicg.github.io/speech-api/#speechrecognitionevent
 
-use core::mem::offset_of;
-
 use ak::Utf16String;
 use libjs_rust::api::Trace;
 
 use super::speech_recognition_result_list::SpeechRecognitionResultList;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 
 pub(crate) struct SpeechRecognitionEventInit {
@@ -32,13 +31,7 @@ pub(crate) struct SpeechRecognitionEvent {
     results: Ref<SpeechRecognitionResultList>,
 }
 
-impl Inherits<Event> for SpeechRecognitionEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(SpeechRecognitionEvent, Event, event);
 
 impl Wrappable for SpeechRecognitionEvent {}
 
@@ -52,7 +45,7 @@ impl SpeechRecognitionEvent {
         r#type: Utf16String,
         event_init_dict: SpeechRecognitionEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        let event = Event::new::<SpeechRecognitionEvent>(cx.realm(), &r#type, &event_init_dict.parent);
+        let event = Event::new::<SpeechRecognitionEvent>(&r#type, &event_init_dict.parent);
         let object = allocate(cx.vm(), |_| Self {
             event,
             result_index: event_init_dict.result_index,

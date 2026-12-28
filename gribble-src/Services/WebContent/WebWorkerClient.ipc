@@ -4,7 +4,6 @@
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/File.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/FileSystem/FileSystemRequest.h>
@@ -34,12 +33,12 @@ endpoint WebWorkerClient {
     did_request_file(ByteString path) => async (i32 error, Optional<IPC::File> file)
     did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type) => async (Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers)
     did_request_permission_snapshot() => (Web::Permissions::PermissionSnapshot snapshot)
-    request_media_server_connection() => deferred (Optional<IPC::TransportHandle> handle)
-    request_image_decoder_connection() => (Optional<IPC::TransportHandle> handle)
-    request_compositor_connection() => deferred (IPC::TransportHandle handle, u64 compositor_generation)
+    request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client) =|
+    request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client) =|
+    request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client) => async (u64 compositor_generation)
     did_release_image_decoder() =|
     did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) =|
-    register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) =|
+    register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) =|
     connect_to_indexed_db(Web::HTML::EnvironmentId environment_id) => (Optional<u64> client_id)
     indexed_db_request(u64 client_id, ByteBuffer request) =|
     disconnect_from_indexed_db(u64 client_id) =|
@@ -61,6 +60,6 @@ endpoint WebWorkerClient {
     did_request_service_worker_match(Web::HTML::EnvironmentId reserved_client, URL::URL url) => async (Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match)
     did_request_service_worker_claim() => async (bool succeeded)
     did_request_service_worker_client_navigation(String client_id, URL::URL url) => async (Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> client)
-    did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId client_id, u64 service_worker_id) => async (bool should_skip_fetch_events, Optional<IPC::TransportHandle> handle)
+    did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId client_id, u64 service_worker_id) => async (bool should_skip_fetch_events, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>> handle)
     did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id) =|
 }

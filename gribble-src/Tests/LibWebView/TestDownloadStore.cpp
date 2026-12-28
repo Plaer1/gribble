@@ -338,7 +338,7 @@ TEST_CASE(version_four_download_schemas_reconcile_both_persisted_contexts)
         MUST(database->execute_raw(move(schema)));
 
         if (had_request_context) {
-            WebView::DownloadRequestContext legacy_context {
+            WebView::ManagedDownloadRequestContext legacy_context {
                 .headers = { { "User-Agent"sv, "Legacy v4"sv } },
                 .include_credentials = HTTP::Cookie::IncludeCredentials::No,
             };
@@ -367,7 +367,7 @@ TEST_CASE(version_four_download_schemas_reconcile_both_persisted_contexts)
         }
 
         auto updated = example_download(9);
-        updated.request_context = WebView::DownloadRequestContext {
+        updated.request_context = WebView::ManagedDownloadRequestContext {
             .headers = { { "User-Agent"sv, "Gribble test"sv } },
             .include_credentials = HTTP::Cookie::IncludeCredentials::No,
         };
@@ -399,7 +399,7 @@ TEST_CASE(migrating_an_already_migrated_schema_is_a_no_op)
     EXPECT_EQ(MUST(WebView::DownloadStore::migrate_schema(database, Database::MigrationMode::CheckOnly)), Database::MigrationOutcome::Success);
 }
 
-static WebView::DownloadRequestContext example_request_context()
+static WebView::ManagedDownloadRequestContext example_request_context()
 {
     static constexpr u8 non_utf8_bytes[] { 'a', 0x80, 'b' };
     auto non_utf8_value = ByteString::copy(ReadonlyBytes { non_utf8_bytes, sizeof(non_utf8_bytes) });
@@ -555,32 +555,32 @@ TEST_CASE(oversized_or_non_text_download_request_context_rows_are_skipped)
 
 TEST_CASE(invalid_download_request_context_fields_are_rejected)
 {
-    WebView::DownloadRequestContext missing_user_agent {
+    WebView::ManagedDownloadRequestContext missing_user_agent {
         .headers = { { "Accept"sv, "*/*"sv } },
     };
     EXPECT(WebView::serialize_download_request_context(missing_user_agent).is_error());
 
-    WebView::DownloadRequestContext duplicate_user_agent {
+    WebView::ManagedDownloadRequestContext duplicate_user_agent {
         .headers = { { "User-Agent"sv, "one"sv }, { "user-agent"sv, "two"sv } },
     };
     EXPECT(WebView::serialize_download_request_context(duplicate_user_agent).is_error());
 
-    WebView::DownloadRequestContext forbidden_cookie {
+    WebView::ManagedDownloadRequestContext forbidden_cookie {
         .headers = { { "User-Agent"sv, "test"sv }, { "Cookie"sv, "session=secret"sv } },
     };
     EXPECT(WebView::serialize_download_request_context(forbidden_cookie).is_error());
 
-    WebView::DownloadRequestContext unknown_header {
+    WebView::ManagedDownloadRequestContext unknown_header {
         .headers = { { "User-Agent"sv, "test"sv }, { "X-Unknown"sv, "value"sv } },
     };
     EXPECT(WebView::serialize_download_request_context(unknown_header).is_error());
 
-    WebView::DownloadRequestContext case_insensitive_upgrade_header {
+    WebView::ManagedDownloadRequestContext case_insensitive_upgrade_header {
         .headers = { { "User-Agent"sv, "test"sv }, { "upgrade-insecure-requests"sv, "1"sv } },
     };
     EXPECT(!WebView::serialize_download_request_context(case_insensitive_upgrade_header).is_error());
 
-    WebView::DownloadRequestContext oversized {
+    WebView::ManagedDownloadRequestContext oversized {
         .headers = { { "User-Agent"sv, "test"sv }, { "Accept"sv, ByteString::repeated('x', 64 * 1024) } },
     };
     EXPECT(WebView::serialize_download_request_context(oversized).is_error());
@@ -667,4 +667,28 @@ TEST_CASE(finished_history_replaces_resume_records_and_keeps_latest_33)
     auto disabled = WebView::DownloadStore::create_disabled();
     disabled->save_finished_download(record);
     EXPECT(disabled->finished_downloads().is_empty());
+}
+
+TEST_CASE(managed_download_preserves_page_partition_and_redirect_status)
+{
+    auto context = example_request_context();
+    context.network_context = WebView::DownloadRequestContext::Saved {
+        .same_site_context = { .status = HTTP::Cookie::SameSiteStatus::CrossSite, .is_safe_method = true },
+        .original_same_site_status = HTTP::Cookie::SameSiteStatus::SameSite,
+        .top_level_site = "https://outer.example"_utf16,
+        .frame_site = "https://inner.example"_utf16,
+        .is_subframe_document = true,
+        .parent_site = "https://parent.example"_utf16,
+        .has_cross_site_ancestor = true,
+    };
+    auto decoded = MUST(WebView::parse_download_request_context(MUST(WebView::serialize_download_request_context(context))));
+    VERIFY(decoded.network_context.has_value());
+    EXPECT_EQ(decoded.network_context->same_site_context.status, HTTP::Cookie::SameSiteStatus::CrossSite);
+    EXPECT_EQ(decoded.network_context->original_same_site_status, HTTP::Cookie::SameSiteStatus::SameSite);
+    EXPECT(decoded.network_context->same_site_context.is_safe_method);
+    EXPECT(decoded.network_context->is_subframe_document);
+    EXPECT(decoded.network_context->has_cross_site_ancestor);
+    EXPECT(decoded.network_context->top_level_site == context.network_context->top_level_site);
+    EXPECT(decoded.network_context->frame_site == context.network_context->frame_site);
+    EXPECT(decoded.network_context->parent_site == context.network_context->parent_site);
 }

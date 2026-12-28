@@ -6,16 +6,15 @@
 
 //! URLSearchParams, https://url.spec.whatwg.org/#interface-urlsearchparams
 
-use core::cell::{self, Cell, RefCell};
+use core::cell::{self, RefCell};
 use core::ops::Deref;
 
 use ak::{Utf16String, Utf16StringUnits};
 use encoding_rs::UTF_8;
-use libjs_rust::api::{Gc, Object, Trace};
+use libjs_rust::api::{Gc, Object, RecordedCell, Trace};
 use liburl_rust::url::form_urlencoded;
 
 use super::url::URL;
-use super::url_input;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, implementation_of};
 use crate::bindings::iterable::{IterationKind, PairIterable};
@@ -41,7 +40,7 @@ pub(crate) struct URLSearchParams {
     #[gc(untraced)]
     list: RefCell<Vec<Tuple>>,
     // https://url.spec.whatwg.org/#concept-urlsearchparams-url-object
-    url_object: Cell<Option<Ref<URL>>>,
+    url_object: RecordedCell<Option<Ref<URL>>>,
 }
 
 impl Wrappable for URLSearchParams {}
@@ -72,7 +71,7 @@ impl URLSearchParams {
     pub(crate) fn new(list: Vec<Tuple>, url_object: Option<Ref<URL>>) -> Self {
         Self {
             list: RefCell::new(list),
-            url_object: Cell::new(url_object),
+            url_object: RecordedCell::new(url_object),
         }
     }
 
@@ -140,7 +139,7 @@ impl URLSearchParams {
         let list = self.list.borrow();
         form_urlencoded::serialize(
             list.iter()
-                .map(|(name, value)| (url_input(name.units()), url_input(value.units()))),
+                .map(|(name, value)| (name.units().into(), value.units().into())),
             UTF_8,
         )
     }

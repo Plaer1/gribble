@@ -27,6 +27,7 @@ use libjs_rust::api::{
 use libwasm_engine::runtime::MemoryAddress;
 use libwasm_engine::runtime::memory::{MemoryInstance, SharedMemory};
 use libwasm_engine::types::{AddressType, Limits, MemoryType};
+use libwasm_engine::validator::check_memory_type;
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_if_abi};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
@@ -90,6 +91,12 @@ impl Memory {
                 shared: share,
             },
         };
+
+        // https://webassembly.github.io/spec/js-api/#dom-memory-memory
+        // 5. If memtype is not valid, throw a RangeError exception.
+        if check_memory_type(&memtype).is_err() {
+            return Err(Exception::range_error("Memory size must be at most 65536 pages."));
+        }
 
         // 7. Let store be the surrounding agent's associated store.
         // 8. Let (store, memaddr) be mem_alloc(store, memtype). If allocation fails, throw a RangeError exception.
@@ -210,7 +217,7 @@ impl Memory {
             let buffer = ArrayBuffer::create_from_data_block(vm, realm, block);
 
             // 5. Set buffer.[[ArrayBufferMaxByteLength]] to maxsize.
-            buffer.set_max_byte_length(max_size as usize);
+            buffer.set_max_byte_length(vm, max_size as usize);
 
             // 6. Perform ! SetIntegrityLevel(buffer, "frozen").
             buffer.set_integrity_level(vm, IntegrityLevel::Frozen).must();
@@ -234,7 +241,7 @@ impl Memory {
         let buffer = ArrayBuffer::create_from_data_block(vm, realm, block);
 
         // 7. Set buffer.[[ArrayBufferMaxByteLength]] to maxsize.
-        buffer.set_max_byte_length(max_size as usize);
+        buffer.set_max_byte_length(vm, max_size as usize);
 
         // 8. Set buffer.[[ArrayBufferDetachKey]] to "WebAssembly.Memory".
         buffer.set_detach_key(detach_key(vm));
@@ -289,8 +296,7 @@ impl Memory {
         // 5. Set the surrounding agent's associated store to store.
         let previous_size = Agent::the(vm)
             .store()
-            .memory_mut(this.address())
-            .grow(delta)
+            .grow_memory(this.address(), delta)
             .ok_or_else(|| {
                 Exception::range_error("Memory.grow() grows past the stated limit of the memory instance")
             })?;
@@ -633,7 +639,7 @@ pub(crate) fn buffer_of_shared_memory(
         //     SharedArrayBuffer.
         let block = DataBlock::external(Memory::external_storage(memory, vm, false), ArrayBufferShared::Yes);
         let buffer = ArrayBuffer::create_from_data_block(vm, realm, block);
-        buffer.set_max_byte_length(max_size as usize);
+        buffer.set_max_byte_length(vm, max_size as usize);
         buffer.set_detach_key(detach_key(vm));
         memory.set_buffer_object(vm, buffer);
         return Some(buffer);

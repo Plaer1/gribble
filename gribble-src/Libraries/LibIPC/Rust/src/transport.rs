@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use ak::error::ErrorOr;
+use ak::thread_qos::{ThreadQoS, set_current_thread_qos};
 use ak::time::MonotonicTime;
 
 use crate::Attachment;
@@ -46,6 +47,9 @@ pub type IncomingMessageObserver = Box<dyn Fn(&[u8]) + Send>;
 /// take that it has not told of before, and whether none can come after them. All transports share the IO thread, so
 /// what it tells of first arrived first, whichever transport it arrived at.
 pub type ArrivalListener = Box<dyn Fn(usize, bool) + Send>;
+
+/// What the IO thread lets have each message that the transport's owner is to take, before the owner can.
+pub type MessagePreparer = Box<dyn Fn(&mut ReceivedMessage) + Send>;
 
 /// The bytes of a message that waits to be sent, which it owns, wherever they are.
 pub type OwnedPayload = Box<dyn AsRef<[u8]> + Send>;
@@ -88,7 +92,14 @@ impl Transport {
         payload: OutgoingPayload<'_>,
         attachments: Vec<Attachment>,
     ) -> std::io::Result<()> {
-        crate::validate_message_size(payload.bytes().len(), attachments.len())?;
+        if let Err(error) = crate::validate_message_size(payload.bytes().len(), attachments.len()) {
+            ak::warnln!(
+                "Transport: Refusing a message of {} bytes with {} attachments, which is too big to send",
+                payload.bytes().len(),
+                attachments.len()
+            );
+            return Err(error);
+        }
         self.post_message_with_any_number_of_attachments(payload, attachments)
     }
 }
@@ -179,6 +190,7 @@ pub(crate) struct Incoming<Barrier> {
     read_notification_pipe: Option<File>,
     arrival_listener: Option<ArrivalListener>,
     response_router: Option<Arc<ResponseRouter>>,
+    message_preparer: Option<MessagePreparer>,
     // NB: The owner mostly hears of messages through the pipe, so a change wakes the condition variable only when
     //     something waits on it.
     waiter_count: usize,
@@ -186,12 +198,15 @@ pub(crate) struct Incoming<Barrier> {
 
 impl<Barrier> Incoming<Barrier> {
     fn take_in(&mut self, messages: impl IntoIterator<Item = ReceivedMessage>) {
-        let Some(response_router) = &self.response_router else {
-            self.messages.extend(messages);
-            return;
-        };
         for message in messages {
-            self.messages.extend(response_router.claim(message));
+            let mut message = match &self.response_router {
+                Some(response_router) => response_router.claim(message),
+                None => Some(message),
+            };
+            if let (Some(prepare), Some(message)) = (&self.message_preparer, &mut message) {
+                prepare(message);
+            }
+            self.messages.extend(message);
         }
     }
 
@@ -306,6 +321,13 @@ impl<Barrier> Inbox<Barrier> {
             incoming.messages.len(),
             self.peer_eof() || incoming.local_io_is_over,
         );
+    }
+
+    /// Sets what gets each message that is there to take, and then each one that arrives.
+    pub(crate) fn set_message_preparer(&self, preparer: MessagePreparer) {
+        let mut incoming = self.lock();
+        incoming.messages.iter_mut().for_each(&*preparer);
+        incoming.message_preparer = Some(preparer);
     }
 
     /// Sets what takes the responses to synchronous requests out of what arrives from now on.
@@ -597,6 +619,9 @@ pub(crate) fn start_shared_io_thread<IoThread: Send + Sync + 'static>(
         let created = Arc::clone(&created);
         move || {
             IS_SHARED_IO_THREAD.set(true);
+            // NB: This thread only relays messages between the kernel and the threads that own the transports. If it
+            //     ran below them, every message would wait on a lower-priority wakeup. It still works at a lower class.
+            let _ = set_current_thread_qos(ThreadQoS::UserInteractive, 0);
             run(&created);
         }
     })?;

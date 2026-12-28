@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -192,6 +193,19 @@ impl<Serialization: AsRef<str>, BlobUrlEntrySlot> Url<Serialization, BlobUrlEntr
         }
     }
 
+    // https://url.spec.whatwg.org/#url-rendering
+    // NOTE: This does e.g. not display credentials.
+    // FIXME: Parts of the URL other than the host should have their sequences of percent-encoded bytes replaced with code points
+    //        resulting from percent-decoding those sequences converted to bytes, unless that renders those sequences invisible.
+    pub fn serialize_for_display(&self) -> Cow<'_, str> {
+        if !self.includes_credentials() {
+            return Cow::Borrowed(self.as_str());
+        }
+        let before_credentials = self.slice(0, self.components.scheme_end + 3);
+        let after_credentials = self.slice(self.components.host_start, self.end_offset());
+        Cow::Owned([before_credentials, after_credentials].concat())
+    }
+
     pub fn scheme(&self) -> &str {
         self.slice(0, self.components.scheme_end)
     }
@@ -310,6 +324,17 @@ impl From<UrlRef<'_>> for Url {
             serialization: url.serialization.to_owned(),
             components: url.components,
             blob_url_entry: None,
+        }
+    }
+}
+
+impl Url {
+    /// The URL without its blob URL entry, which may only be read on the thread of the entry.
+    pub fn into_url_without_blob_url_entry(self) -> Url<String, ()> {
+        Url {
+            serialization: self.serialization,
+            components: self.components,
+            blob_url_entry: (),
         }
     }
 }
@@ -723,5 +748,9 @@ impl Url {
     // https://url.spec.whatwg.org/#concept-url-blob-entry
     pub fn blob_url_entry(&self) -> Option<&BlobUrlEntry> {
         self.blob_url_entry.as_ref()
+    }
+
+    pub fn set_blob_url_entry(&mut self, entry: Option<BlobUrlEntry>) {
+        self.blob_url_entry = entry;
     }
 }

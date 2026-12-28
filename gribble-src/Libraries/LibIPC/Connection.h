@@ -26,6 +26,7 @@
 #include <LibIPC/RawMessage.h>
 #include <LibIPC/ReceivedMessageBytes.h>
 #include <LibIPC/Reply.h>
+#include <LibIPC/ReplyCallback.h>
 #include <LibIPC/ThreadSafeMessagePoster.h>
 #include <LibIPC/Transport.h>
 
@@ -81,10 +82,9 @@ public:
     ErrorOr<void> post_message(Message const&);
     ErrorOr<void> post_message(MessageBuffer&);
 
-    using ReplyCallback = Function<void(ReplyOr<NonnullOwnPtr<Message>>)>;
     // Sends a request that the peer answers when it can. The callback runs once, in order with the messages that arrive,
     // or from the event loop once it is clear that no reply comes. It never runs before this returns, nor inside die().
-    void send_request(MessageBuffer&, i32 response_message_id, ReplyCallback);
+    void send_request(MessageBuffer&, i32 response_message_id, ReplyCallback<NonnullOwnPtr<Message>>);
 
     void shutdown();
     virtual void die() { }
@@ -185,14 +185,6 @@ protected:
 
     virtual void shutdown_with_error(Error const&);
     virtual OwnPtr<Message> try_parse_message(ReceivedMessageBytes const&, Queue<Attachment>&) = 0;
-    // Called as a message that arrives raw is parsed, before the connection gets to handle it.
-    virtual void did_parse_raw_message(RawMessage&) { }
-
-    // Has the connection ask, before it handles each message, whether that message can be handled yet. When the check
-    // says no, the connection handles nothing more, that message or what arrived after it, until
-    // resume_handling_messages(). What arrives meanwhile queues behind, in order. Both run on the owner thread.
-    void set_message_readiness_check(Function<bool(Message const&)>);
-    void resume_handling_messages();
 
     // Answers with the request ID that the response will carry.
     ErrorOr<u64> post_sync_request(Message const&, i32 response_message_id);
@@ -224,15 +216,22 @@ protected:
 
     Vector<OwnPtr<Message>> m_unprocessed_messages;
     Vector<Span<OwnPtr<Message>>> m_dispatching_message_batches;
-    Function<bool(Message const&)> m_is_message_ready;
 
     struct UnansweredRequest {
+        u32 endpoint_magic { 0 };
         i32 response_message_id { 0 };
-        // A synchronous request has none. It stays here after its wait gave up, so that a late response is expected.
-        ReplyCallback on_reply;
+        // A synchronous request has none, and neither has one that was cancelled. A request stays here after its wait
+        // gave up or it was cancelled, so that a late response is expected.
+        Function<void(ReplyOr<NonnullOwnPtr<Message>>)> on_reply {};
+        RefPtr<Core::Timer> time_limit {};
     };
     void handle_response(NonnullOwnPtr<Message>);
+    // Tells the peer that nothing waits for the reply any longer, and gives up the callback without calling it.
+    Function<void(ReplyOr<NonnullOwnPtr<Message>>)> cancel_request(u64 request_id);
+    void time_out_request(u64 request_id);
     void fail_unanswered_requests();
+    void handle_cancellation(u64 request_id);
+    void cancel_unanswered_requests_of_peer();
     ThreadSafeMessagePoster& reply_poster();
 
     OrderedHashMap<u64, UnansweredRequest> m_unanswered_requests;
@@ -240,8 +239,6 @@ protected:
     RefPtr<ThreadSafeMessagePoster> m_reply_poster;
 
     u32 m_local_endpoint_magic { 0 };
-    bool m_dispatch_paused { false };
-    bool m_dispatch_deferred { false };
 
     bool m_peer_owns_this_process { false };
     bool m_is_waiting_for_sync_response { false };
@@ -251,6 +248,9 @@ protected:
 template<typename LocalEndpoint, typename PeerEndpoint>
 class Connection : public ConnectionBase {
 public:
+    using LocalEndpointType = LocalEndpoint;
+    using PeerEndpointType = PeerEndpoint;
+
     Connection(IPC::Stub& local_stub, NonnullOwnPtr<Transport> transport)
         : ConnectionBase(local_stub, move(transport), LocalEndpoint::static_magic())
     {
@@ -268,6 +268,8 @@ protected:
 
         if (header->endpoint_magic == PeerEndpoint::static_magic() && header->message_id == ABANDONED_REQUEST_MESSAGE_ID)
             return make<RawMessage>(*header, "AbandonedRequest"sv, received_bytes, Vector<Attachment> {});
+        if (header->endpoint_magic == LocalEndpoint::static_magic() && header->message_id == CANCELLED_REQUEST_MESSAGE_ID)
+            return make<RawMessage>(*header, "CancelledRequest"sv, received_bytes, Vector<Attachment> {});
 
         Optional<StringView> message_name;
         if (header->endpoint_magic == LocalEndpoint::static_magic())
@@ -278,9 +280,7 @@ protected:
             Vector<Attachment> attachments_of_message;
             while (!attachments.is_empty())
                 attachments_of_message.append(attachments.dequeue());
-            auto message = make<RawMessage>(*header, *message_name, received_bytes, move(attachments_of_message));
-            did_parse_raw_message(*message);
-            return message;
+            return make<RawMessage>(*header, *message_name, received_bytes, move(attachments_of_message));
         }
 
         auto local_message = LocalEndpoint::decode_message(bytes, attachments);

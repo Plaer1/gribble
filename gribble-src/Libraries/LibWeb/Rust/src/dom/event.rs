@@ -16,6 +16,7 @@ use core::mem::offset_of;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libgc_api::visitor::EdgeStores;
 
 use super::direct_getters::{Field, FieldKind, member};
 use super::event_target::EventTargetMember;
@@ -24,6 +25,7 @@ use super::node_ref::NodeRef;
 use super::raw_buffer::{RawBuffer, reallocate};
 use super::strings::FlyStringField;
 use crate::stage::MainThread;
+use crate::stage::OnMainThread;
 
 /// Where the cell of an event holds its core, in bytes from its start, which the bindings assert.
 pub const EVENT_CORE_OFFSET: usize = 24;
@@ -145,6 +147,8 @@ pub struct EventPath {
     /// The kind of the event whose core holds the path, which is here and not in EventCore because it fits in the
     /// padding after the touch target count, which keeps every event 8 bytes smaller.
     event_kind: EventKind,
+    /// Also in the padding. A synthetic click may carry an input time from before its own document existed.
+    use_current_document_timing: Cell<bool>,
 }
 
 // SAFETY: Visits the targets of every item of the path, and every touch target of it, in place.
@@ -164,6 +168,11 @@ unsafe impl Trace for EventPath {
             visitor.visit_owned_slots(self.items());
             visitor.visit_owned_slots(touch_targets);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: append() is all that puts targets into the buffers, and records it.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -205,6 +214,7 @@ impl EventPath {
     }
 
     /// Appends an item, and its touch target list, whose length is the path's touch target count.
+    #[inline(always)]
     pub(super) fn append(
         &self,
         item: EventPathItem,
@@ -226,6 +236,8 @@ impl EventPath {
                     .write(EventTargetMember::new(touch_target));
             }
         }
+        // SAFETY: A path in the heap is in a live event of the heap of this thread, as it is borrowed.
+        unsafe { libgc_api::member::remember(self) };
         // NB: The item counts, and so the event traces it, only once it is written.
         self.size.set(size as u32 + 1);
     }
@@ -300,6 +312,11 @@ unsafe impl Trace for TouchTargetList {
         // SAFETY: The event owns the buffer, which no finalizer or sweep callback of another cell touches.
         unsafe { visitor.visit_owned_slots(self.0.as_slice()) };
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: set() is all that puts targets into the buffer, and records it.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 impl TouchTargetList {
@@ -319,6 +336,8 @@ impl TouchTargetList {
 
     pub(super) fn set(&self, touch_targets: impl ExactSizeIterator<Item = Option<EventTargetRef>>) {
         let count = touch_targets.len();
+        // SAFETY: A list in the heap is in a live event of the heap of this thread, as it is borrowed.
+        unsafe { libgc_api::member::remember(self) };
         self.0.clear();
         self.0.reserve(count, 0);
         for (index, touch_target) in touch_targets.enumerate() {
@@ -370,8 +389,6 @@ pub struct EventCore {
     /// https://dom.spec.whatwg.org/#dom-event-type
     #[gc(untraced)]
     r#type: FlyStringField,
-    /// https://dom.spec.whatwg.org/#dom-event-timestamp
-    time_stamp: Cell<f64>,
     /// https://dom.spec.whatwg.org/#event-touch-target-list
     touch_target_list: TouchTargetList,
 }
@@ -396,14 +413,7 @@ impl EventCore {
     pub const COMPOSED_GETTER: Field = Field::flag(offset_of!(EventCore, composed), 1);
     pub const IS_TRUSTED_GETTER: Field = Field::flag(offset_of!(EventCore, is_trusted), 1);
 
-    pub fn new(
-        kind: EventKind,
-        r#type: ak::Utf16FlyString,
-        bubbles: bool,
-        cancelable: bool,
-        composed: bool,
-        time_stamp: f64,
-    ) -> Self {
+    pub fn new(kind: EventKind, r#type: ak::Utf16FlyString, bubbles: bool, cancelable: bool, composed: bool) -> Self {
         Self {
             target: EventTargetMember::null(),
             related_target: EventTargetMember::null(),
@@ -427,9 +437,9 @@ impl EventCore {
                 touch_targets: Cell::new(core::ptr::null_mut()),
                 touch_target_count: Cell::new(0),
                 event_kind: kind,
+                use_current_document_timing: Cell::new(false),
             },
             r#type: FlyStringField::from_owned(r#type),
-            time_stamp: Cell::new(time_stamp),
             touch_target_list: TouchTargetList(RawBuffer::new()),
         }
     }
@@ -450,15 +460,6 @@ impl EventCore {
     }
 
     #[inline(always)]
-    pub fn time_stamp(&self) -> f64 {
-        self.time_stamp.get()
-    }
-
-    pub fn set_time_stamp(&self, time_stamp: f64) {
-        self.time_stamp.set(time_stamp);
-    }
-
-    #[inline(always)]
     pub(super) fn touch_target_list(&self) -> &TouchTargetList {
         &self.touch_target_list
     }
@@ -466,6 +467,14 @@ impl EventCore {
     #[inline(always)]
     pub fn kind(&self) -> EventKind {
         self.path.event_kind
+    }
+
+    pub fn use_current_document_timing(&self) {
+        self.path.use_current_document_timing.set(true);
+    }
+
+    pub fn uses_current_document_timing(&self) -> bool {
+        self.path.use_current_document_timing.get()
     }
 
     #[inline(always)]
@@ -476,6 +485,11 @@ impl EventCore {
     #[inline(always)]
     pub fn set_cancelable(&self, cancelable: bool) {
         self.cancelable.set(cancelable);
+    }
+
+    #[inline(always)]
+    pub fn set_composed(&self, composed: bool) {
+        self.composed.set(composed);
     }
 
     #[inline(always)]
@@ -664,15 +678,27 @@ pub struct EventRef {
 
 impl EventRef {
     /// The event `cell` is, as an FFI entry point that holds a main thread token is handed it.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must be a live event, which the caller keeps alive for as long as the reference is held.
+    /// The reference to the cell shows that it is live, and the stack that holds the result keeps it alive from there.
     #[inline(always)]
-    pub(crate) unsafe fn from_cell(cell: &EventCell, _main_thread: &MainThread<'_>) -> Self {
+    pub(crate) fn from_cell(cell: &EventCell, _main_thread: &MainThread<'_>) -> Self {
         Self {
             cell: NonNull::from(cell),
         }
+    }
+
+    /// The event `cell` is, which the caller holds on the stack for as long as it holds the reference.
+    #[inline(always)]
+    pub fn of(_: impl OnMainThread, cell: &EventCell) -> Self {
+        Self {
+            cell: NonNull::from(cell),
+        }
+    }
+
+    /// The start of the event's cell, as the bindings take it.
+    #[inline(always)]
+    pub(crate) fn cell(&self) -> &EventCell {
+        // SAFETY: The event is alive for as long as the reference is held.
+        unsafe { self.cell.as_ref() }
     }
 
     /// Whether the event's isTrusted attribute is initialized to true.
@@ -737,7 +763,8 @@ const _: () = assert!(offset_of!(EventPath, capacity) == 12);
 const _: () = assert!(offset_of!(EventPath, touch_targets) == 16);
 const _: () = assert!(offset_of!(EventPath, touch_target_count) == 24);
 const _: () = assert!(offset_of!(EventPath, event_kind) == 28);
-const _: () = assert!(size_of::<EventCore>() == 88 && align_of::<EventCore>() == 8);
+const _: () = assert!(offset_of!(EventPath, use_current_document_timing) == 29);
+const _: () = assert!(size_of::<EventCore>() == 80 && align_of::<EventCore>() == 8);
 const _: () = assert!(offset_of!(EventCore, target) == 0);
 const _: () = assert!(offset_of!(EventCore, related_target) == 4);
 const _: () = assert!(offset_of!(EventCore, current_target) == 8);
@@ -755,5 +782,4 @@ const _: () = assert!(offset_of!(EventCore, is_trusted) == 22);
 const _: () = assert!(offset_of!(EventCore, is_for_one_world) == 23);
 const _: () = assert!(offset_of!(EventCore, path) == 24);
 const _: () = assert!(offset_of!(EventCore, r#type) == 56);
-const _: () = assert!(offset_of!(EventCore, time_stamp) == 64);
-const _: () = assert!(offset_of!(EventCore, touch_target_list) == 72);
+const _: () = assert!(offset_of!(EventCore, touch_target_list) == 64);

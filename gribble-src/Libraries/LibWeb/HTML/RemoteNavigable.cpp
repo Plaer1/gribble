@@ -45,7 +45,7 @@ GC::Ref<RemoteNavigable> RemoteNavigable::create(GC::Ref<Page> page, CrossProces
 }
 
 RemoteNavigable::RemoteNavigable(GC::Ref<Page> page, CrossProcessId id, GC::Ptr<Navigable> parent, ReplicatedNavigableState replicated_state)
-    : Navigable(page)
+    : Navigable(page, IsLocal::No)
     , m_replicated_state(move(replicated_state))
 {
     set_id(id);
@@ -139,16 +139,6 @@ Vector<GC::Root<Navigable>> RemoteNavigable::document_tree_child_navigables()
     return navigables;
 }
 
-Vector<GC::Root<Navigable>> RemoteNavigable::active_document_inclusive_descendant_navigables()
-{
-    // The navigable's subtree as the UI process replicates it: itself, then each child's inclusive descendants.
-    Vector<GC::Root<Navigable>> navigables;
-    navigables.append(*this);
-    for (auto& child : m_children)
-        navigables.extend(child->active_document_inclusive_descendant_navigables());
-    return navigables;
-}
-
 void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
 {
     auto was_delaying_the_load_event_of_its_container = m_replicated_state.delays_the_load_event_of_its_container;
@@ -183,13 +173,13 @@ void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
 void RemoteNavigable::give_natural_size_to_container()
 {
     if (auto container = this->container())
-        container->set_natural_size_of_content_document(m_replicated_state.natural_size_of_active_document);
+        set_natural_size_of_content_document(*container, m_replicated_state.natural_size_of_active_document);
 }
 
 ReplicatedContainerState RemoteNavigable::container_state() const
 {
     if (auto container = this->container())
-        return container->replicated_container_state();
+        return replicated_container_state(*container);
     return m_replicated_state.container;
 }
 

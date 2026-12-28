@@ -17,7 +17,6 @@ use libipc_rust::wire::{
 };
 
 pub use libcore_rust::anonymous_buffer::AnonymousBuffer as Core_AnonymousBuffer;
-pub use libipc_rust::TransportHandle as IPC_TransportHandle;
 
 include!(concat!(env!("OUT_DIR"), "/RequestClientEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/RequestServerEndpoint.rs"));
@@ -439,6 +438,7 @@ pub enum Requests_NetworkError {
     SSLCertificateNameMismatch,
     SSLCertificateInvalid,
     SSLRootCertificatesUnavailable,
+    ProxyCertificateInvalid,
     MalformedUrl,
     IncompleteContent,
     InvalidContentEncoding,

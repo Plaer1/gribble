@@ -43,7 +43,7 @@
         println(`denied private window: ${await call(deniedPage, "createWindow")}`);
 
         const reported = JSON.parse(
-            await internals.reportWindowForTesting(JSON.stringify({ private: true, tabs: ["private"], current: 0 }))
+            await internals.reportWindowForTesting(JSON.stringify({ private: true, tabs: ["private"], current: 0, titlePreface: "[1] " }))
         );
         const privateTab = reported.tabs[0];
         println(`allowed tab: ${await call(allowedPage, "get", privateTab)}`);
@@ -56,7 +56,7 @@
         const target = await httpTestServer().createEcho("GET", `/private-windows-target-${uniqueID()}`, {
             status: 200,
             headers: { "Content-Type": "text/html" },
-            body: "<!doctype html>",
+            body: '<!doctype html><html lang="de-AT"><title>Page</title>',
         });
         println(`navigate: ${await call(allowedPage, "update", { tabId: privateTab, url: target })}`);
         const request = await nextMessage(message => message.data.request?.url === target);
@@ -74,18 +74,58 @@
             `denied heard: ${messages.some(message => message.source === deniedPage && (message.data.request || message.data.content))}`
         );
 
+        const language = async page => (await call(page, "language", privateTab)).replace(String(privateTab), "<tab>");
+        println(`allowed private language: ${await language(allowedPage)}`);
+        println(`denied private language: ${await language(deniedPage)}`);
+
         const normal = JSON.parse(
             await internals.reportWindowForTesting(JSON.stringify({ tabs: ["new"], current: 0 }))
         );
         const normalTab = normal.tabs[0];
+        // tabs.get() waits for the new tab to take its place in the window. A query sees only tabs already placed.
         const normalWindow = JSON.parse(await call(allowedPage, "windowOf", normalTab));
+        for (const cookieStoreId of ["firefox-default", "firefox-private", ["other", "firefox-private"], ["firefox-default", "firefox-private"]]) {
+            const result = await call(allowedPage, "queryStore", { cookieStoreId, normalTab, privateTab });
+            println(`query ${JSON.stringify(cookieStoreId)}: ${result}`);
+        }
         const privateWindow = JSON.parse(await call(allowedPage, "windowOf", privateTab));
+        println(`window and tab titles: ${await call(allowedPage, "titles", privateWindow)}`);
+        for (const [windowId, cookieStoreId] of [
+            [normalWindow, "firefox-default"],
+            [privateWindow, "firefox-private"],
+            [normalWindow, "firefox-private"],
+            [privateWindow, "firefox-default"],
+            [normalWindow, "unknown"],
+        ]) {
+            const result = await call(allowedPage, "createTab", { windowId, cookieStoreId });
+            println(`tab in ${windowId === normalWindow ? "normal" : "private"} with ${cookieStoreId}: ${result}`);
+        }
+        for (const properties of [
+            { incognito: false, cookieStoreId: "firefox-private" },
+            { incognito: true, cookieStoreId: "firefox-default" },
+            { tabId: privateTab, cookieStoreId: "firefox-default" },
+        ]) {
+            println(`window with mismatched store: ${await call(allowedPage, "createWindow", properties)}`);
+        }
         println(
             `move to normal window: ${await call(allowedPage, "move", { tabId: privateTab, windowId: normalWindow })}`
         );
         println(
             `move to private window: ${await call(allowedPage, "move", { tabId: normalTab, windowId: privateWindow })}`
         );
+
+        const download = (page, incognito, cookieStoreId) =>
+            call(page, "download", { filename: `${uniqueID()}.txt`, incognito, cookieStoreId });
+        for (const [incognito, cookieStoreId] of [
+            [false, "firefox-default"],
+            [true, "firefox-private"],
+            [false, "firefox-private"],
+            [true, "firefox-default"],
+            [false, "unknown"],
+        ]) {
+            const result = await download(allowedPage, incognito, cookieStoreId);
+            println(`download in ${incognito ? "private" : "normal"} with ${cookieStoreId}: ${result}`);
+        }
 
         // NB: The options page in the private tab is not the one that a page outside private windows opens.
         const optionsUrl = `moz-extension://${allowed.uuid}/options.html`;
@@ -100,6 +140,15 @@
 
         println(`deny: "${await internals.setExtensionPrivateBrowsingAllowed(allowed.id, false)}"`);
         const reloadedPage = await frame(allowed.uuid);
+        println(`revoked private language: ${await language(reloadedPage)}`);
+        // An extension that lost private access can still download in the normal store.
+        for (const [label, page] of [
+            ["denied", deniedPage],
+            ["revoked", reloadedPage],
+        ]) {
+            println(`${label} private download: ${await download(page, true, "firefox-private")}`);
+            println(`${label} normal download: ${await download(page, false, "firefox-default")}`);
+        }
         println(
             `after deny tab: ${(await call(reloadedPage, "get", privateTab)).replace(String(privateTab), "<tab>")}`
         );

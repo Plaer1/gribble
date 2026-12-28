@@ -10,14 +10,17 @@
 //!
 //! The maps live in the target's data (see EventTargetData), and the target traces them. A map is a list of the event
 //! handlers that were set, keyed by the raw word of the interned string of their name, which is the event handler
-//! event type. The callbacks of event handlers are WebIDL::CallbackType cells, and their listeners DOM::DOMEventListener
-//! cells, which C++ allocates. The Rust bindings compile an event handler whose value is an internal raw uncompiled
-//! handler, and run the event handler processing algorithm.
+//! event type. The callbacks of event handlers are WebIDL::CallbackType cells, which the Rust bindings allocate, as they
+//! do their listeners. The Rust bindings compile an event handler whose value is an internal raw uncompiled handler, and
+//! run the event handler processing algorithm.
 //!
 //! The event handlers that script of a wrapper world other than the main one gets and sets through the event handler
 //! IDL attributes are of that world: they are in an event handler map of the target for that world, apart from the
 //! main world's, which content attributes set.
 
+use crate::dom::entry_node::EntryEventTarget;
+use crate::dom::hooks;
+use crate::dom::hooks::InlineType;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
@@ -26,27 +29,25 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use ak::Utf16String;
+use ak::Utf16StringUnits;
 use ak::fly_string_raw;
 use libgc_api::Trace;
 use smallvec::SmallVec;
 
+use super::attributes::changed_attribute_value;
 use super::dispatch;
 use super::event_listeners::EventListenerMember;
-use super::event_listeners::EventListenerRef;
-use super::event_listeners::add_an_event_listener;
-use super::event_listeners::event_listener_list_changed;
 use super::event_listeners::remove_an_event_listener;
 use super::event_target::EventTargetRef;
 use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
+use super::qualified_name::QualifiedNameImpl;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// A field that holds a cell that is neither a node nor an event target, such as a WebIDL::CallbackType or a
-/// Bindings::WrapperWorld, or null, laid out as C++'s GC::Member: a compressed cell pointer in 32 bits, with 0 for null.
+/// A field that holds a cell that is neither a node nor an event target, such as a WebIDL::CallbackType or a wrapper
+/// world, or null, laid out as C++'s GC::Member: a compressed cell pointer in 32 bits, with 0 for null.
 #[repr(transparent)]
 pub(super) struct CellMember(Cell<u32>);
 
@@ -191,7 +192,7 @@ unsafe impl Trace for EventHandlerMap {
 
 /// The event handler map of a wrapper world other than the main one, whose script set an event handler of the target.
 struct OtherWorldEventHandlerMap {
-    /// The Bindings::WrapperWorld.
+    /// The cell of the wrapper world.
     world: CellMember,
     map: EventHandlerMap,
 }
@@ -508,21 +509,15 @@ fn activate_event_handler(
     //    processing algorithm. [DOM]
     // 5. Let listener be a new event listener whose type is the event handler event type corresponding to eventHandler
     //    and callback is callback.
-    // NB: C++ creates the listener, whose callback the Rust bindings create, in the realm of the event handler's value
-    //     if that is a callback, and otherwise in the realm of the relevant settings object of the document of
-    //     eventTarget, an element or a Window, whose handler is uncompiled.
-    let value = event_handler.callback();
-    let listener = dispatch::create_event_handler_listener(main_thread, event_target, name, value, other_world);
-
     // 6. Add an event listener with eventTarget and listener.
-    add_an_event_listener(main_thread, event_target, listener);
+    let (name, value) = (event_handler.name.clone(), event_handler.callback());
+    let listener = dispatch::add_event_handler_listener(main_thread, event_target, name, value, other_world);
 
     // 7. Set eventHandler's listener to listener.
     // NB: Adding a listener runs no script, so the event handler is still in its map.
-    find()
-        .expect("adding a listener leaves the event handler in its map")
-        .listener
-        .set(Some(listener));
+    let event_handler = find().expect("adding a listener leaves the event handler in its map");
+    event_target.prefix().data.record_change();
+    event_handler.listener.set(Some(listener));
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#deactivate-an-event-handler
@@ -537,6 +532,7 @@ fn deactivate_event_handler(main_thread: &mut MainThread<'_>, event_target: Even
     // 3. Set eventHandler's value to null.
     // NB: Our equivalent of setting value to null is removing the event handler from the map, which is done here, out
     //     of order, as the listener is all that the next steps need of it.
+    event_target.prefix().data.record_change();
     let Some(event_handler) = maps.main.take(name) else {
         return;
     };
@@ -545,14 +541,7 @@ fn deactivate_event_handler(main_thread: &mut MainThread<'_>, event_target: Even
     // 5. If listener is not null, then remove an event listener with eventTarget and listener.
     // 6. Set eventHandler's listener to null.
     if let Some(listener) = event_handler.listener.get() {
-        remove_event_listener(main_thread, event_target, listener);
-    }
-}
-
-/// Removes an event listener with `event_target` and `listener`, and runs the steps that follow from that.
-fn remove_event_listener(main_thread: &mut MainThread<'_>, event_target: EventTargetRef, listener: EventListenerRef) {
-    if remove_an_event_listener(event_target, listener) {
-        event_listener_list_changed(main_thread, event_target, listener, false);
+        remove_an_event_listener(main_thread, event_target, listener);
     }
 }
 
@@ -633,12 +622,13 @@ fn set_other_world_event_handler_attribute(
         let Some(maps) = event_handler_maps(&event_target) else {
             return;
         };
+        event_target.prefix().data.record_change();
         let Some(event_handler) = maps.other_world(world).and_then(|map| map.take(name)) else {
             return;
         };
         maps.remove_other_world_if_empty(world);
         if let Some(listener) = event_handler.listener.get() {
-            remove_event_listener(main_thread, event_target, listener);
+            remove_an_event_listener(main_thread, event_target, listener);
         }
         return;
     };
@@ -699,6 +689,7 @@ fn event_name_of_event_handler_content_attribute(
         fly_string_raw!("onclick") => fly_string_raw!("click"),
         fly_string_raw!("onclose") => fly_string_raw!("close"),
         fly_string_raw!("oncommand") => fly_string_raw!("command"),
+        fly_string_raw!("oncontentvisibilityautostatechange") => fly_string_raw!("contentvisibilityautostatechange"),
         fly_string_raw!("oncontextlost") => fly_string_raw!("contextlost"),
         fly_string_raw!("oncontextmenu") => fly_string_raw!("contextmenu"),
         fly_string_raw!("oncontextrestored") => fly_string_raw!("contextrestored"),
@@ -818,6 +809,27 @@ pub fn is_event_handler_content_attribute(local_name: &Utf16FlyString) -> bool {
     .is_some()
 }
 
+/// The attribute change steps for the event handler content attributes that every element supports.
+pub(crate) fn global_event_handler_attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+) {
+    if name.namespace().is_some()
+        || !matches!(name.local_name().units(), Utf16StringUnits::Ascii(units) if units.starts_with(b"on"))
+    {
+        return;
+    }
+    let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
+    element_event_handler_attribute_changed(
+        main_thread,
+        element,
+        EventHandlerContentAttributes::Global,
+        name.local_name().raw_identity(),
+        value,
+    );
+}
+
 /// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
 pub(crate) fn element_event_handler_attribute_changed(
     main_thread: &mut MainThread<'_>,
@@ -848,7 +860,8 @@ pub(crate) fn element_event_handler_attribute_changed(
     // 5. Otherwise:
     //  1. If the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
     //     when executed upon element, "script attribute", and value, then return. [CSP]
-    if dispatch::inline_event_handler_is_blocked(main_thread, element, value) {
+    if hooks::inline_behavior_is_blocked(main_thread, element, InlineType::ScriptAttribute, value) {
+        ak::dbgln!("EventTarget: Refusing to add inline event handler as it violates the Content Security Policy.");
         return;
     }
 
@@ -873,6 +886,7 @@ pub(super) fn erase_all_event_listeners_and_handlers(main_thread: &mut MainThrea
             deactivate_event_handler(main_thread, event_target, name);
         }
         // NB: The event handlers of the other wrapper worlds go too, whose listeners the next step removes.
+        event_target.prefix().data.record_change();
         maps.clear_other_worlds();
     }
 
@@ -955,8 +969,7 @@ pub unsafe fn current_event_handler_for_event(
     world: Option<NonNull<c_void>>,
 ) -> CurrentEventHandlerValue {
     let main_thread = MainThread::of(cx);
-    // SAFETY: The event is live.
-    let event = unsafe { super::event::EventRef::from_cell(event, &main_thread) };
+    let event = super::event::EventRef::from_cell(event, &main_thread);
     // SAFETY: The event is live, which keeps its current target alive.
     let Some(event_target) = (unsafe { event.core().current_target() }) else {
         return CurrentEventHandlerValue::Null;
@@ -999,50 +1012,15 @@ pub unsafe fn set_uncompiled_event_handler_value(handler: &UncompiledEventHandle
         return;
     };
     if event_handler.is_uncompiled() {
+        handler.event_target.prefix().data.record_change();
         event_handler.set_value(EventHandlerValue::Callback(CellMember::new(value)));
     }
 }
 
-/// The attribute change steps of the event handler content attributes of GlobalEventHandlers of `element`, given the
-/// attribute without a namespace whose local name is the string whose raw word is `local_name`, whose value is now the
-/// string whose raw word is `value`, or none, for C++.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
-///
-/// # Safety
-///
-/// The element must be live, the caller must hold references to the strings, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_event_handler_attribute_changed(
-    element: &super::node::NodeCell,
-    local_name: usize,
-    value: usize,
-    has_value: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    element_event_handler_attribute_changed(
-        &mut main_thread,
-        element,
-        EventHandlerContentAttributes::Global,
-        local_name,
-        has_value.then_some(value),
-    );
-}
-
 /// Erases all event listeners and handlers of `event_target`, for C++.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#erase-all-event-listeners-and-handlers
-///
-/// # Safety
-///
-/// The target must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(
-    event_target: &super::event_target::EventTargetCell,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The target is live.
-    let event_target = unsafe { EventTargetRef::from_cell(event_target, &main_thread) };
+pub extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(event_target: EntryEventTarget<'_>) {
+    let (mut main_thread, event_target) = event_target.enter();
     erase_all_event_listeners_and_handlers(&mut main_thread, event_target);
 }

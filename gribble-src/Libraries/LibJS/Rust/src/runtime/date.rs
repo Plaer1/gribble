@@ -24,11 +24,13 @@ use crate::layout::object::Object;
 use crate::runtime::abstract_operations::modulo;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::completion::ThrowCompletionOr;
+use crate::runtime::date_prototype::{GET_TIME_FUNCTION, SYMBOL_TO_PRIMITIVE_FUNCTION};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::abstract_operations::get_available_named_time_zone_identifier;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
+use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::temporal::instant::{
     NANOSECONDS_PER_MICROSECOND, NANOSECONDS_PER_MILLISECOND, NANOSECONDS_PER_SECOND,
 };
@@ -79,6 +81,22 @@ impl Date {
         realm.create_object(vm, |_| {
             Date::new(vm, realm, date_value, realm.intrinsics().date_prototype(vm))
         })
+    }
+
+    /// The [[DateValue]] of `object`, if it is a Date that the special property cache knows to have the builtin
+    /// @@toPrimitive and `valueOf`, so that ToPrimitive with the preferred type number gives that without running code.
+    pub(crate) fn time_value_if_it_converts_to_it(vm: &Vm, object: &Object) -> Option<f64> {
+        if !core::ptr::eq(object.class(), Self::CLASS) {
+            return None;
+        }
+        let is_known_to_run =
+            |key, native_function| special_property_cache::is_known_to_run(vm, object, key, native_function);
+        if !is_known_to_run(SpecialPropertyKey::ToPrimitive, SYMBOL_TO_PRIMITIVE_FUNCTION)
+            || !is_known_to_run(SpecialPropertyKey::ValueOf, GET_TIME_FUNCTION)
+        {
+            return None;
+        }
+        Some(object.as_gc().downcast::<Date>()?.date_value())
     }
 
     pub fn date_value(&self) -> f64 {

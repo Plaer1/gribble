@@ -505,12 +505,7 @@ fn start_mach_io_thread() -> std::io::Result<&'static SharedIoThread> {
         &IO_THREAD,
         "IPC IO (Mach)",
         || SharedIoThread::new().map_err(|error| KernelError(error).into()),
-        |io_thread| {
-            // NB: This thread only relays messages between the kernel and the threads that own the transports. If
-            //     it ran below them, every message would wait on a lower-priority wakeup.
-            mach::set_current_thread_qos_to_user_interactive();
-            io_thread.run();
-        },
+        SharedIoThread::run,
     )
 }
 
@@ -1028,6 +1023,10 @@ impl TransportMachPort {
     /// runs while the IO thread holds a lock, so it should only pass on what it hears.
     pub fn set_arrival_listener(&self, listener: ArrivalListener) {
         self.shared.inbox.set_arrival_listener(listener);
+    }
+
+    pub(crate) fn set_message_preparer(&self, preparer: crate::transport::MessagePreparer) {
+        self.shared.inbox.set_message_preparer(preparer);
     }
 
     pub(crate) fn set_response_router(&self, response_router: Arc<crate::response_router::ResponseRouter>) {

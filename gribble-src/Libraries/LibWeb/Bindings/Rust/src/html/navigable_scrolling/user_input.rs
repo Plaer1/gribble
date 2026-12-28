@@ -153,12 +153,12 @@ impl NavigableScrolling {
         let Some(document) = self.active_document() else {
             return false;
         };
-        let visual_viewport = document.visual_viewport();
+        let mut visual_viewport = document.visual_viewport();
         let viewport_rect = visual_viewport.viewport_rect();
         let (delta_x, delta_y) = (delta.x.to_double(), delta.y.to_double());
-        let (offset_left, offset_top) = (visual_viewport.offset_left_value(), visual_viewport.offset_top_value());
-        let maximum_offset_left = viewport_rect.width.to_double() - visual_viewport.width_value();
-        let maximum_offset_top = viewport_rect.height.to_double() - visual_viewport.height_value();
+        let (offset_left, offset_top) = (visual_viewport.offset_left(), visual_viewport.offset_top());
+        let maximum_offset_left = viewport_rect.width.to_double() - visual_viewport.width();
+        let maximum_offset_top = viewport_rect.height.to_double() - visual_viewport.height();
         (delta_x < 0.0 && offset_left > 0.0)
             || (delta_x > 0.0 && offset_left < maximum_offset_left)
             || (delta_y < 0.0 && offset_top > 0.0)
@@ -221,7 +221,7 @@ impl NavigableScrolling {
                 .find(|scrolling_box| {
                     self.continued_scroll_step_moves(*scrolling_box, delta, ScrollAnimationKind::Keyboard)
                 })
-            && self.perform_a_scroll_step_for_key_input(scrolling_box, delta, intent)
+            && self.perform_a_scroll_step_for_key_input(scrolling_box, delta, intent, false)
         {
             return;
         }
@@ -243,7 +243,7 @@ impl NavigableScrolling {
         if let Some(scrolling_box) = boxes.scrolling_box_for_key_input(point(CssPixels::default(), direction)) {
             let delta = point(CssPixels::default(), direction * scrolling_box.page_scroll_distance());
             if self.continued_scroll_step_moves(scrolling_box, delta, ScrollAnimationKind::Keyboard)
-                && self.perform_a_scroll_step_for_key_input(scrolling_box, delta, intent)
+                && self.perform_a_scroll_step_for_key_input(scrolling_box, delta, intent, true)
             {
                 return;
             }
@@ -268,7 +268,7 @@ impl NavigableScrolling {
         let _key_holds_boxes_it_scrolls = self.hold_scroll_gesture_until_key_release(key, intent);
         let delta = point(CssPixels::default(), delta_y);
         if let Some(scrolling_box) = boxes.scrolling_box_for_key_input(delta)
-            && self.perform_a_snapped_scroll_for_key_input(scrolling_box, delta, intent, ScrollKind::Absolute)
+            && self.perform_a_snapped_scroll_for_key_input(scrolling_box, delta, intent, ScrollKind::Absolute, false)
         {
             return;
         }
@@ -307,8 +307,7 @@ impl NavigableScrolling {
         viewport: Option<ScrollBox<'_>>,
         delta_x: f64,
         delta_y: f64,
-        performed_default_action: &mut bool,
-    ) {
+    ) -> bool {
         let delta = point(
             CssPixels::nearest_value_for(delta_x),
             CssPixels::nearest_value_for(delta_y),
@@ -318,15 +317,14 @@ impl NavigableScrolling {
             .scroll_containing_block_chain_smoothly(start, end, delta, ScrollKind::Relative, ScrollAnimationKind::Wheel)
             .is_some()
         {
-            *performed_default_action = true;
-            return;
+            return true;
         }
         if end.is_some_and(|end| !end.is_viewport()) {
-            return;
+            return false;
         }
         // NB: The viewport scrolls only along the axes a wheel scrolls it along, as the compositor would.
         let Some(facts) = viewport.map(ScrollBox::facts) else {
-            return;
+            return false;
         };
         let zero = CssPixels::default();
         let viewport_delta = point(
@@ -341,13 +339,12 @@ impl NavigableScrolling {
                 zero
             },
         );
-        if !viewport_delta.is_zero() {
-            *performed_default_action = self.scroll_viewport_by_delta(
+        !viewport_delta.is_zero()
+            && self.scroll_viewport_by_delta(
                 viewport_delta,
                 ScrollBehavior::Smooth,
                 ScrollKind::Relative,
                 ScrollAnimationKind::Wheel,
-            );
-        }
+            )
     }
 }

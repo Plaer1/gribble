@@ -10,9 +10,10 @@
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Value, Vm};
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
+use crate::bindings::conversions::{FrozenArray, WorldArrays};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context, wrap};
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::with_call_context;
@@ -76,7 +77,7 @@ impl Representation {
 // https://w3c.github.io/clipboard-apis/#clipboard-item-interface
 #[derive(Trace)]
 pub(crate) struct ClipboardItem {
-    this: Cell<Option<Ref<ClipboardItem>>>,
+    this: RecordedCell<Option<Ref<ClipboardItem>>>,
 
     // https://w3c.github.io/clipboard-apis/#list-of-representations
     representations: GcRefCell<Vec<Representation>>,
@@ -88,6 +89,7 @@ pub(crate) struct ClipboardItem {
     // https://w3c.github.io/clipboard-apis/#clipboarditem-types-array
     #[gc(untraced)]
     types: RefCell<Vec<Utf16String>>,
+    types_arrays: WorldArrays,
 
     // https://w3c.github.io/clipboard-apis/#clipboarditem-clipboard-change-count-at-read
     clipboard_change_count_at_read: Cell<Option<usize>>,
@@ -143,10 +145,11 @@ fn resolve_with_blob(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, blob: Re
 impl ClipboardItem {
     pub(crate) fn create(vm: &Vm) -> Ref<ClipboardItem> {
         let item = allocate(vm, |_| ClipboardItem {
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             representations: GcRefCell::new(Vec::new()),
             presentation_style: Cell::new(PresentationStyle::Unspecified),
             types: RefCell::new(Vec::new()),
+            types_arrays: WorldArrays::default(),
             clipboard_change_count_at_read: Cell::new(None),
             originating_system_clipboard_item: RefCell::new(None),
             unsanitized_mime_types: RefCell::new(Vec::new()),
@@ -253,8 +256,9 @@ impl ClipboardItem {
         Ok(self.presentation_style.get())
     }
 
-    pub(crate) fn types(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
-        Ok(self.types.borrow().clone())
+    pub(crate) fn types(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.types_arrays
+            .get_or_create(cx, || FrozenArray::from_values(cx, self.types.borrow().clone()))
     }
 
     pub(crate) fn representations<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, Representation> {
@@ -269,6 +273,7 @@ impl ClipboardItem {
 
     pub(crate) fn append_representation(&self, vm: &Vm, representation: Representation) {
         self.types.borrow_mut().push(representation.mime_type.clone());
+        self.types_arrays.clear(vm);
         self.representations.borrow_mut(vm).push(representation);
     }
 

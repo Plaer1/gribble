@@ -13,8 +13,8 @@
 #include <AK/Utf16String.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionToServer.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibMediaClient/MediaServerControllerClient.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
@@ -26,6 +26,11 @@
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <WebContent/WebWorkerClientEndpoint.h>
 #include <WebContent/WebWorkerServerEndpoint.h>
+
+class CompositorWebContentServerEndpoint;
+class ImageDecoderServerEndpoint;
+class MediaServerEndpoint;
+class ServiceWorkerFetchClientEndpoint;
 
 namespace WebView {
 
@@ -50,6 +55,7 @@ public:
     Vector<URL::Origin> const& permission_origins() const { return m_permission_origins; }
     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
     void remove_blob_url_entries();
+    void rebind_named_blob_url_entry(URL::URL&);
     void release_file_system_handles();
 
     // The process the worker's thread runs in.
@@ -85,12 +91,12 @@ public:
     virtual void did_request_file(ByteString path, IPC::Reply<i32, Optional<IPC::File>> reply) override;
     virtual void did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type, IPC::Reply<Optional<ByteBuffer>, Vector<HTTP::Header>> reply) override;
     virtual Messages::WebWorkerClient::DidRequestPermissionSnapshotResponse did_request_permission_snapshot() override;
-    virtual void request_media_server_connection(IPC::Reply<Optional<IPC::TransportHandle>> reply) override;
-    virtual Messages::WebWorkerClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
+    virtual void request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client) override;
+    virtual void request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client) override;
     virtual void did_release_image_decoder() override;
-    virtual void request_compositor_connection(IPC::Reply<IPC::TransportHandle, u64> reply) override;
+    virtual void request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply) override;
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage) override;
-    virtual void register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
+    virtual void register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) override;
     virtual Messages::WebWorkerClient::ConnectToIndexedDbResponse connect_to_indexed_db(Web::HTML::EnvironmentId environment_id) override;
     virtual void indexed_db_request(u64 client_id, ByteBuffer request) override;
     virtual void disconnect_from_indexed_db(u64 client_id) override;
@@ -107,7 +113,7 @@ public:
     virtual void did_request_service_worker_match(Web::HTML::EnvironmentId reserved_client, URL::URL url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerControllerMatch>> reply) override;
     virtual void did_request_service_worker_claim(IPC::Reply<bool> reply) override;
     virtual void did_request_service_worker_client_navigation(String client_id, URL::URL url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerJobError>, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply) override;
-    virtual void did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId client_id, u64 service_worker_id, IPC::Reply<bool, Optional<IPC::TransportHandle>> reply) override;
+    virtual void did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId client_id, u64 service_worker_id, IPC::Reply<bool, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>>> reply) override;
     virtual void did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id) override;
     virtual void did_change_service_worker_pending_events(bool has_pending_events) override;
     virtual void did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState>> reply) override;

@@ -8,7 +8,6 @@
 
 //! Animation, https://www.w3.org/TR/web-animations-1/#the-animation-interface
 
-use core::cell::Cell;
 use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
@@ -16,14 +15,16 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 pub(crate) use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
 use libcompositing_rust::animation_timing::{OptionalNumber, OptionalTimeValue, TimeValue, TimeValueType};
-use libjs_rust::api::{Gc, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Visitor, Vm};
 use libweb_rust::AnimationRecordRef;
 use libweb_rust::web_animations::{
     AnimationException, AnimationInterfaceKind, AnimationProcedure, AttachmentRangeEdgeValue, CssAnimationFlag,
     EffectRecordRef, HostEffect, HostEffectKind, PROPERTY_ID_ANIMATION_RANGE_END, PROPERTY_ID_ANIMATION_RANGE_START,
     PendingAnimationEvent, PlaybackEventType, absolutize_style_value, attachment_range_edge_from_computed_value,
-    numeric_type_matches_time, parse_property_value,
+    numeric_type_matches_time, parse_property_value, style_value_has_relative_length,
 };
+
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use super::animation_effect::{AnyAnimationEffect, effect_object};
 use super::animation_playback_event::{
@@ -33,7 +34,7 @@ use super::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record}
 use super::document_timeline::document_of_realm;
 use crate::bindings::conversions::{ToJs, window_proxy_object};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent, current_high_resolution_time};
+use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{
     Inherits, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
 };
@@ -46,7 +47,7 @@ use crate::css::css_keyword_value::CSSKeywordValue;
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
 use crate::css::css_transition::CSSTransition;
 use crate::css::typed_om::reify_a_numeric_value;
-use crate::dom::event::{AnyEvent, EventInit, EventInterface};
+use crate::dom::event::{AnyEvent, EventInit};
 
 unsafe extern "C" {
     fn web_animation_perform_host_effect(effect: *const c_void);
@@ -65,7 +66,7 @@ unsafe extern "C" {
         current_time: OptionalTimeValue,
         timeline_time: OptionalTimeValue,
         scheduled_event_time: OptionalNumber,
-        time_stamp: f64,
+        unsafe_creation_time: f64,
     );
     fn web_animation_commit_styles(animation: *const c_void) -> CommitStylesResult;
 }
@@ -176,29 +177,6 @@ pub(crate) fn realm_of_element(element: NonNull<c_void>) -> Gc<Realm> {
     .realm()
 }
 
-fn realm_of_document(document: NonNull<c_void>) -> Gc<Realm> {
-    // SAFETY: The document is live, and is its own node document, whose live relevant settings object the host returns.
-    unsafe {
-        CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(
-            document.as_ptr(),
-        ))
-    }
-    .realm()
-}
-
-// NB: A remove event is created in the realm of the document whose replaced animations are removed, which is the
-//     document for timing of the animation, and whose pending animation event queue it joins.
-fn playback_event_realm(
-    object_realm: Gc<Realm>,
-    r#type: PlaybackEventType,
-    document_for_timing: Option<NonNull<c_void>>,
-) -> Gc<Realm> {
-    match document_for_timing {
-        Some(document) if r#type == PlaybackEventType::Remove => realm_of_document(document),
-        _ => object_realm,
-    }
-}
-
 // https://www.w3.org/TR/web-animations-1/#update-an-animations-finished-state
 // https://www.w3.org/TR/web-animations-1/#cancel-an-animation
 // https://www.w3.org/TR/web-animations-1/#remove-replaced-animations
@@ -210,12 +188,11 @@ fn playback_event_type_name(r#type: PlaybackEventType) -> &'static [u8] {
     }
 }
 
-/// A new AnimationPlaybackEvent of the type, created in the realm, that neither bubbles nor can be canceled, and that the
-/// user agent dispatches.
+/// A new AnimationPlaybackEvent that neither bubbles nor can be canceled, for the user agent to dispatch.
 /// https://drafts.csswg.org/web-animations-2/#animationplaybackevent
 fn create_animation_playback_event(
     vm: &Vm,
-    realm: Gc<Realm>,
+    unsafe_creation_time: f64,
     r#type: PlaybackEventType,
     current_time: Option<TimeValue>,
     timeline_time: Option<TimeValue>,
@@ -231,7 +208,7 @@ fn create_animation_playback_event(
     };
     AnimationPlaybackEvent::create(
         vm,
-        realm,
+        unsafe_creation_time,
         &Utf16String::from_ascii(playback_event_type_name(r#type)),
         event_init,
     )
@@ -263,12 +240,12 @@ pub(crate) struct Animation {
     // https://www.w3.org/TR/web-animations-1/#current-ready-promise
     // NB: Created as script first asks for it. Until then, it is pending while the animation has a pending play or
     //     pause task, and resolved otherwise.
-    current_ready_promise: Cell<Option<StoredPromise>>,
+    current_ready_promise: RecordedCell<Option<StoredPromise>>,
 
     // https://www.w3.org/TR/web-animations-1/#current-finished-promise
     // NB: Created as script first asks for it. Until then, it is resolved while the animation is finished, and pending
     //     otherwise.
-    current_finished_promise: Cell<Option<StoredPromise>>,
+    current_finished_promise: RecordedCell<Option<StoredPromise>>,
 }
 
 // SAFETY: Visits the event target, the realm, the promises and the cells of the host the record names.
@@ -411,8 +388,8 @@ impl Animation {
             event_target: CppEventTarget::new(),
             realm,
             record,
-            current_ready_promise: Cell::new(None),
-            current_finished_promise: Cell::new(None),
+            current_ready_promise: RecordedCell::new(None),
+            current_finished_promise: RecordedCell::new(None),
         }
     }
 
@@ -517,6 +494,7 @@ impl Animation {
         Ok(self
             .record
             .timeline()
+            .filter(libweb_rust::web_animations::TimelineRecordRef::is_exposed_to_script)
             .map(|timeline| timeline_object_of_record(cx.vm(), &timeline)))
     }
 
@@ -551,7 +529,10 @@ impl Animation {
         // If all of the following conditions are true:
         //  - The animation is associated with a progress-based timeline, and
         //  - time is not a CSSNumericValue with percent units:
+        // AD-HOC: An unresolved time is valid for a progress-based timeline too, as other engines agree. The callers
+        //         handle it as their procedures say.
         if progress_based
+            && time.is_some()
             && !numeric_type
                 .as_ref()
                 .is_some_and(|numeric_type| numeric_type.matches_percentage())
@@ -791,7 +772,7 @@ impl Animation {
 
     /// Settles a promise of the animation, as a procedure asked.
     fn perform_promise_effect(&self, vm: &Vm, kind: HostEffectKind) {
-        let reject = |promise: &Cell<Option<StoredPromise>>| {
+        let reject = |promise: &RecordedCell<Option<StoredPromise>>| {
             // OPTIMIZATION: A promise that was never created is one nothing can observe. Rejecting it does nothing,
             //               and the new promise the record then implies is just like it, so this only matters for a
             //               created one.
@@ -804,7 +785,7 @@ impl Animation {
             );
             promise.mark_as_handled(vm);
         };
-        let resolve = |promise: &Cell<Option<StoredPromise>>| {
+        let resolve = |promise: &RecordedCell<Option<StoredPromise>>| {
             // NB: Resolving a promise with the animation reads its "then" property, which script can observe, so a
             //     promise that was never created is created to be resolved.
             let promise = match promise.get() {
@@ -834,14 +815,13 @@ impl Animation {
     /// asked.
     fn queue_playback_event(&self, vm: &Vm, effect: &HostEffect) {
         let r#type = effect.playback_event_type;
-        let timeline = self.record.timeline();
-        let document_for_timing = timeline.as_ref().map(|timeline| timeline.document());
-        let event_realm = playback_event_realm(self.realm, r#type, document_for_timing);
+        let unsafe_creation_time = unsafe_shared_current_time();
 
         // If animation has a document for timing, then append finishEvent to its document for timing's pending
         // animation event queue along with its target, animation.
         // NB: The same steps apply to cancelEvent and removeEvent.
-        if let (Some(timeline), Some(document)) = (timeline, document_for_timing) {
+        if let Some(timeline) = self.record.timeline() {
+            let document = timeline.document();
             // https://www.w3.org/TR/web-animations-1/#animation-time-to-origin-relative-time
             // NB: The procedure converted the time to a timeline time.
             let scheduled_event_time = effect
@@ -859,7 +839,7 @@ impl Animation {
                     effect.current_time,
                     effect.timeline_time,
                     scheduled_event_time.into(),
-                    current_high_resolution_time(event_realm),
+                    unsafe_creation_time,
                 );
             }
             return;
@@ -867,7 +847,7 @@ impl Animation {
 
         let event = create_animation_playback_event(
             vm,
-            event_realm,
+            unsafe_creation_time,
             r#type,
             effect.current_time.get(),
             effect.timeline_time.get(),
@@ -1021,7 +1001,13 @@ pub(crate) fn parse_timeline_range_edge(
     let parse = |text: &Utf16String| -> WebIdlResult<AttachmentRangeEdgeValue> {
         let parsed = parse_property_value(property, text).ok_or_else(invalid_timeline_range)?;
         // NB: Arbitrary substitution functions and CSS-wide keywords have nothing to substitute or inherit from here.
-        if parsed.is_css_wide_keyword() || parsed.is_unresolved() || parsed.is_pending_substitution() {
+        // AD-HOC: Relative lengths are not allowed, as they have no element to resolve against. This matches other
+        //         engines. See https://github.com/w3c/csswg-drafts/issues/13852
+        if parsed.is_css_wide_keyword()
+            || parsed.is_unresolved()
+            || parsed.is_pending_substitution()
+            || style_value_has_relative_length(&parsed)
+        {
             return Err(invalid_timeline_range());
         }
         // SAFETY: The document is live, and a node.
@@ -1076,19 +1062,6 @@ pub unsafe extern "C" fn web_animation_object_settings_object(animation: *const 
     })
 }
 
-/// The bytes of the object of the animation and of the object of its associated effect, or zero where the animation has
-/// no object.
-///
-/// # Safety
-///
-/// `animation` must be an animation the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_animation_object_memory_size(animation: *const c_void) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let animation = unsafe { AnimationRecordRef::retained_from_host(animation) };
-    existing_animation_object(&animation).map_or(0, Animation::memory_size)
-}
-
 /// Performs what a procedure asked of the object of the animation `effect` names, where it has one: settles one of its
 /// promises, or queues one of its playback events.
 ///
@@ -1110,24 +1083,16 @@ pub unsafe extern "C" fn web_animation_perform_object_effect(effect: &HostEffect
     }
 }
 
-/// Dispatches the AnimationPlaybackEvent the pending animation event queue of the host's `DOM::Document` `document`
-/// held for the animation, which the document created with the time stamp `time_stamp` as it was queued.
-fn dispatch_pending_playback_event(
-    vm: &Vm,
-    animation: &AnimationRecordRef,
-    document: NonNull<c_void>,
-    event: &PendingAnimationEvent,
-) {
+/// Dispatches a queued AnimationPlaybackEvent with its original creation time.
+fn dispatch_pending_playback_event(vm: &Vm, animation: &AnimationRecordRef, event: &PendingAnimationEvent) {
     let object = existing_animation_object(animation).expect("only an animation with an object queues playback events");
-    let realm = playback_event_realm(object.realm, event.playback_event_type, Some(document));
     let playback_event = create_animation_playback_event(
         vm,
-        realm,
+        event.unsafe_creation_time,
         event.playback_event_type,
         event.current_time.get(),
         event.timeline_time.get(),
     );
-    playback_event.event().core().set_time_stamp(event.time_stamp);
     object.event_target.dispatch_event(playback_event);
 }
 
@@ -1159,7 +1124,6 @@ fn dispatch_pending_css_event(
         CssEventType::TransitionEnd => "transitionend",
         CssEventType::TransitionCancel => "transitioncancel",
     });
-    let realm = realm_of_element(owning_element);
     let parent = EventInit {
         bubbles: true,
         cancelable: false,
@@ -1174,7 +1138,7 @@ fn dispatch_pending_css_event(
             property_name: animation.css_transition_property(),
             pseudo_element,
         };
-        TransitionEvent::create_for_animation(vm, realm, &event_name, init, event_animation).into()
+        TransitionEvent::create_for_animation(vm, event.unsafe_creation_time, &event_name, init, event_animation).into()
     } else {
         let init = AnimationEventInit {
             parent,
@@ -1183,9 +1147,8 @@ fn dispatch_pending_css_event(
             elapsed_time: event.elapsed_time,
             pseudo_element,
         };
-        AnimationEvent::create_for_animation(vm, realm, &event_name, init, event_animation).into()
+        AnimationEvent::create_for_animation(vm, event.unsafe_creation_time, &event_name, init, event_animation).into()
     };
-    css_event.core().set_time_stamp(event.time_stamp);
     // SAFETY: The owning element is live, as the animation keeps it alive, and so is the event.
     unsafe { (host.dispatch_at_element)(host.context, owning_element, css_event.as_ptr()) };
 }
@@ -1217,7 +1180,7 @@ fn dispatch_pending_time_event(
         let cx = crate::bindings::world::on_main_thread(vm);
         let document =
             libweb_rust::dom::bindings::node_document(cx, element.cast::<libweb_rust::dom::node::NodeCell>().as_ref());
-        CppDocument::from_raw(core::ptr::from_ref(document).cast_mut().cast())
+        CppDocument::from_raw(core::ptr::from_ref(document.cell()).cast_mut().cast())
     }
     .window()
     .is_some();
@@ -1227,7 +1190,7 @@ fn dispatch_pending_time_event(
             window_proxy_object(web_html_relevant_window_proxy(element.as_ptr(), core::ptr::null_mut()))
         })
         .flatten();
-    let time_event = TimeEvent::create(vm, event.time_stamp, &r#type, view, event.detail);
+    let time_event = TimeEvent::create(vm, event.unsafe_creation_time, &r#type, view, event.detail);
     // SAFETY: The animation keeps its animation element alive, and the event is live.
     unsafe { (host.dispatch_at_element)(host.context, element, cell_into_abi(time_event)) };
 }
@@ -1245,16 +1208,12 @@ pub struct PendingAnimationEventHost {
 }
 
 /// https://www.w3.org/TR/web-animations-1/#update-animations-and-send-events
-/// Steps 4 to 7 for the host's `DOM::Document` `document`, whose animations the host's `DocumentAnimations`
-/// `animations` are.
+/// Steps 4 to 7 for the document whose animations are in the host's DocumentAnimations.
 ///
 /// # Safety
-///
-/// `document` must be a live document and `animations` what it knows of animations, which only
-/// dispatching an event may reach again.
+/// `animations` must be the animations of a live document, which only dispatching an event may reach again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_animation_dispatch_pending_animation_events(
-    document: NonNull<c_void>,
     animations: NonNull<c_void>,
     host: &PendingAnimationEventHost,
 ) {
@@ -1276,7 +1235,7 @@ pub unsafe extern "C" fn web_animation_dispatch_pending_animation_events(
     for (animation, event) in &events_to_dispatch {
         match event.kind {
             PendingAnimationEventKind::Css => dispatch_pending_css_event(vm, animation, event, host),
-            PendingAnimationEventKind::Playback => dispatch_pending_playback_event(vm, animation, document, event),
+            PendingAnimationEventKind::Playback => dispatch_pending_playback_event(vm, animation, event),
             PendingAnimationEventKind::Time => dispatch_pending_time_event(vm, animation, event, host),
         }
     }

@@ -11,13 +11,11 @@
 
 use super::FfiCssPixelRect;
 use super::node_data::NodeSlotId;
-use super::query::inline_cursor::{self, CaretPosition, InlineCursor};
+use super::query::inline_cursor::{self, CaretPosition, CaretRect, InlineCursor};
 use super::used_values::{FfiCssPixelPoint, FfiCssPixelSize};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
-use crate::css::ffi_support::FfiUtf16View;
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_before;
@@ -26,12 +24,12 @@ use crate::html::focus::is_inert;
 use crate::painting::ffi::FfiBoxModelMetrics;
 use crate::painting::host::FfiCaretPaintKind;
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
+use crate::painting::space::PageRect;
+use crate::painting::text_fragment::{CaretMatch, caret_match, for_each_unelided_fragment_of_nodes};
 use crate::painting::viewport_mapping::{FfiViewportMapping, ResolvedViewportMapping, ViewportSpace};
 use crate::render_state::{DocumentHost, ScriptForcedRead};
+use crate::stage::MainThread;
 use core::cmp::Ordering;
-use std::ffi::c_void;
-
-crate::stage::main_thread_ffi_entries!();
 
 /// Mints the forced read of a script call that reaches the host through one of this module's entries.
 pub(crate) struct ScriptEntry {
@@ -88,40 +86,35 @@ pub(crate) fn text_range_rects(
         filter_dom_end,
     } = range;
     let paintable_rows = arena;
+    let fragments = arena.text_fragments(primary);
+    let node_slots = fragments.as_slice();
 
     // A collapsed range has the rect of the caret it is in text, with no width.
     if selection_state == crate::painting::paintable_data::SELECTION_STATE_START_AND_END
         && range_start_offset == range_end_offset
     {
-        let cursor = InlineCursor::new(arena);
-        if let Some(position) = cursor.line_of(primary, range_start_offset, true)
-            && let Some(index) = position.fragment
-        {
-            let root = position.line.root;
-            let side = arena.committed_side_data(root);
-            let fragment = &side.fragments()[index as usize];
-            let mut rect = cursor
-                .caret_rect_in_fragment(root, fragment, range_start_offset, true)
-                .rect;
-            if crate::painting::text_fragment::is_horizontal(fragment) {
-                rect.width = CssPixels::default();
-            } else {
-                rect.height = CssPixels::default();
+        let mut fragment_at_caret = None;
+        for_each_unelided_fragment_of_nodes(arena, node_slots, |root, fragment| {
+            match caret_match(fragment, range_start_offset, true) {
+                CaretMatch::None => true,
+                CaretMatch::SoftWrapFallback if !arena.text_precedes_writing_suggestion(fragment.layout_node) => {
+                    fragment_at_caret.get_or_insert_with(|| (root, fragment.clone()));
+                    true
+                }
+                CaretMatch::SoftWrapFallback | CaretMatch::Direct => {
+                    fragment_at_caret = Some((root, fragment.clone()));
+                    false
+                }
             }
-            push_rect(viewport_mapping.line_content_rect_to_viewport(
-                arena,
-                root,
-                fragment.layout_node,
-                rect,
-                ViewportSpace::LayoutViewport,
-            ));
+        });
+        if let Some((root, fragment)) = fragment_at_caret {
+            let caret = InlineCursor::new(arena).caret_rect_in_fragment(root, &fragment, range_start_offset, true);
+            push_rect(caret_rect_without_width(arena, caret, viewport_mapping));
         }
         return;
     }
 
-    let fragments = arena.text_fragments(primary);
-    let node_slots = fragments.as_slice();
-    crate::painting::text_fragment::for_each_fragment_of_nodes(paintable_rows, node_slots, |block, _, fragment| {
+    for_each_unelided_fragment_of_nodes(paintable_rows, node_slots, |block, fragment| {
         let fragment_dom_start = fragment.dom_start_offset_in_node();
         let fragment_dom_end = fragment.dom_end_offset_in_node();
         if fragment_dom_end <= filter_dom_start || fragment_dom_start >= filter_dom_end {
@@ -145,7 +138,7 @@ pub(crate) fn text_range_rects(
                 ViewportSpace::LayoutViewport,
             )
         } else {
-            rect
+            rect.on_page()
         };
 
         push_rect(rect_in_viewport_space);
@@ -153,9 +146,46 @@ pub(crate) fn text_range_rects(
     });
 }
 
+/// The rect, which has no width, of the text of the text node `primary` from the DOM offset `offset` on, if that renders
+/// nothing, in the coordinates of the viewport that `viewport_mapping` maps to.
+pub(crate) fn unrendered_text_rect(
+    arena: &PaintSource<'_>,
+    primary: NodeSlotId,
+    offset: usize,
+    viewport_mapping: &crate::painting::viewport_mapping::ViewportMapping<'_>,
+) -> Option<CssPixelRect> {
+    let caret = InlineCursor::new(arena).caret_rect_for_unrendered_text(primary, offset)?;
+    Some(caret_rect_without_width(arena, caret, viewport_mapping))
+}
+
+/// The rect of `caret` with no size along its line, in the coordinates of the viewport that `viewport_mapping` maps to.
+fn caret_rect_without_width(
+    arena: &PaintSource<'_>,
+    caret: CaretRect,
+    viewport_mapping: &crate::painting::viewport_mapping::ViewportMapping<'_>,
+) -> CssPixelRect {
+    let is_vertical = arena
+        .node_style_if_live(caret.style_source)
+        .is_some_and(|style| style.writing_mode() != crate::css::css_enums::writing_mode::HORIZONTAL_TB);
+    let rect = caret.rect.map(|rect| {
+        if is_vertical {
+            CssPixelRect {
+                height: CssPixels::default(),
+                ..rect
+            }
+        } else {
+            CssPixelRect {
+                width: CssPixels::default(),
+                ..rect
+            }
+        }
+    });
+    viewport_mapping.line_content_rect_to_viewport(arena, caret.owner, caret.node, rect, ViewportSpace::LayoutViewport)
+}
+
 /// Calls `push_source` with what the character geometry of the text node `primary` is computed from: for each of its
-/// layout nodes, a reference to its containing block's line content, and the raw document-absolute position of that
-/// block. The same line content at the same positions means the same geometry. Returns false when the geometry depends
+/// layout nodes, a reference to its containing block's line content, and the raw position of that block on the page.
+/// The same line content at the same positions means the same geometry. Returns false when the geometry depends
 /// on more than this: when a block is fragmented, or holds no line content.
 pub(crate) fn text_geometry_sources(
     arena: &PaintSource<'_>,
@@ -179,22 +209,14 @@ pub(crate) fn text_geometry_sources(
         if side_data.box_fragments().len() > 1 {
             return false;
         }
-        let position = crate::painting::paintable_geometry::absolute_line_root_position(arena, block, 0);
+        let position = crate::painting::paintable_geometry::page_line_root_position(arena, block, 0).on_page();
         push_source(content.clone(), position.x.raw_value(), position.y.raw_value());
     }
     true
 }
 
-/// Releases a reference to line content that the accessibility tree kept with the character geometry of a text node.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_release_inline_content(
-    content: crate::css::ffi_support::OwnedArc<crate::layout::inline_content::InlineContent>,
-) {
-    drop(content);
-}
-
 /// Calls `push_position` with each DOM offset (in UTF-16 code units) of the text node `primary` that one of its
-/// horizontal fragments renders, along with the document-absolute x coordinate where that offset's character starts,
+/// horizontal fragments renders, along with the x coordinate on the page where that offset's character starts,
 /// read from the fragment's shaped glyph run. `is_fragment_end` marks the offset one past a fragment's last character,
 /// whose x is where that fragment's text ends.
 pub(crate) fn text_character_x_positions(
@@ -212,7 +234,7 @@ pub(crate) fn text_character_x_positions(
     });
 }
 
-/// The DOM offsets a line renders of a DOM text, and the document-absolute rect of the caret in front of the first.
+/// The DOM offsets a line renders of a DOM text, and the rect on the page of the caret in front of the first.
 pub(crate) struct VisualLine {
     pub(crate) start_offset: usize,
     pub(crate) end_offset: usize,
@@ -233,7 +255,7 @@ pub(crate) fn text_visual_lines(arena: &PaintSource<'_>, primary: NodeSlotId) ->
             Some(VisualLine {
                 start_offset: line.start_offset,
                 end_offset: line.end_offset,
-                start_caret_rect: caret_rect?,
+                start_caret_rect: caret_rect?.on_page(),
             })
         })
         .collect()
@@ -280,7 +302,7 @@ impl FfiCaretPosition {
     }
 }
 
-/// The caret layout gives a position, as the recorder paints it and in the layout viewport.
+/// The caret layout gives a position, on the page and in the layout viewport.
 #[repr(C)]
 pub struct FfiCaret {
     pub found: bool,
@@ -329,7 +351,7 @@ pub extern "C" fn layout_script_caret(
             owner: crate::painting::fragment_ownership::nearest_self_painting_inline_box(arena, caret.node)
                 .filter(|_| !at_start_of_box)
                 .unwrap_or(NodeSlotId::INVALID),
-            rect: caret.rect.into(),
+            rect: caret.rect.on_page().into(),
             viewport_rect: viewport_mapping
                 .mapping()
                 .line_content_rect_to_viewport(
@@ -352,23 +374,19 @@ pub extern "C" fn layout_script_paintable_absolute_rect(
     out: &mut FfiCssPixelRect,
 ) {
     *out = read_rows(host, |arena| {
-        crate::painting::paintable_geometry::absolute_rect_or_default(arena, slot).into()
+        crate::painting::paintable_geometry::page_rect_or_default(arena, slot)
+            .on_page()
+            .into()
     });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_paintable_absolute_padding_box_rect(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut FfiCssPixelRect,
-) {
-    *out = read_rows(host, |arena| {
-        let paintable_rows = arena;
-        if !paintable_rows.paintable_row_is_populated(slot) {
-            return FfiCssPixelRect::default();
+pub(crate) fn page_padding_box_rect(host: &DocumentHost, slot: NodeSlotId) -> PageRect {
+    read_rows(host, |rows| {
+        if !rows.paintable_row_is_populated(slot) {
+            return PageRect::default();
         }
-        crate::painting::paintable_geometry::first_fragment_padding_box_rect(paintable_rows, slot).into()
-    });
+        crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, slot)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -382,7 +400,9 @@ pub extern "C" fn layout_script_paintable_absolute_border_box_rect(
         if !paintable_rows.paintable_row_is_populated(slot) {
             return FfiCssPixelRect::default();
         }
-        crate::painting::paintable_geometry::first_fragment_border_box_rect(paintable_rows, slot).into()
+        crate::painting::paintable_geometry::page_first_fragment_border_box_rect(paintable_rows, slot)
+            .on_page()
+            .into()
     });
 }
 
@@ -396,7 +416,9 @@ pub extern "C" fn layout_script_paintable_border_box_rect_of_fragments(
         if !arena.paintable_row_is_populated(slot) {
             return FfiCssPixelRect::default();
         }
-        crate::painting::client_rects::border_box_rect_of_fragments(arena, slot).into()
+        crate::painting::client_rects::border_box_rect_of_fragments(arena, slot)
+            .on_page()
+            .into()
     });
 }
 
@@ -465,15 +487,15 @@ pub(crate) fn auto_scroll_step(
         if !rows.paintable_row_is_populated(slot) {
             return None;
         }
-        let mut scrollport = crate::painting::paintable_geometry::first_fragment_padding_box_rect(rows, slot);
-
-        // The viewport's scrollport is already in viewport coordinates.
-        if rows.node_kind_if_live(slot) != Some(super::node_data::NodeKind::Viewport) {
-            scrollport =
-                viewport_mapping
-                    .mapping()
-                    .rect_to_viewport(rows, slot, scrollport, ViewportSpace::VisualViewport);
-        }
+        let scrollport = crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, slot);
+        let scrollport = if rows.node_kind_if_live(slot) == Some(super::node_data::NodeKind::Viewport) {
+            // The viewport's scrollport is already in viewport coordinates.
+            scrollport.on_page()
+        } else {
+            viewport_mapping
+                .mapping()
+                .rect_to_viewport(rows, slot, scrollport, ViewportSpace::VisualViewport)
+        };
 
         // A scrollport smaller than a pixel has no point the mouse can be constrained to.
         let one = CssPixels::from_integer(1);
@@ -567,11 +589,11 @@ pub(crate) fn resized_size(
             && rows.paintable_row_is_populated(containing_block)
         {
             let reference_basis =
-                crate::painting::paintable_geometry::first_fragment_padding_box_rect(rows, containing_block);
+                crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, containing_block);
             let (clamped_width, clamped_height) = crate::css::computed_values::clamp_size(
                 style.sizing(),
-                reference_basis.width.to_double(),
-                reference_basis.height.to_double(),
+                reference_basis.width().to_double(),
+                reference_basis.height().to_double(),
                 width.to_double(),
                 height.to_double(),
             );
@@ -663,58 +685,45 @@ pub extern "C" fn layout_script_rendered_text(host: &DocumentHost, primary: Node
     ak::Utf16String::from_utf16(&rendered_text_of_text_row(host, primary)).into_raw()
 }
 
-/// The text the pseudo-element of kind `generated_for` on the element `style_node` resolved its generated content to
-/// when its box was built, as a raw `AK::Utf16String` representation for which the caller takes one reference.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_generated_content_accessible_text(
+/// The text the pseudo-element `owner` resolved its generated content to when its box was built.
+pub(crate) fn generated_content_accessible_text(
     host: &DocumentHost,
-    style_node: u32,
-    generated_for: u8,
-) -> usize {
-    let text = match StyleNodeID::from_raw(style_node) {
-        Some(element) => read_arena(host, |arena| {
-            let owner = crate::layout::counters::CounterOwner { element, generated_for };
-            arena.generated_content().accessible_text(owner).to_vec()
-        }),
-        None => Vec::new(),
-    };
-    ak::Utf16String::from_utf16(&text).into_raw()
+    owner: crate::layout::counters::CounterOwner,
+) -> Vec<u16> {
+    read_arena(host, |arena| arena.generated_content().accessible_text(owner).to_vec())
 }
 
-/// Where `query` occurs in the searchable text below `viewport`, the viewport of `document`, each match handed to
-/// `append` as a range between two connected DOM text nodes of one tree. Inert text is excluded from find-in-page.
-/// Where `search_start_node` is not null, a match that starts before (`search_start_node`, `search_start_offset`) in
-/// the flat tree is not handed over, and where `first_match_only` is set, only the first match is.
+/// The start and the end of the range of a match of a search.
+pub(crate) struct TextMatch {
+    pub(crate) start: (NodeRef, u32),
+    pub(crate) end: (NodeRef, u32),
+}
+
+/// Where `query` occurs in the searchable text of `document`, whose layout is up to date, each match the start and the
+/// end of a range between two connected text nodes of one tree. Inert text is excluded from find-in-page. With a
+/// `search_start`, a match that starts before it in the flat tree is left out, and where `first_match_only` is set, so
+/// is every match but the first.
 ///
-/// # Safety
-///
-/// `host` must be the live document host of `document`, on the main thread, `search_start_node` must be null or a live
-/// node, the assigned nodes of every slot of the document must be up to date, the query must stay readable during the
-/// call, and `append` must not change the DOM or the layout tree.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_script_find_matching_text(
+/// With a `search_start`, the assigned nodes of every slot of the document must be up to date.
+pub(crate) fn find_matching_text(
+    main_thread: &MainThread<'_>,
     host: &DocumentHost,
-    viewport: NodeSlotId,
-    document: &NodeCell,
-    query: FfiUtf16View,
+    document: NodeRef,
+    query: &[u16],
     case_sensitive: bool,
-    search_start_node: Option<&NodeCell>,
-    search_start_offset: u32,
+    search_start: Option<(NodeRef, u32)>,
     first_match_only: bool,
-    context: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, *const NodeCell, usize, *const NodeCell, usize),
-) {
-    // SAFETY: The host lends the query for this synchronous call.
-    let query = query.to_utf16().expect("query carries no storage");
+) -> Vec<TextMatch> {
+    let mut matches = Vec::new();
+    let Some(viewport) = host
+        .row_identities(ScriptForcedRead::at_script_entry(&SCRIPT_ENTRY))
+        .bound_viewport_row()
+    else {
+        return matches;
+    };
     if query.is_empty() {
-        return;
+        return matches;
     }
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: The nodes are live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    // SAFETY: As above.
-    let search_start = search_start_node.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
     let text_node =
         |identity: u32| node_for_style_node(document, identity).filter(|node| node.class_id().is_a(NodeClassId::Text));
     let candidates = read_arena(host, |arena| {
@@ -725,9 +734,9 @@ pub unsafe extern "C" fn layout_script_find_matching_text(
         .filter(|text| !text_node(text.raw()).is_some_and(|text| !is_inert(text)))
         .collect();
     excluded.sort_unstable();
-    let mut search = crate::layout::text_queries::TextSearch::new(&query, case_sensitive);
+    let mut search = crate::layout::text_queries::TextSearch::new(query, case_sensitive);
     let mut compare = |identity, offset: usize| {
-        let search_start = search_start.expect("a search start is compared to");
+        let (search_start, search_start_offset) = search_start.expect("a search start is compared to");
         let position = text_node(identity).and_then(|text| {
             position_of_boundary_point_in_flat_tree(text, offset as u32, search_start, search_start_offset)
         });
@@ -748,7 +757,7 @@ pub unsafe extern "C" fn layout_script_find_matching_text(
             compare: &mut compare,
             start_position_at: &mut start_position_at,
         });
-    let length = |text: NodeRef| text.read(&main_thread).data().units().len();
+    let length = |text: NodeRef| text.read(main_thread).data().units().len();
     crate::layout::text_queries::select_matches(
         |position, limit| {
             read_arena(host, |arena| {
@@ -772,11 +781,14 @@ pub unsafe extern "C" fn layout_script_find_matching_text(
             if start != end && !is_before(start, end) {
                 return false;
             }
-            // SAFETY: Guaranteed by the caller, and the nodes are live.
-            unsafe { append(context, start.cell(), range.start_offset, end.cell(), range.end_offset) };
+            matches.push(TextMatch {
+                start: (start, range.start_offset as u32),
+                end: (end, range.end_offset as u32),
+            });
             true
         },
     );
+    matches
 }
 
 /// A min or max sizing property, whose anchor-size() functions the abspos engine resolves.

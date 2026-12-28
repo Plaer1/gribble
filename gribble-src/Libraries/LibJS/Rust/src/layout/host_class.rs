@@ -150,6 +150,8 @@ pub struct JSHostObjectHooks {
     pub error_data: Option<unsafe extern "C" fn(object: *mut JSObject) -> *mut c_void>,
     pub get_indexed_value: Option<unsafe extern "C" fn(object: *mut JSObject, index: u32) -> JSCompletion>,
     pub has_own_index: Option<unsafe extern "C" fn(object: *mut JSObject, index: u32) -> bool>,
+    pub index_of_object:
+        Option<unsafe extern "C" fn(object: *mut JSObject, value: *mut JSObject, start: u32, end: u32) -> JSValue>,
     pub preserve_identity: Option<unsafe extern "C" fn(object: *mut JSObject)>,
 }
 
@@ -175,6 +177,7 @@ pub struct JSHostArrayHooks {
         ) -> JSCompletion,
     >,
     pub delete_property: Option<unsafe extern "C" fn(object: *mut JSObject, key: JSPropertyKey) -> JSCompletion>,
+    pub prevent_extensions: Option<unsafe extern "C" fn(object: *mut JSObject) -> JSCompletion>,
 }
 
 pub const JS_RESOLVED_BINDING_BINDING_NAME: u8 = 0;

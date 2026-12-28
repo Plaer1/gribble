@@ -55,19 +55,12 @@ RefPtr<CSS::StyleValue const> parse_css_value(CSS::Parser::ParsingParams const& 
 
 RefPtr<CSS::StyleValue const> parse_css_descriptor(CSS::Parser::ParsingParams const& parsing_params, CSS::AtRuleID at_rule_id, CSS::DescriptorID descriptor_id, Utf16View string)
 {
-    if (string.is_empty())
-        return nullptr;
     return CSS::Parser::Parser { parsing_params }.parse_as_descriptor_value(string, at_rule_id, descriptor_id);
 }
 
 Optional<CSS::RustRule> parse_css_rule(CSS::Parser::ParsingParams const& context, Utf16View css_text)
 {
     return CSS::Parser::Parser { context }.parse_as_css_rule(css_text);
-}
-
-Optional<CSS::SelectorList> parse_selector(CSS::Parser::ParsingParams const& context, Utf16View selector_text)
-{
-    return CSS::Parser::Parser { context }.parse_as_selector(selector_text);
 }
 
 // https://drafts.csswg.org/css-syntax/#css-decode-bytes

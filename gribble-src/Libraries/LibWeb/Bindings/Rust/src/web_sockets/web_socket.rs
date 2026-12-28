@@ -19,8 +19,8 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    ArrayBuffer, ArrayBufferShared, EmbedderCell, Gc, GcWeak, MarkedVec, Object, PrimitiveString, Realm, Trace, Value,
-    Visitor, Vm,
+    ArrayBuffer, ArrayBufferShared, EmbedderCell, Gc, GcWeak, MarkedVec, Object, PrimitiveString, Realm,
+    RecordedOnceCell, Trace, Value, Visitor, Vm,
 };
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
@@ -36,7 +36,6 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::Event;
 use crate::dom::event::EventInit;
-use crate::domurl::url_input;
 use crate::file_api::blob::{Blob, BlobPart};
 use crate::html::close_event::{CloseEvent, CloseEventInit};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
@@ -93,7 +92,7 @@ pub(crate) struct WebSocket {
     realm: Gc<Realm>,
 
     /// The C++ cell that holds the connection, which the WebSocket keeps alive, and which keeps it alive in turn.
-    connection: OnceCell<CppCell>,
+    connection: RecordedOnceCell<CppCell>,
 
     // https://websockets.spec.whatwg.org/#websocket-url
     #[gc(untraced)]
@@ -186,7 +185,7 @@ impl WebSocket {
         let web_socket = allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             realm,
-            connection: OnceCell::new(),
+            connection: RecordedOnceCell::new(),
             url: OnceCell::new(),
             ready_state: Cell::new(ReadyState::Connecting),
             binary_type: Cell::new(BinaryType::Blob),
@@ -207,7 +206,7 @@ impl WebSocket {
 
         // 2. Let urlRecord be the result of applying the URL parser to url with baseURL.
         let url_record = basic_parse(
-            url_input(url.as_utf16_string().as_units()),
+            url.as_utf16_string().as_units(),
             BasicParseOptions::new().base_url(&base_url),
         );
 
@@ -492,7 +491,7 @@ impl WebSocket {
 
     fn dispatch_simple_event(&self, event_name: &str) {
         self.event_target
-            .dispatch_event(Event::create(self.realm, event_name, false, false, false));
+            .dispatch_event(Event::create(event_name, false, false, false));
     }
 
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
@@ -564,8 +563,7 @@ impl WebSocket {
                 let mut event_init = MessageEventInit::new(vm);
                 event_init.data = data_for_event.into();
                 let origin = this.url.get().expect("The constructor sets the URL").origin();
-                let event =
-                    MessageEvent::create(vm, realm, &Utf16String::from_utf8("message"), event_init, Some(origin));
+                let event = MessageEvent::create(vm, &Utf16String::from_utf8("message"), event_init, Some(origin));
                 this.event_target.dispatch_event(event);
             },
         );
@@ -644,7 +642,6 @@ impl WebSocket {
                 //    WebSocket
                 let event = CloseEvent::create(
                     vm,
-                    this.realm,
                     &Utf16String::from_ascii(b"close"),
                     CloseEventInit {
                         parent: EventInit {

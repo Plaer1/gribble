@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::ops::ControlFlow;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::{EdgeStores, Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::runtime::property_attributes::PropertyAttributes;
@@ -46,6 +46,9 @@ impl Entry {
 #[repr(C)]
 pub struct DescriptorArray {
     header: CellHeader,
+    // A clear bit rules out the key for every shape sharing this array. Deletion leaves the bit set
+    // since another key may share it.
+    key_filter: Cell<u32>,
     entries: GcRefCell<Vec<Entry>>,
     entry_indices_by_enum_index: RefCell<Vec<u32>>,
 }
@@ -59,6 +62,11 @@ unsafe impl Trace for DescriptorArray {
         for entry in unsafe { self.entries.borrow_for_trace() } {
             entry.property_key.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Every change of the entries borrows the GcRefCell mutably, and dirties the array when its size changes.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -76,6 +84,12 @@ fn build_index(entries: &mut [Entry]) -> Vec<u32> {
         indices[usize::from(entry.enum_index)] = index as u32;
     }
     indices
+}
+
+fn key_bit(key: &PropertyKey) -> u32 {
+    // Mix the bits of both aligned pointers and inline strings before taking the high five bits.
+    let hash = (key.raw_bits() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    1 << (hash >> 59)
 }
 
 fn find(entries: &[Entry], property_key: &PropertyKey, descriptor_count: u32) -> Option<usize> {
@@ -98,6 +112,7 @@ fn find_insertion_index(entries: &[Entry], property_key: &PropertyKey) -> usize 
 }
 
 fn set_entry(
+    key_filter: &Cell<u32>,
     entries: &mut Vec<Entry>,
     entry_indices_by_enum_index: &mut Vec<u32>,
     property_key: &PropertyKey,
@@ -106,13 +121,18 @@ fn set_entry(
 ) {
     assert!(enum_index < MAX_DESCRIPTOR_COUNT);
     assert_eq!(enum_index as usize, entries.len());
-    if let Some(existing_index) = find(entries, property_key, enum_index) {
+    let bit = key_bit(property_key);
+    let filter = key_filter.get();
+    if filter & bit != 0
+        && let Some(existing_index) = find(entries, property_key, enum_index)
+    {
         let entry = &mut entries[existing_index];
         entry.offset = metadata.offset;
         entry.attributes = u16::from(metadata.attributes.bits());
         return;
     }
 
+    key_filter.set(filter | bit);
     let entry = Entry {
         property_key: property_key.clone(),
         offset: metadata.offset,
@@ -139,9 +159,15 @@ fn set_entry(
 }
 
 impl DescriptorArray {
-    fn from_parts(_: &DeferGc<'_>, entries: Vec<Entry>, entry_indices_by_enum_index: Vec<u32>) -> Self {
+    fn from_parts(
+        _: &DeferGc<'_>,
+        key_filter: u32,
+        entries: Vec<Entry>,
+        entry_indices_by_enum_index: Vec<u32>,
+    ) -> Self {
         Self {
             header: CellHeader::for_class(Self::CLASS),
+            key_filter: Cell::new(key_filter),
             entries: GcRefCell::new(entries),
             entry_indices_by_enum_index: RefCell::new(entry_indices_by_enum_index),
         }
@@ -149,11 +175,22 @@ impl DescriptorArray {
 
     pub fn create(vm: &Vm) -> Gc<DescriptorArray> {
         vm.heap()
-            .allocate(|defer_gc| Self::from_parts(defer_gc, Vec::new(), Vec::new()))
+            .allocate(|defer_gc| Self::from_parts(defer_gc, 0, Vec::new(), Vec::new()))
     }
 
     /// The first `descriptor_count` properties of `other`, in its insertion order.
     pub fn create_copy(vm: &Vm, other: &DescriptorArray, descriptor_count: u32) -> Gc<DescriptorArray> {
+        // OPTIMIZATION: A copy of all the entries is sorted and indexed as they are.
+        if descriptor_count == other.size() {
+            return vm.heap().allocate(|defer_gc| {
+                Self::from_parts(
+                    defer_gc,
+                    other.key_filter.get(),
+                    other.entries.borrow().clone(),
+                    other.entry_indices_by_enum_index.borrow().clone(),
+                )
+            });
+        }
         Self::create_from_properties(vm, descriptor_count, |add| {
             other.for_each_in_insertion_order(
                 |property_key, metadata| {
@@ -177,9 +214,11 @@ impl DescriptorArray {
     ) -> Gc<DescriptorArray> {
         assert!(capacity <= MAX_DESCRIPTOR_COUNT);
         vm.heap().allocate(|defer_gc| {
+            let mut key_filter = 0;
             let mut entries = Vec::with_capacity(capacity as usize);
             for_each_property(&mut |property_key, metadata| {
                 assert!(entries.len() < MAX_DESCRIPTOR_COUNT as usize);
+                key_filter |= key_bit(property_key);
                 entries.push(Entry {
                     property_key: property_key.clone(),
                     offset: metadata.offset,
@@ -193,7 +232,7 @@ impl DescriptorArray {
                 &entry.property_key,
                 entries.len() as u32
             ) == Some(i)));
-            Self::from_parts(defer_gc, entries, entry_indices_by_enum_index)
+            Self::from_parts(defer_gc, key_filter, entries, entry_indices_by_enum_index)
         })
     }
 
@@ -202,6 +241,9 @@ impl DescriptorArray {
     }
 
     pub fn lookup(&self, property_key: &PropertyKey, descriptor_count: u32) -> Option<PropertyMetadata> {
+        if self.key_filter.get() & key_bit(property_key) == 0 {
+            return None;
+        }
         let entries = self.entries.borrow();
         let index = find(&entries, property_key, descriptor_count)?;
         Some(entries[index].metadata())
@@ -222,6 +264,23 @@ impl DescriptorArray {
         (entry.property_key.clone(), entry.metadata())
     }
 
+    /// The metadata of the property with the given enum index.
+    pub fn metadata_at_enum_index(&self, enum_index: u32) -> PropertyMetadata {
+        let entries = self.entries.borrow();
+        entries[self.entry_index(entries.len(), enum_index)].metadata()
+    }
+
+    /// The metadata of the property with the given enum index, if it has the key.
+    pub fn metadata_of_key_at_enum_index(
+        &self,
+        enum_index: u32,
+        property_key: &PropertyKey,
+    ) -> Option<PropertyMetadata> {
+        let entries = self.entries.borrow();
+        let entry = &entries[self.entry_index(entries.len(), enum_index)];
+        (entry.property_key == *property_key).then(|| entry.metadata())
+    }
+
     /// Whether the property with the given enum index has the key and the attributes.
     #[inline(always)]
     pub fn has_property_at_enum_index(
@@ -240,6 +299,7 @@ impl DescriptorArray {
         // SAFETY: The entries belong to this descriptor array. A new key may be a symbol.
         unsafe { libgc_api::member::remember(self) };
         set_entry(
+            &self.key_filter,
             &mut self.entries.borrow_mut(vm),
             &mut self.entry_indices_by_enum_index.borrow_mut(),
             property_key,

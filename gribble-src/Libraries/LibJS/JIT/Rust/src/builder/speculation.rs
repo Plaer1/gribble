@@ -15,6 +15,12 @@
 //! as it is; readers that need a tagged value box it. Comparisons that jump
 //! branch on the raw comparison result.
 //!
+//! The interpreter boxes doubles that are integers as int32 values, so
+//! feedback says int32 as well where floating point data was integral so far,
+//! like the zeros and ones of an identity matrix. An operation on a value
+//! that the graph knows to come from floating point data takes the doubles
+//! instead: that needs no conversions, and no exit once the data changes.
+//!
 //! Instructions that only saw numbers, including doubles, check their operands
 //! once and operate on unboxed doubles. Bitwise operations convert those to
 //! int32 values. These checks let representation selection unbox loop phis,
@@ -36,11 +42,13 @@ use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::Label;
 use crate::bytecode::Operand;
+use crate::bytecode::SlotKind;
 use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::ir::BinaryOp;
 use crate::ir::BranchCondition;
 use crate::ir::Comparison;
+use crate::ir::ElementsKind;
 use crate::ir::Float64UnaryOp;
 use crate::ir::NodeId;
 use crate::ir::Op;
@@ -496,7 +504,7 @@ impl<'a> GraphBuilder<'a, '_> {
                     let lhs = self.emit(Op::Float64ToInt32, &[lhs], Some(Repr::Int32));
                     let rhs = self.emit(Op::Float64ToInt32, &[rhs], Some(Repr::Int32));
                     if op == BinaryOp::UnsignedRightShift {
-                        let bits = self.emit(Op::Uint32ShiftRight, &[lhs, rhs], Some(Repr::Int32));
+                        let bits = self.emit(Op::Int32WrappingBinary { op }, &[lhs, rhs], Some(Repr::Int32));
                         self.emit(Op::Uint32ToFloat64, &[bits], Some(Repr::Float64))
                     } else {
                         self.int32_binary(op, lhs, rhs)
@@ -566,6 +574,86 @@ impl<'a> GraphBuilder<'a, '_> {
 
     // Int32 speculation.
 
+    /// Whether `value` is a number made from floating point data (elements of
+    /// float typed arrays and DataViews, and arithmetic on them), which only
+    /// happens to be an int32 where feedback says so. Results of rounding are
+    /// not: code rounds to get integers.
+    fn is_floating_point_data(&self, value: NodeId) -> bool {
+        // NB: Layers of merges with many inputs would take exponential time without a limit on the nodes to visit.
+        const MAX_VISITS: u32 = 64;
+        self.is_floating_point_data_within(value, 0, &mut { MAX_VISITS })
+    }
+
+    /// The same, looking at no more than `visits` nodes, which it counts down.
+    fn is_floating_point_data_within(&self, value: NodeId, depth: u32, visits: &mut u32) -> bool {
+        const MAX_DEPTH: u32 = 6;
+        if depth > MAX_DEPTH || *visits == 0 {
+            return false;
+        }
+        *visits -= 1;
+        let node = self.graph.node(value);
+        match node.op {
+            Op::BoxFloat64 => self.is_floating_point_data_within(node.inputs[0], depth + 1, visits),
+            Op::LoadElementAt {
+                kind: ElementsKind::TypedArray(element),
+            }
+            | Op::LoadDataViewValue { element } => element.is_float(),
+            Op::Float64Unary {
+                op: Float64UnaryOp::Negate | Float64UnaryOp::Sqrt | Float64UnaryOp::Abs,
+            } => self.is_floating_point_data_within(node.inputs[0], depth + 1, visits),
+            Op::Float64Binary {
+                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+            } => node
+                .inputs
+                .iter()
+                .any(|input| self.is_floating_point_data_within(*input, depth + 1, visits)),
+            // NB: Constants fit in with both kinds of numbers.
+            Op::Phi => {
+                let is_constant = |input: NodeId| self.graph.constant_value(input).is_some();
+                let mut inputs = node
+                    .inputs
+                    .iter()
+                    .copied()
+                    .filter(|input| !is_constant(*input))
+                    .peekable();
+                inputs.peek().is_some()
+                    && inputs.all(|input| self.is_floating_point_data_within(input, depth + 1, visits))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `operation` computes with floating point data, and can do so with doubles.
+    fn computes_with_floating_point_data(&mut self, operation: Operation) -> Result<bool, CompileFailure> {
+        let (first, second) = match operation {
+            Operation::Binary {
+                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+                lhs,
+                rhs,
+                ..
+            } => (lhs, Some(rhs)),
+            Operation::Compare { lhs, rhs, .. } => (OperationInput::Operand(lhs), Some(rhs)),
+            Operation::Unary {
+                op: UnaryOp::Plus | UnaryOp::Minus,
+                src,
+                ..
+            }
+            | Operation::Update { src, .. } => (OperationInput::Operand(src), None),
+            Operation::Binary { .. } | Operation::Unary { .. } => return Ok(false),
+        };
+        // NB: Operations on doubles exit for other operands than numbers.
+        if !self.may_speculate(ExitKind::BadType) {
+            return Ok(false);
+        }
+        for input in [Some(first), second].into_iter().flatten() {
+            let value = self.read_input(input)?;
+            if self.is_floating_point_data(value) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the instruction being built may speculate that its operands
     /// are int32 values, and its result too if `can_overflow`.
     fn may_speculate_int32(&self, instruction: &Instruction, can_overflow: bool) -> bool {
@@ -626,6 +714,9 @@ impl<'a> GraphBuilder<'a, '_> {
         instruction: &Instruction,
         operation: Operation,
     ) -> Result<Option<Flow>, CompileFailure> {
+        if self.computes_with_floating_point_data(operation)? {
+            return Ok(None);
+        }
         match operation {
             Operation::Binary { op, dst, lhs, rhs } => {
                 if op == BinaryOp::Div || !self.may_speculate_int32(instruction, op.int32_can_overflow()) {
@@ -736,6 +827,7 @@ impl<'a> GraphBuilder<'a, '_> {
             let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
             return self.finish_comparison(result, outcome).map(Some);
         }
+        let (lhs_operand, rhs_operand) = (lhs, rhs);
         let lhs = self.read(lhs)?;
         let rhs = self.read(rhs)?;
         // NB: Constants that are compared by identity need no check.
@@ -747,12 +839,31 @@ impl<'a> GraphBuilder<'a, '_> {
         // A non-string is never strictly equal to a string. In particular, a switch on string
         // literals needs no generic comparison path for every case.
         if !constant_compares_by_identity && (self.is_constant_string(lhs) || self.is_constant_string(rhs)) {
-            let (string, other) = if self.is_constant_string(lhs) {
-                (lhs, rhs)
+            let (string, string_operand, other) = if self.is_constant_string(lhs) {
+                (lhs, lhs_operand, rhs)
             } else {
-                (rhs, lhs)
+                (rhs, rhs_operand, lhs)
             };
-            let result = self.emit(Op::StringEqualsValue { equal }, &[string, other], Some(Repr::Bool));
+            let executable = &self.function.executable;
+            let (interned, short_string) = match self.function.layout.slot_kind(string_operand) {
+                SlotKind::Constant(index) => (
+                    executable.string_constants_are_interned,
+                    self.snapshot[executable.short_string_constants]
+                        .get(index as usize)
+                        .copied()
+                        .unwrap_or(0),
+                ),
+                _ => (false, 0),
+            };
+            let result = self.emit(
+                Op::StringEqualsValue {
+                    equal,
+                    interned,
+                    short_string,
+                },
+                &[string, other],
+                Some(Repr::Bool),
+            );
             return self.finish_comparison(result, outcome).map(Some);
         }
         let lhs = if constant_compares_by_identity {
@@ -1096,7 +1207,7 @@ impl<'a> GraphBuilder<'a, '_> {
             let lhs = self.int32_of_operand_on_path(&mut paths, lhs, doubles, booleans);
             let rhs = self.int32_of_operand_on_path(&mut paths, rhs, doubles, booleans);
             let result = if op == BinaryOp::UnsignedRightShift && !int32_results {
-                let bits = self.emit(Op::Uint32ShiftRight, &[lhs, rhs], Some(Repr::Int32));
+                let bits = self.emit(Op::Int32WrappingBinary { op }, &[lhs, rhs], Some(Repr::Int32));
                 let number = self.emit(Op::Uint32ToFloat64, &[bits], Some(Repr::Float64));
                 self.emit(Op::BoxFloat64, &[number], Some(Repr::Tagged))
             } else {

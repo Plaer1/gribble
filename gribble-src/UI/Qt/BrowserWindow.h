@@ -241,7 +241,13 @@ public:
     BookmarksBar& bookmarks_bar() const { return m_tabs_container->bookmarks_bar(); }
     // Closes a tab that isn't worth reopening, such as an empty tab that other tabs took the place of.
     void close_tab_without_keeping_it(int index);
-    void discard_tab(Tab&);
+
+    enum class TabsToClose {
+        Other,
+        Following,
+    };
+    void request_to_close_tabs(Tab& reference_tab, TabsToClose);
+    void discard_tab(Tab&, u64 generation);
     // If the user may unload the tab, the views of the other tabs unloaded along with it.
     Optional<Vector<u64>> other_tabs_to_unload_with(Tab&);
     void unload_tab(Tab&);
@@ -256,7 +262,7 @@ public:
 
     Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation, Optional<SessionStore::ReopenedTab> = {});
     // A tab opened in the background waits to load until it's selected, or until the background tab loader gets to it.
-    Tab& create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load, TabLocation);
+    Tab& create_deferred_tab(Variant<URL::URL, TabNavigation> first_load, TabLocation);
     void duplicate_tab_at(int index);
     void open_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode);
     ErrorOr<void> open_bookmark_folder_as_stack_from_dashboard(WebView::LogicalTabIdentity const& expected_owner, String const& folder_id, bool foreground);
@@ -275,13 +281,15 @@ public:
     void show_page_card(PageCardSlot, QString const& title, QString const& text, Vector<PageCard::Button>);
     void reposition_page_cards();
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment);
+    virtual void request_window_close(Function<void(bool closed)> on_complete) override;
     virtual void request_close_preflight(Function<void(bool approved)> on_complete) override;
     // Brings the window forward for a page's beforeunload prompt during an application-wide close check.
     void show_tab_for_close_prompt(Tab&);
     // The tab showing this view, if it's one of this window's.
     Tab* tab_for_view(RemoteView const&) const;
     Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id, TabLocation = TabLocation::end());
-    virtual bool is_window_close_approved() const override { return m_window_close_approved; }
+    virtual bool is_window_close_approved() const override;
+    bool is_deciding_on_downloads() const { return m_is_deciding_on_downloads; }
     void report_activation_to_session_store();
     virtual void cancel_window_close_preflight() override;
     void on_tab_load_start(Tab&);
@@ -337,8 +345,9 @@ public:
     // Returns the rect made no larger than the bounds, and moved to be inside them.
     static QRect rect_fitted_into(QRect, QRect const& bounds);
     void place_popup_window(Web::HTML::WebViewHints const&, QScreen const& opener_screen);
+    bool close_tab_for_extension(int index);
     // Opens the window that a page asked for with window.open(), for the view of the page in it.
-    static void open_popup_window(Web::HTML::WebViewHints const&, WebView::IsPrivate, u64 hub_view_id, QScreen const& opener_screen);
+    static BrowserWindow& open_popup_window(Web::HTML::WebViewHints const&, WebView::IsPrivate, u64 hub_view_id, QScreen const& opener_screen);
 
     // Hibernation releases a background page's WebContent host while its logical tab keeps its title, URL, favicon and
     // committed history; activating the tab restores that history into one new host.
@@ -355,6 +364,7 @@ public:
         User,
         Page,
         Internal,
+        Extension,
     };
     struct HibernationBatchResult {
         struct Issue {
@@ -378,7 +388,7 @@ public slots:
     void tab_favicon_changed(int index, QIcon const& icon);
     void tab_audio_state_changed(int index);
     Tab& new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab, TabLocation);
-    void open_new_tab(TabLocation = TabLocation::end());
+    void open_new_tab(TabLocation = TabLocation::end(), bool allow_scripts_to_close = false);
     QAction* open_customizations_action() const { return m_open_customizations_action; }
     void activate_tab(int index);
     bool activate_logical_tab(WebView::SessionTabId);
@@ -451,6 +461,7 @@ private:
     bool stack_has_protected_tabs(WebView::StackId) const;
     ErrorOr<WebView::StackId> wrap_stack_in_stack(WebView::StackId, String name);
     bool move_stack_to_window_from_context(WebView::StackId, BrowserWindow& target_window);
+    class TabCloseOperation;
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
     virtual void resizeEvent(QResizeEvent*) override;
@@ -545,19 +556,22 @@ private:
     void initialize_tab(Tab*);
     void initialize_tab_view(Tab*);
     void uninitialize_tab(Tab*);
+    virtual void title_preface_changed() override;
     void update_window_title(QString const&);
     void register_window_with_session_store();
     void sync_session_tab_order();
     // Sends the Hub a complete report of the window, as each change of its tabs, its state or its focus does, with the
     // view of the tab that the user moved, if a move made the report.
     void report_window_to_hub(Optional<u64> moved_view_id = {});
+    bool close_after_preflight();
+    Function<void()> confirm_stopping_downloads();
     void begin_window_close_preflight(Function<void(bool approved)> on_complete = {});
 
     void set_current_tab(Tab* tab);
     Qt::Edges resize_edges_for_position(QPoint const&) const;
     Optional<Qt::CursorShape> resize_cursor_for_edges(Qt::Edges) const;
     void update_resize_cursor(QPoint const&);
-    void refresh_resize_cursor_at_current_position(bool force_reapply = false);
+    void refresh_resize_cursor(QPoint const&);
     void clear_resize_cursor();
     void set_client_side_decoration_flags(bool);
 #if defined(AK_OS_WINDOWS)
@@ -710,12 +724,12 @@ private:
     bool m_window_close_approved { false };
     bool m_close_many_tabs_confirmation_in_progress { false };
     bool m_close_many_tabs_confirmed { false };
+    bool m_is_deciding_on_downloads { false };
+    QPointer<TabCloseOperation> m_tab_close_operation;
 
     ExclusiveAccessToast* m_toast { nullptr };
     DevToolsBanner* m_devtools_banner { nullptr };
     FullscreenMode* m_fullscreen_mode { nullptr };
-    // Determine if window should restore to maximized or normal, when exiting fullscreen.
-    bool m_resize_cursor_active { false };
     static constexpr int TAB_MODEL_SNAPSHOT_COALESCE_INTERVAL_MS = 250;
     bool m_tab_model_snapshot_flush_pending { false };
     bool m_tab_model_snapshot_writes_closed { false };

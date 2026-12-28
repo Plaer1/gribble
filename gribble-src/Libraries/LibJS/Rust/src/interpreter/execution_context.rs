@@ -11,6 +11,7 @@ use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use crate::bytecode::executable::Executable;
 use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
+use crate::jit::code::INLINED_CALL_SITE_BIT;
 use crate::layout::cell::Gc;
 use crate::layout::environment::{Environment, PrivateEnvironment};
 use crate::layout::execution_context::{ExecutionContext, ScriptOrModule, ScriptOrModuleSlot};
@@ -24,6 +25,14 @@ use libjs_abi::SuspendKind;
 use libjs_abi::register::RESERVED_REGISTER_COUNT;
 
 impl ExecutionContext {
+    /// Whether the frame stays the running one when its code returns, with its value in its return value register: JIT
+    /// code waits for it in a call that runs without the frames of the inlined calls it is in, so there is no slot of a
+    /// caller to return the value to (see INLINED_CALL_SITE_BIT).
+    #[inline]
+    pub fn returns_in_place(&self) -> bool {
+        self.returns_to_native_caller.get() && self.caller_return_pc.get() & INLINED_CALL_SITE_BIT != 0
+    }
+
     /// The [[ScriptOrModule]] of the context. That of a frame with a function is the function's, which is null for a
     /// native function.
     #[inline]
@@ -217,12 +226,12 @@ impl ExecutionContext {
                 new_target: Cell::new(Value::UNDEFINED),
             });
             // NB: Enter initializes the remaining registers, locals, and constants.
-            for slot in (*context)
-                .slots()
-                .iter()
-                .take(registers_and_locals_count.min(RESERVED_REGISTER_COUNT) as usize)
-            {
-                slot.set(Value::EMPTY);
+            // OPTIMIZATION: The frame of every executable has all reserved registers, so they are written as a block
+            //               of a constant size.
+            let registers_and_locals = &(*context).slots()[..registers_and_locals_count as usize];
+            match registers_and_locals.first_chunk::<{ RESERVED_REGISTER_COUNT as usize }>() {
+                Some(reserved) => reserved.iter().for_each(|slot| slot.set(Value::EMPTY)),
+                None => registers_and_locals.iter().for_each(|slot| slot.set(Value::EMPTY)),
             }
         }
     }
@@ -237,6 +246,18 @@ impl ExecutionContext {
 
     pub fn register(&self, index: u32) -> &Cell<Value> {
         &self.slots()[index as usize]
+    }
+
+    /// Puts `arguments` into the argument slots, and undefined into the slots past those.
+    #[inline]
+    pub(crate) fn set_arguments(&self, arguments: &[Value]) {
+        let slots = self.arguments();
+        assert!(arguments.len() <= slots.len());
+        // OPTIMIZATION: Most calls have a handful of slots at most, which one loop fills faster than a copy and a fill.
+        let mut arguments = arguments.iter();
+        for slot in slots {
+            slot.set(arguments.next().copied().unwrap_or(Value::UNDEFINED));
+        }
     }
 
     #[inline]

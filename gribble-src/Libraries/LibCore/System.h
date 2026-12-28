@@ -108,7 +108,6 @@ CORE_API ErrorOr<void> chmod(StringView pathname, mode_t mode);
 ErrorOr<off_t> lseek(int fd, off_t, int whence);
 CORE_API ErrorOr<void> link(StringView old_path, StringView new_path);
 CORE_API ErrorOr<void> symlink(StringView target, StringView link_path);
-CORE_API ErrorOr<void> mkdir(StringView path, mode_t);
 CORE_API ErrorOr<void> rmdir(StringView path);
 CORE_API ErrorOr<int> mkstemp(Span<char> pattern);
 CORE_API ErrorOr<void> fchmod(int fd, mode_t mode);
@@ -117,7 +116,7 @@ CORE_API ErrorOr<void> renameat(int old_directory_fd, StringView old_path, int n
 CORE_API ErrorOr<void> unlink(StringView path);
 CORE_API ErrorOr<void> utimensat(int fd, StringView path, struct timespec const times[2], int flag);
 CORE_API ErrorOr<void> access(StringView pathname, int mode, int flags = 0);
-ErrorOr<ByteString> readlink(StringView pathname);
+CORE_API ErrorOr<ByteString> readlink(StringView pathname);
 CORE_API ErrorOr<int> poll(Span<struct pollfd>, int timeout);
 // Use Core::Process::terminate() in portable code.
 CORE_API ErrorOr<void> kill(pid_t, int signal);
@@ -210,6 +209,7 @@ ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servnam
 // Process and miscellaneous helpers; operation-named, native on all platforms.
 CORE_API ErrorOr<ByteString> getcwd();
 CORE_API ErrorOr<void> chdir(StringView path);
+CORE_API ErrorOr<void> mkdir(StringView path, mode_t);
 CORE_API ErrorOr<bool> isatty(Handle const&);
 #if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<bool> isatty(int fd);

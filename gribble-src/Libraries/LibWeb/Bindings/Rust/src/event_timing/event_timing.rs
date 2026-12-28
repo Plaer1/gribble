@@ -4,19 +4,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::bindings::interface::cell_from_abi;
 use crate::bindings::world::on_main_thread;
+use crate::gamepad::gamepad::current_high_resolution_time;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use libweb_rust::dom::bindings::EventTimingEntry;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, RecordedCell, Trace, Vm};
 
 use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventTargetCell};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{InterfaceCell, Ref, cell_into_abi};
+use crate::bindings::interface::Ref;
 use crate::dom::event::AnyEvent;
 use crate::event_timing::event_counts::EventCounts;
 use crate::event_timing::performance_event_timing::{
@@ -60,7 +63,7 @@ pub(crate) struct WindowEventTimingState {
     last_click_interaction_value: Cell<Option<u64>>,
     // eventCounts, a map with entries of the form type → numEvents.
     // NB: This is created when it is first asked for.
-    event_counts: Cell<Option<Ref<EventCounts>>>,
+    event_counts: RecordedCell<Option<Ref<EventCounts>>>,
     // interactionCount, an integer which counts the total number of distinct user interactions, for which there was a
     // unique interactionId computed via computing interactionId.
     interaction_count: Cell<u64>,
@@ -96,7 +99,7 @@ impl WindowEventTimingState {
             is_contextmenu_triggered: Cell::new(false),
             last_key_down_interaction_value: Cell::new(None),
             last_click_interaction_value: Cell::new(None),
-            event_counts: Cell::new(None),
+            event_counts: RecordedCell::new(None),
             interaction_count: Cell::new(0),
             last_target_selector: RefCell::default(),
         })
@@ -442,6 +445,7 @@ fn compute_interaction_id(vm: &Vm, event: AnyEvent, window: &CppWindow) -> u64 {
 fn initialize_event_timing(
     vm: &Vm,
     event: AnyEvent,
+    window: &CppWindow,
     processing_start: f64,
     interaction_id: u64,
 ) -> Ref<PerformanceEventTiming> {
@@ -459,7 +463,7 @@ fn initialize_event_timing(
     PerformanceEventTiming::create(
         vm,
         event.core().r#type().into(),
-        event.core().time_stamp(),
+        event.time_stamp_for(&window.relevant_settings_object()),
         processing_start,
         event.core().cancelable(),
         interaction_id,
@@ -809,51 +813,59 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
 }
 
 /// Steps 1 and 2 of the event timing modifications of dispatch for `event`, whose target's relevant global object is
-/// `window`, which the dispatch in libweb_rust calls through its event hooks: answers the timing entry.
+/// `window`, for the dispatch in libweb_rust: answers the timing entry, if any.
 /// https://w3c.github.io/event-timing/#sec-modifications-DOM
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_initialize_event_timing(
+pub(crate) fn initialize_event_timing_of_dispatch(
     event: &EventCell,
-    window: &LentCppCell<cpp_class::Window>,
-    processing_start: f64,
-) -> *mut c_void {
+    window: &EventTargetCell,
+) -> Option<EventTimingEntry> {
     let vm = Vm::of_this_thread();
-    let (event, window) = (AnyEvent::of_cell(event), CppWindow::from_lent(window));
+    let event = AnyEvent::of_cell(event);
+    let window = CppWindow::of_event_target(on_main_thread(vm), window)?;
+    let processing_start = current_high_resolution_time(&window);
 
     // 1. Let interactionId be the result of computing interactionId given event.
     let interaction_id = compute_interaction_id(vm, event, &window);
 
     // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution time, and
     //    interactionId.
-    cell_into_abi(initialize_event_timing(vm, event, processing_start, interaction_id))
+    let timing_entry = initialize_event_timing(vm, event, &window, processing_start, interaction_id);
+    // SAFETY: The entry is a live PerformanceEventTiming.
+    Some(unsafe { EventTimingEntry::from_cell(timing_entry.as_non_null().cast()) })
 }
 
 /// Finalizes event timing for `timing_entry`, `event` and `target`, whose relevant global object is the Window
-/// `relevant_global`, which the dispatch in libweb_rust calls through its event hooks.
+/// `relevant_global`, at the current high resolution time of the Window `clock_window`, for the dispatch in libweb_rust.
 /// https://w3c.github.io/event-timing/#finalize-event-timing
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_finalize_event_timing(
-    timing_entry: &InterfaceCell,
+pub(crate) fn finalize_event_timing_of_dispatch(
+    timing_entry: EventTimingEntry,
     event: &EventCell,
-    relevant_global: &LentCppCell<cpp_class::Window>,
+    relevant_global: &EventTargetCell,
     target: &EventTargetCell,
-    processing_end: f64,
+    clock_window: &EventTargetCell,
 ) {
-    let vm = timing_entry.vm();
+    let vm = Vm::of_this_thread();
     let cx = on_main_thread(vm);
-    // SAFETY: The dispatch keeps the target alive.
-    let (target_node, target_selector) = unsafe {
-        let target_node = dom_bindings::event_target_is_node(cx, target)
-            .then(|| CppCell::from_raw(core::ptr::from_ref(target).cast_mut().cast()));
-        (target_node, dom_bindings::generate_a_css_selector(cx, target))
+    let (Some(relevant_global), Some(clock_window)) = (
+        CppWindow::of_event_target(cx, relevant_global),
+        CppWindow::of_event_target(cx, clock_window),
+    ) else {
+        return;
     };
+    let processing_end = current_high_resolution_time(&clock_window);
+    let target_node = dom_bindings::event_target_is_node(cx, target).then(|| {
+        // SAFETY: The target is a live cell of LibWeb's C++ code.
+        unsafe { CppCell::from_raw(core::ptr::from_ref(target).cast_mut().cast()) }
+    });
+    // SAFETY: The entry is a live PerformanceEventTiming, see EventTimingEntry::from_cell().
+    let timing_entry: Ref<PerformanceEventTiming> = unsafe { cell_from_abi(timing_entry.cell().as_ptr()) };
     finalize_event_timing(
         vm,
-        timing_entry.object::<PerformanceEventTiming>(),
+        timing_entry,
         AnyEvent::of_cell(event),
-        &CppWindow::from_lent(relevant_global),
+        &relevant_global,
         target_node,
-        target_selector,
+        dom_bindings::generate_a_css_selector(cx, target),
         processing_end,
     );
 }

@@ -122,7 +122,7 @@ public:
     Function<void()> on_display_sharing_menu_requested;
     QWidget& trailing_action_button() const;
     QWidget& site_settings_button() const;
-    Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>)> on_navigation;
+    Function<void(String input, WebView::OmniboxDestination)> on_navigation;
     Function<void(WebView::LocalTabSuggestionTarget const&)> on_local_tab_suggestion_activated;
     Function<void()> on_local_scope_submitted_without_result;
 
@@ -187,7 +187,7 @@ private:
     void set_text_and_restart_editing(QString const& text);
 
     WebView::IsPrivate m_is_private;
-    WebView::Settings const& m_settings;
+    WebView::Settings& m_settings;
     WebView::Omnibox m_omnibox;
     Autocomplete* m_autocomplete { nullptr };
     QToolButton* m_leading_icon_button { nullptr };
@@ -239,7 +239,8 @@ private:
         int selection_length { 0 };
     };
     Optional<ParkedEditingSession> m_parked_editing_session;
-    bool m_has_user_edited_hidden_url { false };
+    bool m_has_user_edited_text { false };
+    bool m_url_changed_under_edited_text { false };
     int m_selection_accent { -1 };
     bool m_selection_active { false };
     bool m_is_updating_chrome_style { false };

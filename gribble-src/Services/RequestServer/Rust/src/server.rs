@@ -42,9 +42,10 @@ use crate::debug::{REQUESTSERVER_DEBUG, REQUESTSERVER_WIRE_DEBUG};
 use crate::dns::{self, DnsSettings, Resolver};
 use crate::ipc_types::{
     HTTP_Cookie_IncludeCredentials, HTTP_Cookie_PartitionContext, HTTP_Cookie_SameSiteContext,
-    HTTP_Cookie_SameSiteStatus, HTTP_Header, HTTP_NetworkIsolationKey, HTTP_Proxy, HTTP_ProxyType, IPC_TransportHandle,
-    RequestServer_IsPrivate, RequestServer_SiteBinding, Requests_CacheAccessBucket, Requests_CacheSizes,
-    Requests_ExportedRequest, Requests_NetworkError, Requests_RequestTimingInfo, URL_URL, request_client,
+    HTTP_Cookie_SameSiteStatus, HTTP_Header, HTTP_NetworkIsolationKey, HTTP_Proxy, HTTP_ProxyType,
+    RequestServer_IsPrivate, RequestServer_SiteBinding, RequestServer_SiteGrant, Requests_CacheAccessBucket,
+    Requests_CacheSizes, Requests_ExportedRequest, Requests_NetworkError, Requests_RequestTimingInfo, URL_URL,
+    request_client,
     request_server::{self, messages},
     request_server_control::{self, messages as control},
     request_server_control_client,
@@ -118,8 +119,13 @@ struct TransferLease {
     /// The client that has the request now, and what it calls the request.
     owner: Rc<Client>,
     request_id: u64,
-    /// The client that the UI process lets adopt the request, if it has named one.
-    adopter_client_id: Option<i32>,
+    adopter: Option<RequestAdopter>,
+}
+
+#[derive(Clone, Copy)]
+struct RequestAdopter {
+    client_id: i32,
+    body_only: bool,
 }
 
 /// The owner of an easy handle that libcurl is working on.
@@ -526,10 +532,14 @@ impl request_server_control::Handler for Rc<Server> {
     fn connect_new_client(
         &mut self,
         new_client: control::ConnectNewClient,
-    ) -> Result<control::ConnectNewClientResponse, Misbehavior> {
-        // The UI process waits for a handle, so a failure to provide one must close the connection.
-        let (transport, handle) = Transport::create_paired().map_err(|error| {
-            ak::warnln!("RequestServer: Failed to create client socket: {error}");
+        reply: Reply<control::ConnectNewClientResponse>,
+    ) -> Result<(), Misbehavior> {
+        let client_id = new_client.client_id;
+        if self.clients.borrow().contains_key(&client_id) {
+            return Err(Misbehavior("The ID of the new client is in use"));
+        }
+        let transport = new_client.client.into_transport().map_err(|error| {
+            ak::warnln!("RequestServer: Failed to take up the channel of a client: {error}");
             Misbehavior("Could not connect a new client")
         })?;
         // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
@@ -539,7 +549,6 @@ impl request_server_control::Handler for Rc<Server> {
         let websocket_multi = self
             .make_multi(0)
             .ok_or(Misbehavior("Could not create the WebSocket multi handle"))?;
-        let client_id = self.allocate_client_id();
         let arrivals = self.arrivals.clone();
         let is_private = new_client.is_private == RequestServer_IsPrivate::Yes;
         if is_private {
@@ -558,26 +567,16 @@ impl request_server_control::Handler for Rc<Server> {
             self.resolver_for(is_private),
             self.this.clone(),
         );
+        if new_client.is_browser && new_client.site_binding != RequestServer_SiteBinding::Unrestricted {
+            return Err(Misbehavior("A bound client cannot issue browser-owned navigations"));
+        }
+        client.is_browser.set(new_client.is_browser);
+        for site in new_client.sites {
+            self.grant_site(&client, site);
+        }
         self.clients.borrow_mut().insert(client_id, client);
-        Ok(control::ConnectNewClientResponse {
-            handle: IPC_TransportHandle(handle),
-            client_id,
-        })
-    }
-
-    fn connect_browser_client(
-        &mut self,
-        message: control::ConnectBrowserClient,
-    ) -> Result<control::ConnectBrowserClientResponse, Misbehavior> {
-        let response = self.connect_new_client(control::ConnectNewClient {
-            is_private: message.is_private,
-            site_binding: RequestServer_SiteBinding::Unrestricted,
-        })?;
-        self.clients.borrow()[&response.client_id].is_browser.set(true);
-        Ok(control::ConnectBrowserClientResponse {
-            handle: response.handle,
-            client_id: response.client_id,
-        })
+        reply.send(control::ConnectNewClientResponse);
+        Ok(())
     }
 
     fn bind_client_to_site(
@@ -585,21 +584,8 @@ impl request_server_control::Handler for Rc<Server> {
         binding: control::BindClientToSite,
     ) -> Result<control::BindClientToSiteResponse, Misbehavior> {
         // A client that has disconnected meanwhile needs no binding.
-        if let Some(client) = self.clients.borrow().get(&binding.client_id)
-            && client.site_binding == RequestServer_SiteBinding::Bound
-            && self.process_keeps_responses_under(&binding.top_level_site)
-        {
-            let connections = self.connections_for_site(&binding.top_level_site, client.is_private);
-            if connections.is_none() {
-                ak::warnln!("RequestServer: Failed to create the site's multi handles, using the client's own");
-            }
-            client.bind_to_site(
-                binding.top_level_site,
-                connections,
-                binding.frame_site,
-                binding.may_be_without_cross_site_ancestor,
-                binding.may_be_same_site,
-            );
+        if let Some(client) = self.clients.borrow().get(&binding.client_id) {
+            self.grant_site(client, binding.site);
         }
         Ok(control::BindClientToSiteResponse)
     }
@@ -628,7 +614,10 @@ impl request_server_control::Handler for Rc<Server> {
             && lease.navigation.is_none()
             && self.clients.borrow().contains_key(&designation.adopter_client_id)
         {
-            lease.adopter_client_id = Some(designation.adopter_client_id);
+            lease.adopter = Some(RequestAdopter {
+                client_id: designation.adopter_client_id,
+                body_only: designation.body_only,
+            });
         }
         reply.send(control::DesignateRequestAdopterResponse);
         Ok(())
@@ -1085,14 +1074,14 @@ impl request_server::Handler for ClientHandler {
         let key = (request.source_client_id, request.source_request_id);
 
         let adopt = || {
-            let (owner, current_request_id, adopter_client_id, broker_authorized) = {
+            let (owner, current_request_id, adopter, broker_authorized) = {
                 let leases = server.transfer_leases.borrow();
                 let lease = leases.get(&key)?;
                 if let Some(nav) = &lease.navigation {
                     if !request.preserve_transfer_lease
                         || nav.redirect.is_some()
                         || client.is_private
-                        || (client.id != key.0 && lease.adopter_client_id != Some(client.id))
+                        || (client.id != key.0 && !lease.adopter.is_some_and(|a| a.client_id == client.id))
                         || !(client.id == key.0
                             || (Some(client.id) == nav.final_client && !nav.final_adopted)
                             || (nav.final_client.is_none() && client.id == nav.consumer))
@@ -1103,8 +1092,9 @@ impl request_server::Handler for ClientHandler {
                 (
                     lease.owner.clone(),
                     lease.request_id,
-                    lease.adopter_client_id,
-                    lease.navigation.is_some() && (client.id == key.0 || lease.adopter_client_id == Some(client.id)),
+                    lease.adopter,
+                    lease.navigation.is_some()
+                        && (client.id == key.0 || lease.adopter.is_some_and(|a| a.client_id == client.id)),
                 )
             };
 
@@ -1112,12 +1102,13 @@ impl request_server::Handler for ClientHandler {
             // designated, which has not adopted it. A bound client adopts only what it was designated for.
             let may_adopt = if client.site_binding == RequestServer_SiteBinding::Unrestricted {
                 request.owner_client_id.is_some_and(|owner_client_id| {
-                    owner_client_id == owner.id || adopter_client_id == Some(owner_client_id)
+                    owner_client_id == owner.id || adopter.is_some_and(|a| a.client_id == owner_client_id)
                 })
             } else {
-                adopter_client_id == Some(client.id)
+                adopter.is_some_and(|a| a.client_id == client.id)
             };
-            if !may_adopt && !broker_authorized {
+            let body_only = adopter.is_some_and(|a| a.client_id == client.id && a.body_only);
+            if (!may_adopt && !broker_authorized) || (body_only && request.preserve_transfer_lease) {
                 return None;
             }
 
@@ -1130,7 +1121,7 @@ impl request_server::Handler for ClientHandler {
 
                 let transfer_lease_to_preserve = request.preserve_transfer_lease.then_some(key);
                 if let Err(error) =
-                    adopted_request.transfer_to_client(client, target_request_id, transfer_lease_to_preserve)
+                    adopted_request.transfer_to_client(client, target_request_id, transfer_lease_to_preserve, body_only)
                 {
                     ak::warnln!(
                         "RequestServer: Failed to transfer request {} from client {} to client {}: {error}",
@@ -1157,7 +1148,7 @@ impl request_server::Handler for ClientHandler {
                         }
                         lease.owner = client.clone();
                         lease.request_id = target_request_id;
-                        lease.adopter_client_id = None;
+                        lease.adopter = None;
                     }
                 } else {
                     leases.remove(&key);
@@ -1407,68 +1398,36 @@ impl request_server::Handler for ClientHandler {
                 "prompted for the credentials of a URL that is not an HTTP(S) URL",
             ));
         }
-        if client
-            .pending_prompts_for_credentials
-            .borrow()
-            .contains(&request.prompt_id)
-        {
-            return Err(Misbehavior("reused live prompt for credentials ID"));
-        }
         if !server.has_control_connection()
             || !server.may_use_credentials_under(client, request.network_isolation_key.as_mut())
         {
             reply.send(messages::PromptForCredentialsResponse { entry_id: None });
             return Ok(());
         }
-        client
-            .pending_prompts_for_credentials
-            .borrow_mut()
-            .insert(request.prompt_id);
-        let prompt_id = request.prompt_id;
-        let weak_client = Rc::downgrade(client);
-        if server
-            .control
-            .call_local(
-                request_server_control_client::messages::PromptForCredentials {
-                    client_id: client.id,
-                    prompt_id: request.prompt_id,
-                    page_id: request.page_id,
-                    url: request.url,
-                    partition_context: cookie_partition_context(request.network_isolation_key.as_ref()),
-                    realm: request.realm,
-                },
-                move |response| {
-                    if let Some(client) = weak_client.upgrade()
-                        && client.pending_prompts_for_credentials.borrow_mut().remove(&prompt_id)
-                    {
-                        reply.send(messages::PromptForCredentialsResponse {
-                            entry_id: response.ok().and_then(|answer| answer.entry_id),
-                        });
-                    }
-                },
-            )
-            .is_err()
-        {
-            client.pending_prompts_for_credentials.borrow_mut().remove(&prompt_id);
-        }
-        Ok(())
-    }
-
-    fn close_prompt_for_credentials(
-        &mut self,
-        request: messages::ClosePromptForCredentials,
-    ) -> Result<(), Misbehavior> {
-        let Self { server, client } = self;
-        if client
-            .pending_prompts_for_credentials
-            .borrow_mut()
-            .remove(&request.prompt_id)
-        {
-            server.post_to_control(request_server_control_client::messages::ClosePromptForCredentials {
-                client_id: client.id,
-                prompt_id: request.prompt_id,
+        // A client that cancels its request, or goes, has the UI process close the prompt.
+        let call = Rc::new(Cell::new(None));
+        reply.on_cancelled_local({
+            let call = Rc::clone(&call);
+            let control = Arc::clone(&server.control);
+            move || {
+                if let Some(call) = call.get() {
+                    control.cancel_call(call);
+                }
+            }
+        });
+        let request = request_server_control_client::messages::PromptForCredentials {
+            client_id: client.id,
+            page_id: request.page_id,
+            url: request.url,
+            partition_context: cookie_partition_context(request.network_isolation_key.as_ref()),
+            realm: request.realm,
+        };
+        let sent = server.control.call_local(request, move |response| {
+            reply.send(messages::PromptForCredentialsResponse {
+                entry_id: response.ok().and_then(|answer| answer.entry_id),
             });
-        }
+        });
+        call.set(sent.ok());
         Ok(())
     }
 
@@ -1697,7 +1656,7 @@ impl Server {
             TransferLease {
                 owner: client.clone(),
                 request_id,
-                adopter_client_id: None,
+                adopter: None,
                 navigation: None,
             },
         );
@@ -1831,17 +1790,23 @@ impl Server {
         true
     }
 
-    /// Picks a random ID for a new client. The UI process tells the clients of all of its RequestServers apart by ID,
-    /// so the IDs have to be unlikely to collide across processes.
-    fn allocate_client_id(&self) -> i32 {
-        loop {
-            let mut bytes = [0; 4];
-            getrandom::fill(&mut bytes).expect("the system has random bytes to give");
-            let client_id = i32::from_ne_bytes(bytes) & i32::MAX;
-            if client_id != 0 && !self.clients.borrow().contains_key(&client_id) {
-                return client_id;
-            }
+    fn grant_site(&self, client: &Client, site: RequestServer_SiteGrant) {
+        if client.site_binding != RequestServer_SiteBinding::Bound
+            || !self.process_keeps_responses_under(&site.top_level_site)
+        {
+            return;
         }
+        let connections = self.connections_for_site(&site.top_level_site, client.is_private);
+        if connections.is_none() {
+            ak::warnln!("RequestServer: Failed to create the site's multi handles, using the client's own");
+        }
+        client.bind_to_site(
+            site.top_level_site,
+            connections,
+            site.frame_site,
+            site.may_be_without_cross_site_ancestor,
+            site.may_be_same_site,
+        );
     }
 
     /// Drops a client whose connection is over. The UI process is told once the `Client` itself is dropped, which is
@@ -1872,8 +1837,8 @@ impl Server {
         }
         self.transfer_leases.borrow_mut().retain(|_, lease| {
             // A designation ends with the client it names.
-            if lease.adopter_client_id == Some(client_id) {
-                lease.adopter_client_id = None;
+            if lease.adopter.is_some_and(|a| a.client_id == client_id) {
+                lease.adopter = None;
             }
             !Rc::ptr_eq(&lease.owner, &client)
         });
@@ -1901,13 +1866,6 @@ impl Server {
         }
         drop(websockets);
         client.cancel_aia_fetches(self);
-        // The Hub process only hears that the client is gone once the requests that other clients adopted are over.
-        for prompt_id in client.pending_prompts_for_credentials.borrow_mut().drain() {
-            self.post_to_control(request_server_control_client::messages::ClosePromptForCredentials {
-                client_id,
-                prompt_id,
-            });
-        }
         client.connection.close();
 
         if client.is_private {

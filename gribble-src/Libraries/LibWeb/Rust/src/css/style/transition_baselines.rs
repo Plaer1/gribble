@@ -7,6 +7,7 @@
 //! The before-change styles a style stabilization epoch decides CSS transitions against.
 
 use super::boundary::StyleChange;
+use super::computed::FinalStyleRecordID;
 use super::pipeline::Record;
 use super::tree::StyleNodeID;
 use super::{RetainedState, ViewLonghands};
@@ -27,6 +28,13 @@ pub(crate) struct TransitionBaselines {
     baselines: crate::cow_map::CowMap<StyleNodeID, SmallVec<[TargetBaseline; 1]>>,
 }
 
+/// The before-change style of a transition target, or none where the target held no style.
+pub(crate) struct TransitionBaseline {
+    pub(crate) node: StyleNodeID,
+    pub(crate) pseudo_kind: u8,
+    pub(crate) before_change_style: Option<Arc<Record>>,
+}
+
 /// The baseline of a transition target, by its pseudo-element kind.
 type TargetBaseline = (u8, Option<Arc<Record>>);
 
@@ -37,29 +45,27 @@ impl TransitionBaselines {
         self.baselines.heap_size() + self.baselines.values().map(small_vec_bytes).sum::<usize>()
     }
 
-    /// The targets that had no style on the first pass. See first_pass_transition_baseline_key()
-    /// in StyleComputer.cpp. An empty baseline is distinct from an unrecorded target.
-    pub(crate) fn for_targets_without_style(targets: &[u64]) -> Self {
+    /// The baselines the first pass named, in its order, as the first one named for a target is the one it keeps.
+    pub(crate) fn of_first_pass(first_pass: &[TransitionBaseline]) -> Self {
         let mut baselines = Self::default();
-        for &target in targets {
-            if let Some(node) = StyleNodeID::from_raw((target >> 8) as u32) {
-                baselines.insert(node, target as u8, None);
-            }
+        for baseline in first_pass {
+            baselines.insert(
+                baseline.node,
+                baseline.pseudo_kind,
+                baseline.before_change_style.as_ref(),
+            );
         }
         baselines
     }
 
-    /// The host and the render state can usually share the first pass's map. Where a transition
-    /// already recorded a baseline during that pass, keep it in preference to any later one.
+    /// The host and the render state share the first pass's map. The few baselines that transitions already recorded
+    /// during that pass are laid over it, as they are kept in preference to any later one.
     fn extend(&mut self, first_pass: &Self) {
-        if self.baselines.is_empty() {
-            *self = first_pass.clone();
-            return;
-        }
-        for (&node, targets) in first_pass.baselines.iter() {
-            for (kind, record) in targets {
-                self.insert(node, *kind, record.as_ref());
-            }
+        let recorded = std::mem::replace(self, first_pass.clone());
+        for (&node, targets) in recorded.baselines.iter() {
+            let baselines = self.baselines.entry(node).or_default();
+            baselines.retain(|(kind, _)| targets.iter().all(|(recorded_kind, _)| recorded_kind != kind));
+            baselines.extend(targets.iter().cloned());
         }
     }
 
@@ -94,11 +100,11 @@ impl TransitionBaselines {
     pub(crate) fn follow(&mut self, change: &StyleChange) {
         match *change {
             StyleChange::RecordTransitionBaseline {
-                node: Some(node),
+                node,
                 pseudo_kind,
                 ref style_record,
             } => self.insert(node, pseudo_kind, style_record.record()),
-            StyleChange::RecordEmptyTransitionBaselines { ref targets } => self.extend(targets),
+            StyleChange::RecordFirstPassTransitionBaselines { ref baselines } => self.extend(baselines),
             StyleChange::ReleaseTransitionBaselines if !self.baselines.is_empty() => {
                 self.baselines = Default::default();
             }
@@ -137,8 +143,8 @@ impl RetainedState {
         self.transition_baselines.insert(node, pseudo_kind, record.as_ref());
     }
 
-    pub(crate) fn record_empty_transition_baselines(&mut self, targets: &TransitionBaselines) {
-        self.transition_baselines.extend(targets);
+    pub(crate) fn record_first_pass_transition_baselines(&mut self, baselines: &TransitionBaselines) {
+        self.transition_baselines.extend(baselines);
     }
 
     /// The baseline of `node`'s element or pseudo-element of kind `pseudo_kind`, which holds no record where the
@@ -151,11 +157,10 @@ impl RetainedState {
     pub(crate) fn ancestors_hold_animated_values(&self, node: StyleNodeID) -> bool {
         let mut ancestor = self.projection.inheritance_parent(node);
         while let Some(current) = ancestor {
-            if let Some(record) = self.computed_group_sets.assigned_style_record(current)
-                && self
-                    .computed_group_sets
-                    .style_record_view(record.raw())
-                    .is_some_and(|view| view.animated_overlay.is_some())
+            if self
+                .computed_group_sets
+                .assigned_style_record(current)
+                .is_some_and(FinalStyleRecordID::is_animation_overlay)
             {
                 return true;
             }

@@ -13,14 +13,15 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libfetch_rust::infrastructure::http::request::{
-    CredentialsMode, Destination, InitiatorType, Mode, Priority, RedirectMode, Referrer,
-    ReferrerPolicy as RequestReferrerPolicy, RequestOrigin, TraversableForUserPrompts,
+    CredentialsMode, Destination, InitiatorType, Mode, Priority, RedirectMode, Referrer, RequestOrigin,
+    TraversableForUserPrompts,
 };
 use libhttp_rust::cache::CacheMode;
 use libhttp_rust::header_list::HeaderListView;
 use libhttp_rust::http::{is_cors_safelisted_method, is_forbidden_method, is_method, normalize_method};
 use libjs_rust::api::{Gc, Realm, Trace, Visitor, Vm};
 use liburl_rust::url::ExcludeFragment;
+use libwebcommon_rust::referrer_policy::ReferrerPolicy as RequestReferrerPolicy;
 
 use crate::bindings::conversions::{ByteString, UsvString};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
@@ -865,7 +866,7 @@ impl Request {
     // https://fetch.spec.whatwg.org/#dom-request-method
     pub(crate) fn method(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ByteString> {
         // The method getter steps are to return this’s request’s method.
-        Ok(ByteString::from_bytes(self.request.method.clone()))
+        Ok(ByteString::from_bytes(&self.request.method))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-url

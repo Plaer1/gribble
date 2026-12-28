@@ -93,16 +93,16 @@ TEST_CASE(force_dark_override_saves_explicit_choices_and_observes_changes)
     EXPECT(override.isEnabled());
     EXPECT_EQ(override.currentData().toInt(), -1);
     override.setCurrentIndex(override.findData(1));
-    EXPECT(settings.force_dark_for_host("example.com"sv));
+    EXPECT(settings.force_dark_for_host("example.com"sv, WebView::IsPrivate::No));
     override.setCurrentIndex(override.findData(2));
     EXPECT(settings.background_only_for_host("example.com"sv, WebView::IsPrivate::No));
-    EXPECT(!settings.force_dark_for_host("example.com"sv));
+    EXPECT(!settings.force_dark_for_host("example.com"sv, WebView::IsPrivate::No));
     override.setCurrentIndex(override.findData(0));
     EXPECT(!settings.background_only_for_host("example.com"sv, WebView::IsPrivate::No));
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), false);
-    settings.set_force_dark_for_host("example.com"_string, true);
+    settings.set_force_dark_for_host("example.com"_string, true, WebView::IsPrivate::No);
     EXPECT_EQ(override.currentData().toInt(), 1);
-    settings.reset_host_setting(WebView::HostSetting::ForceDark, "example.com"sv);
+    settings.reset_force_dark_for_host("example.com"_string, WebView::IsPrivate::No);
     EXPECT_EQ(override.currentData().toInt(), -1);
     EXPECT(!settings.content_settings().force_dark_per_host.contains("example.com"sv));
 }
@@ -112,7 +112,7 @@ TEST_CASE(private_site_controls_keep_their_own_choices_without_saving_them)
     remove_settings();
     ScopeGuard cleanup { remove_settings };
     auto settings = WebView::Settings::create(settings_path());
-    settings.set_force_dark_for_host("example.com"_string, true);
+    settings.set_force_dark_for_host("example.com"_string, true, WebView::IsPrivate::No);
     settings.add_autoplay_site_filter("https://example.com"_string, Web::HTML::AutoplayPolicy::AllowAudioAndVideo);
     Ladybird::ForceDarkPopover popover(nullptr, settings);
     popover.set_site("example.com"_string, true, true, false);
@@ -131,7 +131,7 @@ TEST_CASE(blob_site_uses_the_default_without_changing_its_origin_host_override)
     remove_settings();
     ScopeGuard cleanup { remove_settings };
     auto settings = WebView::Settings::create(settings_path());
-    settings.set_force_dark_for_host("example.com"_string, true);
+    settings.set_force_dark_for_host("example.com"_string, true, WebView::IsPrivate::No);
     Ladybird::ForceDarkPopover popover(nullptr, settings);
     popover.set_site("example.com"_string, true, false, false);
     EXPECT_EQ(force_dark_override(popover).currentData().toInt(), 1);
@@ -143,9 +143,7 @@ TEST_CASE(blob_site_uses_the_default_without_changing_its_origin_host_override)
     override.setCurrentIndex(override.findData(0));
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), true);
 
-    auto content = settings.content_settings();
-    content.enable_force_dark = true;
-    settings.set_content_settings(move(content));
+    settings.apply_changes(R"({"content":{"enableForceDark":true}})"sv);
     popover.set_site(WebView::host_for_settings(url), true, false, false);
     EXPECT_EQ(force_dark_override(popover).currentData().toInt(), -1);
     EXPECT_EQ(settings.content_settings().force_dark_per_host.size(), 1u);
@@ -156,7 +154,7 @@ TEST_CASE(canceling_autoplay_does_not_reset_force_dark)
     remove_settings();
     ScopeGuard cleanup { remove_settings };
     auto settings = WebView::Settings::create(settings_path());
-    settings.set_force_dark_for_host("example.com"_string, true);
+    settings.set_force_dark_for_host("example.com"_string, true, WebView::IsPrivate::No);
     Core::EventLoop event_loop;
     Ladybird::SiteSettingsPopover popover(nullptr, settings);
     popover.set_site(site_for());

@@ -12,6 +12,7 @@ use crate::asm::Address;
 use crate::asm::AtomicOperation;
 use crate::asm::Condition;
 use crate::asm::PortableMacroAssembler;
+use crate::asm::StoreAddress;
 use crate::ir::AtomicsOperation;
 use crate::ir::NodeId;
 use crate::ir::TypedArrayElement;
@@ -44,7 +45,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         self.masm.bind(load);
         // NB: Both kinds of views have a fixed-length buffer, so the length is never auto. As for
-        //     `LoadTypedArrayLength`, a length of 2^31 or more counts as 2^31, which no int32 index reaches.
+        //     `LoadTypedArrayLength`, a length of 2^31 or more counts as 2^31, which no int32 index reaches: The bounds
+        //     check compares the index as unsigned, so no negative one passes.
         self.masm
             .load64(output, &Address::new(object, layout.typed_array_array_length as i32));
         const LENGTH_CAP: u32 = 1 << 31;
@@ -89,7 +91,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // NB: The data address is a `TypedArrayDataAddress`, from which the zero-extended index stays within the cage
         //     or its guard.
         self.masm.move32(temp, index);
-        let address = Address::indexed(data, temp, scale(element), 0);
+        let address = StoreAddress::outside_heap(Address::indexed(data, temp, scale(element), 0));
         let rmw = match op {
             AtomicsOperation::Load => {
                 let output = self.output(node);

@@ -1358,7 +1358,7 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
             ++active_count;
             host_counts.set(host, host_count + 1);
 
-            WebView::DownloadRequestContext request_context;
+            WebView::ManagedDownloadRequestContext request_context;
             request_context.headers.append(HTTP::Header::isomorphic_encode("User-Agent"sv, user_agent));
             request_context.include_credentials = HTTP::Cookie::IncludeCredentials::Yes;
             request_context.maximum_retries = prefs.retry_count;

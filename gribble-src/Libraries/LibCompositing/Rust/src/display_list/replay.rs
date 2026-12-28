@@ -78,7 +78,7 @@ pub enum Shape<'a> {
     },
     Ellipse(FloatRect),
     RoundedRect(RoundedRect),
-    /// The outer rounded rect without the inner one.
+    /// The outer rounded rect without the inner one, whose rect lies within the outer one's.
     RoundedRectRing {
         outer: RoundedRect,
         inner: RoundedRect,
@@ -218,6 +218,7 @@ struct CanvasLevel {
     /// Pixels of the canvas outside of which the clips leave nothing, or None where nothing bounds them. They can hold
     /// more than the clips leave, never less.
     clip_bounds: Option<FloatRect>,
+    path_clip: Option<(ClipNodeIndex, SpatialNodeIndex)>,
     draws_onto_lcd_text_target: bool,
 }
 
@@ -249,6 +250,7 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
                 matrix: start.matrix,
                 draw_space: None,
                 clip_bounds: Some(start.clip_bounds.to_float()),
+                path_clip: None,
                 draws_onto_lcd_text_target: start.allows_lcd_text,
             },
             saved: Vec::new(),
@@ -378,6 +380,9 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
 
     pub fn push_layer(&mut self, layer: &ReplayLayer) {
         self.save();
+        if layer.filter_bytes_size != 0 {
+            self.level.path_clip = None;
+        }
         // SAFETY: The replay hands a painter filter bytes that outlive the call.
         self.grow_by_reach_of(unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) });
         let draws_content_onto_canvas_below = layer_draws_its_content_onto_the_canvas_below(layer);
@@ -1193,6 +1198,7 @@ fn rounded_rect(rect: IntRect, corner_radii: CornerRadii) -> RoundedRect {
 
 fn fill_rounded_rect_ring<Painter: ReplayPainter + ?Sized>(
     canvas: &mut ReplayCanvas<'_, Painter>,
+    tree: &VisualContextTree,
     command: &FillRoundedRectRing,
 ) {
     let rect = command.rect;
@@ -1241,16 +1247,24 @@ fn fill_rounded_rect_ring<Painter: ReplayPainter + ?Sized>(
         bottom_right: inner_corner(radii.bottom_right, right, bottom),
         bottom_left: inner_corner(radii.bottom_left, left, bottom),
     };
+    let inner = rounded_rect(inner, inner_radii);
+    if let Some((clip, space)) = canvas.level.path_clip
+        && canvas.draw_space() == Some(space)
+        && let ClipNodeData::Path(path) = &tree.clip_nodes[clip.0 as usize].data
+        && path.path.matches_rounded_rect(inner.rect, inner.corner_radii)
+    {
+        return;
+    }
     let ring = Shape::RoundedRectRing {
         outer: rounded_rect(rect, radii),
-        inner: rounded_rect(inner, inner_radii),
+        inner,
     };
     canvas.painter.fill(&ring, &paint);
 }
 
-fn shadow_paint<'a, Raster>(color: Color, blur_radius: i32) -> Paint<'a, Raster> {
+fn shadow_paint<'a, Raster>(color: Color, blur_radius: f32) -> Paint<'a, Raster> {
     Paint {
-        blur_sigma: (blur_radius / 2) as f32,
+        blur_sigma: blur_radius / 2.0,
         ..color_paint(color, 1.0, ShouldAntiAlias::Yes)
     }
 }
@@ -1279,8 +1293,7 @@ fn paint_path_box_shadow<Painter: ReplayPainter + ?Sized>(
         (true, true) => (shape, -command.spread_distance),
     };
     // Everything outside the shape casts an inner shadow, so it is a rect reaching past the blur with the shape cut out.
-    let margin =
-        command.spread_distance.abs() + offset.x.abs() + offset.y.abs() + (command.blur_radius * 2) as f32 + 1.0;
+    let margin = command.spread_distance.abs() + offset.x.abs() + offset.y.abs() + command.blur_radius * 2.0 + 1.0;
     let cut_out_of = command.inner.then(|| {
         bounds
             .inflated(margin * 2.0, margin * 2.0)
@@ -1560,7 +1573,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                     ..Default::default()
                 };
                 let paint = Paint {
-                    blur_sigma: (layer.blur_radius / 2) as f32,
+                    blur_sigma: layer.blur_radius / 2.0,
                     color_glyphs_as_silhouettes: true,
                     ..Paint::new(PaintSource::Color(layer.color))
                 };
@@ -1940,7 +1953,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
         }
         DisplayListCommandType::DrawLine => draw_line(canvas.painter, &read_command::<DrawLine>(payload)),
         DisplayListCommandType::FillRoundedRectRing => {
-            fill_rounded_rect_ring(canvas, &read_command::<FillRoundedRectRing>(payload));
+            fill_rounded_rect_ring(canvas, tree, &read_command::<FillRoundedRectRing>(payload));
         }
         DisplayListCommandType::PaintOuterBoxShadow => {
             let command = read_command::<PaintOuterBoxShadow>(payload);
@@ -1963,9 +1976,13 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 mode: ClipMode::Intersect,
                 anti_aliased: true,
             });
+            let inner = rounded_rect(command.inner_shadow_rect, command.inner_shadow_corner_radii);
             let shadow = Shape::RoundedRectRing {
-                outer: rounded_rect(command.outer_shadow_rect, command.content_corner_radii),
-                inner: rounded_rect(command.inner_shadow_rect, command.inner_shadow_corner_radii),
+                outer: RoundedRect {
+                    rect: command.outer_shadow_rect.to_float().united(inner.rect),
+                    corner_radii: Default::default(),
+                },
+                inner,
             };
             let paint = shadow_paint(command.color, command.blur_radius);
             canvas.painter.fill(&shadow, &paint);
@@ -1998,6 +2015,8 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
             unreachable!("the replay skips declarations of mask content and compositor metadata")
         }
         DisplayListCommandType::Canvas2DFillPath
+        | DisplayListCommandType::Canvas2DSolidFillPath
+        | DisplayListCommandType::Canvas2DSolidStrokePath
         | DisplayListCommandType::Canvas2DStrokePath
         | DisplayListCommandType::Canvas2DDrawGlyphRuns
         | DisplayListCommandType::Canvas2DClearRect
@@ -2540,22 +2559,6 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                 blur_edge = blur_edge.intersected(target_to_effect.map_rect(frame_in_target));
             }
         }
-        let mut clip = node.output_clip;
-        while !clip.is_none() {
-            let clip_node = &tree.clip_nodes[clip.0 as usize];
-            let clip_rect = match &clip_node.data {
-                ClipNodeData::Rect(data) if data.mode == ClipMode::Intersect => Some(data.rect),
-                ClipNodeData::Path(path) => Some(path.bounding_rect.to_float()),
-                _ => None,
-            };
-            if let Some(clip_rect) = clip_rect.and_then(|rect| {
-                self.world
-                    .map_rect_between_spaces(rect, clip_node.spatial, node.spatial)
-            }) {
-                blur_edge = blur_edge.intersected(clip_rect);
-            }
-            clip = clip_node.parent;
-        }
         OptionalFloatRect::from(Some(blur_edge))
     }
 
@@ -2721,6 +2724,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                         ClipNodeData::Rect(clip) => self.canvas.push_clip(&replay_clip_of(clip)),
                         ClipNodeData::Path(clip_path) => {
                             self.canvas.push_clip_path(&clip_path.path, clip_path.fill_rule);
+                            self.canvas.level.path_clip = self.canvas.draw_space().map(|space| (clip, space));
                         }
                         ClipNodeData::Dead => unreachable!("a run never records under a tombstoned clip"),
                     }

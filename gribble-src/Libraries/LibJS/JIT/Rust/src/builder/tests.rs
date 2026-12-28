@@ -227,10 +227,23 @@ fn returns_undefined_for_empty(graph: &Graph) -> bool {
 }
 
 #[test]
-fn returns_of_arguments_need_no_check_for_the_empty_value() {
+fn only_returns_of_values_that_may_be_empty_check_for_the_empty_value() {
     let returns = |value| assemble(|_| vec![Instruction::Enter, Instruction::Return { value }]);
     assert!(!returns_undefined_for_empty(&build(&returns(a(0)))));
-    assert!(returns_undefined_for_empty(&build(&returns(l(0)))));
+    // A local that nothing assigned is known to be empty.
+    assert!(!returns_undefined_for_empty(&build(&returns(l(0)))));
+    let returns_exp = assemble(|_| {
+        vec![
+            Instruction::Exp {
+                arith_feedback: 0,
+                dst: r(5),
+                lhs: a(0),
+                rhs: c(1),
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    assert!(returns_undefined_for_empty(&build(&returns_exp)));
 }
 
 #[test]
@@ -535,7 +548,8 @@ fn nested_loops_get_phis_for_slots_slow_paths_assign() {
           [[V8]]:int32 = CallSlowPath JumpLessThan @4 ([[V6]], [[V7]]) [[[FS0]]]
           BranchOnPc @17 ([[V8]]) -> [[B6]], [[B5]]
         [[B5]] (pc 55) <- [[B2]]:
-          Return ([[V6]])
+          [[RESULT]] = EmptyToUndefined ([[V6]])
+          Return ([[RESULT]])
         [[B6]] (pc 17) <- [[B2]]:
           Jump [[B7]]
         [[B7]] (pc 20) <- [[B6]], [[B11]] loop:
@@ -770,6 +784,74 @@ fn strict_equality_of_identity_comparable_values_compares_bits() {
 }
 
 #[test]
+fn instanceof_depends_on_the_prototype_chain_of_the_target() {
+    use crate::snapshot::{CellId, GlobalValueSnapshot, OrdinaryHasInstanceSnapshot};
+    let coordinate = crate::bytecode::EnvironmentCoordinate { hops: 0, index: 2 };
+    // Another instruction runs code before the `a0 instanceof target`.
+    let program = assemble(|_| {
+        vec![
+            Instruction::ToString { dst: r(7), value: a(0) },
+            Instruction::GetInitializedBinding {
+                value_feedback: 0,
+                dst: r(5),
+                cache: coordinate,
+            },
+            Instruction::InstanceOf {
+                dst: r(6),
+                lhs: a(0),
+                rhs: r(5),
+            },
+            Instruction::Return { value: r(6) },
+        ]
+    });
+    let function = CellId::from_address(0x1234);
+    let validity = CellId::from_address(0x8000);
+    let graph_for = |prototype_chain_validity: Option<CellId>| {
+        let mut snapshot = snapshot_for(&program, test_layout());
+        snapshot.executables[0].captured_bindings = snapshot.add(&[(
+            coordinate,
+            GlobalValueSnapshot {
+                bits: value::tagged(value::OBJECT_TAG) | function.test_address(),
+                cell: Some(function),
+                intrinsic: None,
+                inline_executable: None,
+                typed_array: None,
+                has_instance: Some(OrdinaryHasInstanceSnapshot {
+                    shape: CellId::from_address(0x100),
+                    dictionary_generation: None,
+                    prototype_chain_validity,
+                    prototype_offset: 1,
+                }),
+            },
+        )]);
+        let graph = optimized_graph(&snapshot);
+        let text = dump(&graph, &test_layout());
+        assert!(text.contains("HasInPrototypeChain"), "{text}");
+        (
+            graph.dependencies.to_vec(),
+            graph.embedded_cells.contains(&validity),
+            text,
+        )
+    };
+
+    // A target that inherits from %Function.prototype% directly.
+    let (dependencies, embeds_validity, text) = graph_for(None);
+    assert!(dependencies.is_empty(), "{text}");
+    assert!(!embeds_validity, "{text}");
+    assert!(!text.contains("AssumeValid"), "{text}");
+
+    // A target with objects in between, like a derived class.
+    let (dependencies, embeds_validity, text) = graph_for(Some(validity));
+    assert_eq!(
+        dependencies,
+        [crate::code::Dependency::WatchpointSetValid(validity)],
+        "{text}"
+    );
+    assert!(embeds_validity, "{text}");
+    assert!(text.contains("AssumeValid"), "{text}");
+}
+
+#[test]
 fn loose_equality_with_null_tests_htmldda_objects_inline() {
     // `return a0 == null`.
     let program = assemble(|_| {
@@ -987,7 +1069,7 @@ pub(crate) mod property_access {
             prototype_property: None,
             prototype_property_intrinsic: None,
             prototype_property_inline_executable: None,
-            prototype_property_direct_call: None,
+            prototype_property_direct_call: List::empty(),
             prototype_property_watchpoint: None,
             accessor_function: None,
             property_holds_data: false,
@@ -1021,6 +1103,7 @@ pub(crate) mod property_access {
                 kind: cache.kind,
                 entries: snapshot.add(&cache.entries),
                 primitive_method: None,
+                proxy_get: List::empty(),
             })
             .collect::<Vec<_>>();
         snapshot.add(&caches)
@@ -1065,8 +1148,7 @@ pub(crate) mod property_access {
               CheckShape [0x100] ([[V1]], [[V3]]) [[[FS0]]]
               [[V6]] = LoadNamed +2 ([[V1]], [[V3]]) [[[FS0]]]
               [[V16]] = LoadNamed +3 ([[V1]], [[V3]]) [[[FS1]]]
-              [[V17]] = EmptyToUndefined ([[V16]])
-              Return ([[V17]])
+              Return ([[V16]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
               [[FS1]]: pc 14 at {r5=[[V6]], r6=[[V6]]} frame [a0]
@@ -1108,8 +1190,7 @@ pub(crate) mod property_access {
               Jump [[B4]]
             [[B4]] <- [[B2]], [[B3]]:
               [[V18]] = Phi ([[V12]], [[V16]])
-              [[V19]] = EmptyToUndefined ([[V18]])
-              Return ([[V19]])
+              Return ([[V18]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
               [[FS1]]: pc 7 at {r5=[[V6]]} frame [a0]
@@ -1207,8 +1288,7 @@ pub(crate) mod property_access {
               CheckShape [0x100@3] ([[V1]], [[V3]]) [[[FS0]]]
               CheckPrototypeChainValid 0x8000 [[[FS0]]]
               [[V8]] = LoadNamed +1 (#0xfff9000000007000, #pointer:0x7000) [[[FS0]]]
-              [[V9]] = EmptyToUndefined ([[V8]])
-              Return ([[V9]])
+              Return ([[V8]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
             ",
@@ -1241,6 +1321,7 @@ pub(crate) mod property_access {
                         receiver_wrapper: None,
                     })
                 }),
+                host_member: None,
             };
             let mut entry = own(PropertyCacheEntryType::GetOwnProperty, shape, 1);
             entry.holds_accessor = true;
@@ -1248,8 +1329,8 @@ pub(crate) mod property_access {
                 function: target.function,
                 intrinsic: None,
                 inline_executable: None,
-                cached_value_offset: None,
                 native: Some(target),
+                direct_call: List::empty(),
             });
             entry
         };
@@ -1298,50 +1379,23 @@ pub(crate) mod property_access {
             assert_eq!(text.contains("LoadDirectGetter"), reads_getter, "{text}");
             assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
-
-        // A cached value takes precedence over the field read.
-        let mut snapshot = snapshot_for(&program, test_layout());
-        let cached = |shape: u64| {
-            let mut entry = entry(shape, true);
-            entry.entry_type = PropertyCacheEntryType::GetPropertyInPrototypeChain;
-            entry.prototype = Some(CellId::from_address(0x7000));
-            entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
-            if let Some(accessor) = entry.accessor_function.as_mut() {
-                accessor.cached_value_offset = Some(2);
-            }
-            entry
-        };
-        let cache = cache(vec![cached(0x100), cached(0x200)]);
-        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache]);
-        snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
-        let text = dump(&optimized_graph(&snapshot), &test_layout());
-        assert!(text.contains("LoadNamed +2"), "{text}");
     }
 
     #[test]
-    fn cached_getters_check_identity_and_load_from_the_receiver() {
-        use crate::snapshot::AccessorFunctionSnapshot;
+    fn values_on_receivers_check_the_prototype_chain_and_load_from_the_receiver() {
+        // An entry of the prototype chain without a prototype: the value an
+        // accessor of the chain keeps on the object.
         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
-        entry.prototype = Some(CellId::from_address(0x7000));
+        let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 2);
         entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
-        entry.holds_accessor = true;
-        entry.accessor_function = Some(AccessorFunctionSnapshot {
-            function: CellId::from_address(0x9000),
-            intrinsic: None,
-            inline_executable: None,
-            cached_value_offset: Some(2),
-            native: None,
-        });
-        let text = dump_with_caches(&program, vec![cache(vec![entry])], Vec::new());
-        assert!(text.contains("CheckShape [0x100]"), "{text}");
-        assert!(text.contains("CheckPrototypeChainValid 0x8000"), "{text}");
-        assert!(text.contains("CheckAccessorFunction +1 Getter 0x9000"), "{text}");
-        assert!(text.contains("LoadNamed +2"), "{text}");
-        assert!(!text.contains("CallSlowPath"), "{text}");
-        for kind in [ExitKind::BadShape, ExitKind::UnexpectedValue] {
-            let text = dump_with_caches(&program, vec![cache(vec![entry])], vec![(0, kind)]);
-            assert!(!text.contains("LoadNamed +2"), "{text}");
+        let mut other = own(PropertyCacheEntryType::GetOwnProperty, 0x200, 1);
+        other.property_holds_data = true;
+        for entries in [vec![entry], vec![entry, other]] {
+            let text = dump_with_caches(&program, vec![cache(entries)], Vec::new());
+            assert!(text.contains("CheckPrototypeChainValid 0x8000"), "{text}");
+            assert!(text.contains("LoadNamed +2"), "{text}");
+            assert!(!text.contains("CallSlowPath"), "{text}");
+            assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
     }
 
@@ -1563,7 +1617,7 @@ pub(crate) mod property_access {
             assert!(
                 !text.contains("CheckBounds")
                     && text.contains("BranchElementsKind Packed")
-                    && text.contains("BranchIndexInBounds")
+                    && text.contains("BranchIndexInBothBounds")
                     && text.contains("= LoadElementAt Packed")
                     && text.contains("CallSlowPath GetByValue"),
                 "{text}"
@@ -1620,8 +1674,7 @@ pub(crate) mod property_access {
               [[V4]]:pointer = CellAddress ([[V2]])
               CheckShape [0x100] ([[V2]], [[V4]]) [[[FS0]]]
               [[V7]] = LoadNamed +2 ([[V2]], [[V4]]) [[[FS0]]]
-              [[V8]] = EmptyToUndefined ([[V7]])
-              Return ([[V8]])
+              Return ([[V7]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
             ",
@@ -1767,8 +1820,7 @@ pub(crate) mod property_access {
               [[V14]] = CallSlowPath Exp @15 ([[V13]], #10) [[[FS1]]]
               CheckShape [0x100] ([[V1]], [[V4]]) [[[FS2]]]
               [[V19]] = LoadNamed +2 ([[V1]], [[V4]]) [[[FS2]]]
-              [[V20]] = EmptyToUndefined ([[V19]])
-              Return ([[V20]])
+              Return ([[V19]])
             frame states:
               [[FS0]]: pc 0 at {} frame [l1, a0]
               [[FS1]]: pc 15 after -> l1 {r5=#10} frame [a0]
@@ -1997,6 +2049,15 @@ pub(crate) mod inlining {
     /// The IR of `return a0.value` whose cache entries call getters that
     /// are closures of the callee `return this`.
     fn dump_getter_call(getters: &[u64], exit_sites: Vec<(u32, ExitKind)>) -> String {
+        dump_getter_call_with_budget(getters, exit_sites, 250)
+    }
+
+    /// Like `dump_getter_call()`, with a budget of `budget_instructions` for the callees that are not inlined always.
+    fn dump_getter_call_with_budget(
+        getters: &[u64],
+        exit_sites: Vec<(u32, ExitKind)>,
+        budget_instructions: u32,
+    ) -> String {
         use super::property_access::{add_caches, cache, get_by_id, own};
         use crate::snapshot::{AccessorFunctionSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType};
         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
@@ -2014,11 +2075,11 @@ pub(crate) mod inlining {
             .enumerate()
             .map(|(index, getter)| PropertyCacheEntrySnapshot {
                 accessor_function: Some(AccessorFunctionSnapshot {
-                    cached_value_offset: None,
                     function: CellId::from_address(*getter),
                     intrinsic: None,
                     inline_executable: Some(1),
                     native: None,
+                    direct_call: List::empty(),
                 }),
                 holds_accessor: true,
                 ..own(PropertyCacheEntryType::GetOwnProperty, 0x100 + 0x100 * index as u64, 0)
@@ -2026,7 +2087,15 @@ pub(crate) mod inlining {
             .collect();
         snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
         snapshot.executables[0].exit_sites = snapshot.add(&exit_sites);
+        snapshot.options.inlining.budget_instructions = budget_instructions;
         dump(&optimized_graph(&snapshot), &test_layout())
+    }
+
+    #[test]
+    fn small_getters_are_inlined_without_any_budget_left() {
+        let dump = dump_getter_call_with_budget(&[CALLEE_FUNCTION], Vec::new(), 0);
+        assert!(dump.contains("CheckAccessorFunction"), "{dump}");
+        assert!(!dump.contains("ProbePropertyCache"), "{dump}");
     }
 
     #[test]
@@ -2054,6 +2123,53 @@ pub(crate) mod inlining {
     }
 
     #[test]
+    fn accessors_that_are_not_inlined_are_called_directly() {
+        use super::property_access::{add_caches, cache, get_by_id, own};
+        use crate::snapshot::{AccessorFunctionSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType};
+        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let dump_getters = |getters: &[u64]| {
+            let mut snapshot = snapshot_with_callee(&program, &program, function(true, true));
+            let entries = (1..).zip(getters).map(|(index, getter)| {
+                let getter = CellId::from_address(*getter);
+                PropertyCacheEntrySnapshot {
+                    accessor_function: Some(AccessorFunctionSnapshot {
+                        function: getter,
+                        intrinsic: None,
+                        inline_executable: None,
+                        native: None,
+                        direct_call: snapshot.add(&[DirectCallTarget {
+                            function: InlinedFunctionSnapshot {
+                                function: getter,
+                                ..function(true, true)
+                            },
+                            executable: CellId::from_address(0x7000),
+                            entry: 0x7100,
+                            registers_and_locals_count: 10,
+                            registers_and_locals_and_constants_count: 12,
+                            function_fields: crate::snapshot::FunctionFrameFields::default(),
+                            environment: None,
+                            closures: false,
+                        }]),
+                    }),
+                    holds_accessor: true,
+                    ..own(PropertyCacheEntryType::GetOwnProperty, 0x100 * index, 0)
+                }
+            });
+            let entries = entries.collect();
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
+            dump(&optimized_graph(&snapshot), &test_layout())
+        };
+
+        // Shapes that share a getter share its call, and others switch between theirs.
+        for (getters, calls) in [([0x9000, 0x9000], 1), ([0x9000, 0x9100], 2)] {
+            let text = dump_getters(&getters);
+            assert_eq!(text.matches("CheckAccessorFunction").count(), calls, "{text}");
+            assert_eq!(text.matches("CallDirect @0").count(), calls, "{text}");
+            assert!(!text.contains("ProbePropertyCache"), "{text}");
+        }
+    }
+
+    #[test]
     fn inlined_legacy_arguments_use_eligibility_but_keep_closures_conservative() {
         use super::property_access::{add_caches, cache, get_by_id, own};
         use crate::snapshot::{AccessorFunctionSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType};
@@ -2076,11 +2192,11 @@ pub(crate) mod inlining {
             let entries = (0..if closures { 2 } else { 1 })
                 .map(|index| PropertyCacheEntrySnapshot {
                     accessor_function: Some(AccessorFunctionSnapshot {
-                        cached_value_offset: None,
                         function: CellId::from_address(CALLEE_FUNCTION + index * 0x100),
                         intrinsic: None,
                         inline_executable: Some(1),
                         native: None,
+                        direct_call: List::empty(),
                     }),
                     holds_accessor: true,
                     ..own(PropertyCacheEntryType::GetOwnProperty, 0x100 + index * 0x100, 0)
@@ -2251,8 +2367,7 @@ pub(crate) mod inlining {
               BranchTaggedNotEquals ([[V20]], #empty) -> [[B4]], [[B6]]
             [[B4]] <- [[B3]]:
               StoreEnvironmentBinding 2 ([[V5]], [[V16]])
-              [[V29]] = EmptyToUndefined ([[V16]])
-              Return ([[V29]])
+              Return ([[V16]])
             [[B7]] <- [[B1]] cold:
               [[V12]] = CallSlowPath GetGlobal @8 [[[FS0]]]
               Jump [[B3]]
@@ -2290,10 +2405,9 @@ pub(crate) mod inlining {
               BranchTaggedNotEquals ([[V25]], #empty) -> [[B5]], [[B10]]
             [[B5]] <- [[B4]]:
               StoreEnvironmentBinding 2 ([[V10]], [[V21]])
-              [[V34]] = EmptyToUndefined ([[V21]])
               Jump [[B8]]
             [[B8]] <- [[B5]]:
-              Return ([[V34]])
+              Return ([[V21]])
             [[B9]] <- [[B2]] cold:
               PublishFrame
               [[V17]] = CallSlowPath GetGlobal @e1:8 [[[FS2]]]
@@ -2627,7 +2741,7 @@ pub(crate) mod inlining {
             bound_arguments_start: 0,
             bound_argument_count: 1,
             native_call: None,
-            direct_call: None,
+            direct_call: List::empty(),
         };
 
         // a0.call(c0, c1), with `call` found on a prototype.
@@ -2651,7 +2765,8 @@ pub(crate) mod inlining {
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].inline_executable = None;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(forwarded(Forwarding::Call));
+        let row = snapshot.add(&[forwarded(Forwarding::Call)]);
+        snapshot[calls][0].forwarded = row;
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         // The function `call` is called on is checked, and gets the second argument.
         assert!(text.contains("CheckValue 0xfff9000000005000 (v6)"), "{text}");
@@ -2686,7 +2801,8 @@ pub(crate) mod inlining {
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].target = entry.prototype_property;
         snapshot[calls][0].inline_executable = None;
-        snapshot[calls][0].forwarded = Some(forwarded(Forwarding::Apply));
+        let row = snapshot.add(&[forwarded(Forwarding::Apply)]);
+        snapshot[calls][0].forwarded = row;
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("CheckValue 0xfff9000000005000"), "{text}");
         assert!(text.contains("Return (#10)"), "{text}");
@@ -2705,7 +2821,8 @@ pub(crate) mod inlining {
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].inline_executable = None;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(forwarded(Forwarding::Bound));
+        let row = snapshot.add(&[forwarded(Forwarding::Bound)]);
+        snapshot[calls][0].forwarded = row;
         snapshot.executables[0].feedback.bound_arguments = snapshot.add(&[value::int32(7)]);
         let graph = optimized_graph(&snapshot);
         let text = dump(&graph, &test_layout());
@@ -2726,7 +2843,8 @@ pub(crate) mod inlining {
         five.bound_arguments_start = 2;
         five.bound_argument_count = 5;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(five);
+        let row = snapshot.add(&[five]);
+        snapshot[calls][0].forwarded = row;
         snapshot.executables[0].feedback.bound_arguments = snapshot.add(&(1..=8).map(value::int32).collect::<Vec<_>>());
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("CheckValue 0xfff9000000009100"), "{text}");
@@ -2735,7 +2853,8 @@ pub(crate) mod inlining {
         // Bound arguments past the end of the table are not inlined.
         five.bound_arguments_start = 4;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(five);
+        let row = snapshot.add(&[five]);
+        snapshot[calls][0].forwarded = row;
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(!text.contains("CheckValue 0xfff9000000009100"), "{text}");
     }
@@ -2755,10 +2874,11 @@ pub(crate) mod inlining {
         let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let mut snapshot = snapshot_with_callee(&caller(), &identity, function(true, false));
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].direct_call = Some(DirectCallTarget {
+        let row = snapshot.add(&[DirectCallTarget {
             function: function(true, false),
             ..target
-        });
+        }]);
+        snapshot[calls][0].direct_call = row;
         // Inlining comes first.
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(!text.contains("CallDirect"), "{text}");
@@ -2766,7 +2886,8 @@ pub(crate) mod inlining {
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].inline_executable = None;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].direct_call = Some(target);
+        let row = snapshot.add(&[target]);
+        snapshot[calls][0].direct_call = row;
         let graph = optimized_graph(&snapshot);
         let text = dump(&graph, &test_layout());
         // NB: The callee, the `this` value (the sloppy callee reads it) and
@@ -2792,7 +2913,8 @@ pub(crate) mod inlining {
         let calls = many.executables[0].feedback.call;
         many[calls][0].inline_executable = None;
         let calls = many.executables[0].feedback.call;
-        many[calls][0].direct_call = Some(target);
+        let row = many.add(&[target]);
+        many[calls][0].direct_call = row;
         let text = dump(&optimized_graph(&many), &test_layout());
         let expected = format!(
             "CallDirect @{} storing operands of target 0 (v6, #0, #10, #10, #10, #10, #10, #10) [fs",
@@ -2802,7 +2924,7 @@ pub(crate) mod inlining {
 
         // Without a target, the call is a call of the runtime's call helper.
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].direct_call = None;
+        snapshot[calls][0].direct_call = List::empty();
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("CallSlowPath Call"), "{text}");
     }
@@ -3158,6 +3280,7 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
             typed_array: Some(TypedArraySnapshot {
                 element: TypedArrayElement::Uint16,
                 fixed_length: Some(8),
+                storage: None,
             }),
         },
     )]);
@@ -3167,6 +3290,23 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
     assert!(!text.contains("LoadTypedArrayLength"), "{text}");
     assert!(!text.contains("CheckElements"), "{text}");
     assert!(!text.contains("CheckBounds"), "{text}");
+
+    // Code that knows where the data is depends on it staying there instead.
+    let captured_bindings = snapshot.executables[0].captured_bindings;
+    snapshot[captured_bindings][0].1.typed_array.as_mut().unwrap().storage = Some((object, 0x4000));
+    let graph = optimized_graph(&snapshot);
+    assert!(
+        graph.dependencies.iter().any(|dependency| *dependency
+            == crate::code::Dependency::TypedArrayStorage {
+                array: object,
+                offset: 0x4000
+            }),
+        "the code depends on the storage"
+    );
+    let text = dump(&graph, &test_layout());
+    assert!(text.contains("TypedArrayDataAddress (#pointer:0x4000)"), "{text}");
+    assert!(!text.contains("CheckTypedArrayStorage"), "{text}");
+    assert!(!text.contains("LoadTypedArrayDataOffset"), "{text}");
 
     let captured_bindings = snapshot.executables[0].captured_bindings;
     snapshot[captured_bindings][0]

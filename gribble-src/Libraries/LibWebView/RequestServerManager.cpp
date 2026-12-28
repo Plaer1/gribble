@@ -51,6 +51,11 @@ RequestServerInstance::RequestServerInstance(BrowsingSession& session, Optional<
 
 RequestServerInstance::~RequestServerInstance() = default;
 
+bool RequestServerInstance::has_client_or_ui_client(int client_id) const
+{
+    return has_client(client_id) || (m_ui_client && m_ui_client->request_server_client_id() == client_id);
+}
+
 bool RequestServerInstance::navigation_client_matches(int client_id, Optional<u64> performance_owner, Optional<NavigationFrame> frame) const
 {
     auto client = m_navigation_clients.get(client_id);
@@ -132,9 +137,7 @@ ErrorOr<NonnullRefPtr<RequestServerInstance>> RequestServerManager::instance_for
 RefPtr<RequestServerInstance> RequestServerManager::instance_for_client(int client_id)
 {
     for (auto& instance : m_instances) {
-        if (instance->has_client(client_id))
-            return instance;
-        if (instance->m_ui_client && instance->m_ui_client->request_server_client_id() == client_id)
+        if (instance->has_client_or_ui_client(client_id))
             return instance;
     }
     return nullptr;
@@ -192,7 +195,7 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         if (auto instance = weak_instance.strong_ref())
             the().did_reject_certificate(*instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
     };
-    Application::the().configure_request_server_control_client(*control_client);
+    Application::the().configure_request_server_control_client(*control_client, instance);
 
     for (auto const& exception : instance.session()->trusted_certificates)
         (void)send_sync_to_helper<Messages::RequestServerControl::TrustCertificate>(*control_client, exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
@@ -201,60 +204,49 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
     // NB: The client that is replaced may not have heard yet that its process went away. Its host lookups end with it.
     instance.m_ui_client = nullptr;
 
-    // Only the UI client may issue browser-owned navigation leases. Unrestricted consumers still use ConnectNewClient.
-    auto browser_privacy = is_private == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
-    for (size_t attempt = 0; attempt < 8; ++attempt) {
-        auto response = send_sync_to_helper<Messages::RequestServerControl::ConnectBrowserClient>(instance.control_client(), browser_privacy);
-        if (!response || response->client_id() < 0)
-            return Error::from_string_literal("Failed to connect browser RequestClient to RequestServer");
+    auto connection = TRY(connect_new_client(instance, *instance.session(), RequestServer::SiteBinding::Unrestricted, {}, {}, true));
+    instance.m_ui_client = TRY(connection.end.connect<Requests::RequestClient>(connection.client_id));
 
-        auto client_id = response->client_id();
-        if (Application::the().session_for_request_server_client(client_id))
-            continue;
-
-        auto transport = TRY(response->take_handle().create_transport());
-        Application::the().did_connect_request_server_client(client_id, *instance.session(), RequestServer::SiteBinding::Unrestricted);
-        instance.m_ui_client = make_ref_counted<Requests::RequestClient>(move(transport), client_id);
-        return {};
-    }
-    return Error::from_string_literal("RequestServer keeps handing out browser client IDs that are in use");
+    return {};
 }
 
-ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding, Optional<Utf16String> const& top_level_site)
+static int allocate_client_id()
+{
+    for (;;) {
+        auto client_id = static_cast<int>(get_random<u32>() & NumericLimits<int>::max());
+        if (client_id != 0 && !Application::the().session_for_request_server_client(client_id))
+            return client_id;
+    }
+}
+
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding, Optional<Utf16String> const& top_level_site, Vector<RequestServer::SiteGrant> const& sites, bool is_browser)
 {
     auto is_private = session.is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
 
-    // Random client IDs can collide across RequestServers. The UI identifies clients by ID alone, so retry collisions.
-    for (size_t attempt = 0; attempt < 8; ++attempt) {
-        auto response = send_sync_to_helper<Messages::RequestServerControl::ConnectNewClient>(instance.control_client(), is_private, site_binding);
-        if (!response || response->client_id() < 0)
-            return Error::from_string_literal("Failed to connect to RequestServer");
+    auto channel = TRY((IPC::create_channel<RequestServerEndpoint, RequestClientEndpoint>()));
+    auto client_id = allocate_client_id();
+    instance.control_client().async_connect_new_client(client_id, channel.first, is_private, site_binding, sites, is_browser, expect_helper_to_reply(instance.control_client()));
 
-        auto client_id = response->client_id();
-        if (Application::the().session_for_request_server_client(client_id))
-            continue;
-
-        Application::the().did_connect_request_server_client(client_id, session, site_binding);
-        if (site_binding != RequestServer::SiteBinding::Unrestricted) {
-            instance.m_client_ids.set(client_id);
-            if (uses_site_request_servers() && !instance.site().has_value() && top_level_site.has_value())
-                instance.m_fallback_client_sites.set(client_id, *top_level_site);
-            instance.m_idle_timer = nullptr;
-        }
-        return RequestServerClientConnection { .handle = response->take_handle(), .client_id = client_id };
+    Application::the().did_connect_request_server_client(client_id, session, site_binding);
+    if (site_binding != RequestServer::SiteBinding::Unrestricted) {
+        instance.m_client_ids.set(client_id);
+        if (uses_site_request_servers() && !instance.site().has_value() && top_level_site.has_value())
+            instance.m_fallback_client_sites.set(client_id, *top_level_site);
+        instance.m_idle_timer = nullptr;
     }
-    return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
+    return RequestServerClientConnection { .end = move(channel.second), .client_id = client_id };
 }
 
 ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner, Optional<NavigationFrame> frame)
 {
     auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
     auto top_level_site = sites.map([](auto const& sites) { return sites.top_level_site; });
-    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound, top_level_site));
     // NB: The UI process builds the network isolation keys and same-site contexts of its navigation requests itself, so
     //     its navigation clients get every grant.
-    if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site, true, true))
-        return Error::from_string_literal("Failed to bind a navigation client to its sites");
+    Vector<RequestServer::SiteGrant> grants;
+    if (sites.has_value())
+        grants.append({ .top_level_site = sites->top_level_site, .frame_site = sites->frame_site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true });
+    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound, top_level_site, grants));
     instance->m_navigation_clients.set(connection.client_id, { move(top_level_site), performance_owner, frame });
     return connection;
 }
@@ -271,12 +263,8 @@ void RequestServerManager::retire_without_delay_once_disconnected(int client_id)
 
 void RequestServerManager::client_disconnected(RequestServerInstance& instance, int client_id)
 {
-    // A server may report an ID that collided globally and was deliberately never registered to this instance.
-    // Ignore it rather than allowing a rejected connection to erase another instance's browser-side mapping.
-    bool is_current_ui_client = instance.m_ui_client && instance.m_ui_client->request_server_client_id() == client_id;
-    if (!instance.m_client_ids.contains(client_id) && !is_current_ui_client)
+    if (!instance.has_client_or_ui_client(client_id))
         return;
-
     Application::the().did_disconnect_request_server_client(client_id);
     instance.m_client_ids.remove(client_id);
     instance.m_fallback_client_sites.remove(client_id);

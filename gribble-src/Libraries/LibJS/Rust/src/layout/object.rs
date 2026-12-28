@@ -28,6 +28,8 @@ pub mod object_flag {
     pub const HAS_UNIMPLEMENTED_PROPERTIES: u16 = 1 << 12;
     pub const IS_HTMLDDA: u16 = 1 << 13;
     pub const IS_GLOBAL_OBJECT_ACCESSOR: u16 = 1 << 14;
+    /// The object has other properties than those of its shape, so nothing may cache that the shape lacks one.
+    pub const HAS_PROPERTIES_BEYOND_SHAPE: u16 = 1 << 15;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,15 +89,6 @@ const _: () = {
 const _: () = assert!(size_of::<Object>() == 32);
 const _: () = assert!(core::mem::offset_of!(Object, inline_named_storage) == size_of::<Object>());
 
-/// Mirrors the Variant<Auto, Detached, size_t> the interpreter reads: the length first, then the alternative's index.
-#[repr(C)]
-pub struct ByteLengthSlot {
-    pub length: Cell<usize>,
-    pub alternative_index: Cell<u8>,
-}
-
-pub const BYTE_LENGTH_LENGTH_INDEX: u8 = 2;
-
 /// Mirrors JS::TypedArrayBase::Kind, in the order of JS_ENUMERATE_TYPED_ARRAYS.
 pub mod typed_array_kind {
     pub const UINT8: u8 = 0;
@@ -118,8 +111,14 @@ pub const TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID: usize = usize::MAX;
 /// code reads it alike in both.
 #[repr(C)]
 pub struct ViewWindow {
-    /// The length of a typed array, in elements, or the byte length of a DataView.
-    pub length: ByteLengthSlot,
+    /// The length of a typed array, in elements, or the byte length of a DataView, if it has one: otherwise it is auto
+    /// or detached, as `length_alternative` says (see `ByteLength::into_parts()`), and this is zero.
+    pub length: Cell<usize>,
+    /// How far int32 indices reach into the view through `cached_data_offset`, which is what the interpreter and
+    /// compiled code check them against, as unsigned: the length, or 2^31 if that is less, which no int32 index
+    /// reaches. Zero while there is no cached offset.
+    pub indexable_length: Cell<u32>,
+    pub length_alternative: Cell<u8>,
     pub byte_offset: Cell<usize>,
     /// The offset of the view's data in the cage, while its buffer can say where that is (see
     /// `ArrayBuffer::cacheable_view_data_offset()`), and `TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID` otherwise.

@@ -138,6 +138,7 @@ struct WebView::WindowRequest {
     u64 window_key;
     bool pinned;
     Vector<URL::URL> urls;
+    bool allow_scripts_to_close;
     String extension_name;
     Optional<bool> focused;
     Optional<WebView::WindowState> state;
@@ -147,6 +148,7 @@ struct WebView::WindowRequest {
     Optional<i32> width;
     Optional<i32> height;
     bool draw_attention;
+    Optional<String> title_preface;
     bool is_private;
 }
 
@@ -337,7 +339,6 @@ struct Hub::ExtensionInstallPrompt {
 // What the user is asked before an extension gets optional permissions that it requested, all of it plain text that the
 // Hub words and the UI lays out. See LibWebView/ExtensionRegistry.h.
 struct Hub::ExtensionPermissionPrompt {
-    u64 request_id;
     String title;
     String intro;
     Vector<Hub::ExtensionPermissionGroup> groups;
@@ -426,6 +427,7 @@ struct WebView::ContextMenuRequest {
     WebView::ContextMenuKind kind;
     Gfx::IntPoint widget_position;
     bool is_editable;
+    bool has_selection;
     Optional<String> selected_text;
     Optional<WebView::DictionaryLookup> dictionary_lookup;
     Gfx::IntPoint dictionary_lookup_position;
@@ -440,6 +442,8 @@ struct WebView::ContextMenuRequest {
     Optional<Web::MediaContextMenu> media;
     Optional<String> image_mime_type;
     u32 upscaling_mask;
+    Optional<String> overriding_extension;
+    bool hide_default_items;
     Vector<WebView::ExtensionMenu> extension_menus;
 }
 
@@ -465,6 +469,7 @@ struct Hub::TranslationTarget {
 struct Hub::ViewState {
     URL::URL url;
     URL::URL displayed_url;
+    Optional<URL::URL> deferred_first_load;
     Utf16String title;
     String handle;
     bool is_loading;
@@ -536,15 +541,13 @@ endpoint HubClient
     extension_popup_close(u64 view_id) =|
     extension_install_prompt(Hub::ExtensionInstallPrompt prompt) => async (bool accepted)
     extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt) => async (bool accepted)
-    extension_permission_prompt_close(u64 request_id) =|
     extension_notice(String title, String text) =|
     choose_extension_to_install() =|
     notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) =|
     notification_close(u64 id) =|
     media_session_update(Optional<Web::MediaSession::MediaSessionState> state) =|
     geolocation_start() =|
-    geolocation_request_position(u64 id) => async (Hub::GeolocationResult result)
-    geolocation_cancel_position_request(u64 id) =|
+    geolocation_request_position() => async (Hub::GeolocationResult result)
     geolocation_start_watching(u64 id) =|
     geolocation_stop_watching(u64 id) =|
     translator_detect_language(Web::TranslationLanguageSample sample) => async (Optional<String> language)
@@ -594,6 +597,7 @@ endpoint HubClient
     app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) =|
     // A request of extensions for the UI's tabs and windows. See LibWebView/ExtensionTabs.h.
     window_request(WebView::WindowRequest request) => async (Optional<String> error, Optional<u64> window_key)
+    extension_idle_time() => async (u64 seconds)
     extension_history_search(WebView::ExtensionHistorySearch search) => async (Vector<WebView::ExtensionHistoryPage> pages)
     extension_bookmarks_read() => async (String items_json)
     extension_read_closed_tabs() => async (String closed_tabs_json)
@@ -614,6 +618,7 @@ endpoint HubClient
     view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id, Optional<Gfx::IntRect> bounds) =|
     view_pairing_page_ready(u64 view_id, u64 request_id, String response_json) =|
     view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) =|
+    view_refresh_extension_menu(u64 view_id, u64 request_id, WebView::ExtensionMenu menu) =|
     view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) =|
     view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) =|
     view_visited_page(u64 view_id, URL::URL url, Optional<String> title, WebView::HistoryVisitTransition transition) =|
@@ -658,7 +663,8 @@ endpoint HubClient
     view_activate_tab(u64 view_id) =|
     view_activate_tab_and_window(u64 view_id) =|
     view_close(u64 view_id) =|
-    view_discard(u64 view_id) =|
+    view_set_tab_successor(u64 view_id, Optional<u64> successor_id) =|
+    view_discard(u64 view_id, u64 generation) =|
     view_link_hover(u64 view_id, URL::URL url) =|
     view_link_unhover(u64 view_id) =|
     view_title_change(u64 view_id, Utf16String title) =|
@@ -673,17 +679,18 @@ endpoint HubClient
     view_site_customizations_result(u64 view_id, WebView::Customization::SiteHotlistPage page) =|
     view_site_customizations_activity_changed(u64 view_id, u64 revision, URL::URL current_url, u32 executed_script_count, u32 active_style_count, bool complete) =|
     view_content_blocking_change(u64 view_id, WebView::ContentBlockingSnapshot snapshot) =|
-    view_request_alert(u64 view_id, Utf16String message) => async ()
-    view_request_confirm(u64 view_id, Utf16String message) => async (bool accepted)
-    view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value) => async (Optional<Utf16String> response)
+    view_request_alert(u64 view_id, URL::Origin origin, Utf16String message) => async ()
+    view_request_confirm(u64 view_id, URL::Origin origin, Utf16String message) => async (bool accepted)
+    view_request_prompt(u64 view_id, URL::Origin origin, Utf16String message, Utf16String default_value) => async (Optional<Utf16String> response)
     view_request_set_prompt_text(u64 view_id, Utf16String message) =|
     // The server at the URL challenges a navigation in the view for a username and a password.
     // navigates_top_level_traversable: whether the navigation replaces the page that the view shows.
-    view_request_authentication(u64 view_id, u64 request_id, URL::URL url, bool navigates_top_level_traversable) => async (Optional<Utf16String> username, Utf16String password)
-    view_cancel_authentication_request(u64 view_id, u64 request_id) =|
+    view_request_authentication(u64 view_id, URL::URL url, bool navigates_top_level_traversable) => async (Optional<Utf16String> username, Utf16String password)
     // A navigation that asks the user to sign in covers the page that the view shows until its document is there.
     view_page_cover_change(u64 view_id, bool is_covered) =|
     view_before_browser_initiated_navigation(u64 view_id) =|
+    // The user pressed a key or mouse button that goes back or forward, and the page let it.
+    view_history_traversal_from_input(u64 view_id, u64 input_id) =|
     view_request_accept_dialog(u64 view_id) =|
     view_request_dismiss_dialog(u64 view_id) =|
     view_request_website_issue_report(u64 view_id) =|
@@ -699,20 +706,18 @@ endpoint HubClient
     view_fullscreen_window(u64 view_id) =|
     view_exit_fullscreen_window(u64 view_id) =|
     view_pointer_lock_change(u64 view_id, bool locked, String host) =|
-    view_request_color_picker(u64 view_id, Color current_color) =|
-    view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) =|
+    view_request_color_picker(u64 view_id, u64 picker_id, Color current_color) =|
+    view_withdraw_color_picker(u64 view_id) =|
     // Asks the user of the tab to choose a monitor or a window of a kind that the options offer, in the browser's own
     // picker. The tab may embed the document whose origin the Hub supplies.
-    view_request_display_capture_choice(u64 view_id, u64 choice_id, ScreenCapture::SelectionOptions options, URL::Origin origin_of_asking_document) => async (Optional<WebView::DisplayCaptureChoice> choice)
-    view_withdraw_display_capture_choice(u64 view_id, u64 choice_id) =|
+    view_request_display_capture_choice(u64 view_id, ScreenCapture::SelectionOptions options, URL::Origin origin_of_asking_document) => async (Optional<WebView::DisplayCaptureChoice> choice)
     view_request_paste_confirmation(u64 view_id) => async (bool answer)
-    view_cancel_paste_confirmation(u64 view_id) =|
     view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) =|
     view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) => async (Vector<Web::HTML::SelectedFile> selected_files)
     view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) =|
-    view_close_select_dropdown(u64 view_id) =|
-    // Updates of the items of an open menu have the same request ID.
-    view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) => async (Optional<u32> selected_item_id)
+    view_request_select_dropdown(u64 view_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) => async (Optional<u32> selected_item_id)
+    // New items for the menu that is open, if there still is one.
+    view_update_select_dropdown(u64 view_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) =|
     view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control) =|
     view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count) =|
     view_page_background_color_change(u64 view_id, Gfx::Color color) =|

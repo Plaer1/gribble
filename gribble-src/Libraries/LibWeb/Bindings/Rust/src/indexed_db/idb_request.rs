@@ -16,7 +16,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, Realm, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, GcRefCell, GcWeak, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::conversions::ToJs;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
@@ -69,21 +69,20 @@ pub(crate) struct IDBRequest {
     done: Cell<bool>,
 
     // A request has a result and an error
-    result: Cell<StoredValue>,
+    result: RecordedCell<StoredValue>,
     error: GcRefCell<Option<AnyDOMException>>,
 
     // A request has a source object.
-    source: Cell<IDBRequestSource>,
-    realm: Gc<Realm>,
+    source: RecordedCell<IDBRequestSource>,
 
     // A request has a transaction which is initially null.
-    transaction: Cell<Option<Ref<IDBTransaction>>>,
+    transaction: RecordedCell<Option<Ref<IDBTransaction>>>,
 
     // AD-HOC: Set to true to prevent queued operations and result events from executing.
     aborted: Cell<bool>,
 
     // NB: The cursor whose iteration this request reports, which takes on what it found when the success event fires.
-    iterated_cursor: Cell<Option<AnyIDBCursor>>,
+    iterated_cursor: RecordedCell<Option<AnyIDBCursor>>,
 }
 
 impl Wrappable for IDBRequest {
@@ -103,23 +102,22 @@ impl GetTheParent for IDBRequest {
 }
 
 impl IDBRequest {
-    pub(crate) fn new(realm: Gc<Realm>, source: IDBRequestSource) -> Self {
+    pub(crate) fn new(source: IDBRequestSource) -> Self {
         Self {
             event_target: CppEventTarget::new(),
             processed: Cell::new(false),
             done: Cell::new(false),
-            result: Cell::new(StoredValue::UNDEFINED),
+            result: RecordedCell::new(StoredValue::UNDEFINED),
             error: GcRefCell::new(None),
-            source: Cell::new(source),
-            realm,
-            transaction: Cell::new(None),
+            source: RecordedCell::new(source),
+            transaction: RecordedCell::new(None),
             aborted: Cell::new(false),
-            iterated_cursor: Cell::new(None),
+            iterated_cursor: RecordedCell::new(None),
         }
     }
 
-    pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, source: IDBRequestSource) -> Ref<IDBRequest> {
-        let request = allocate(vm, |_| IDBRequest::new(realm, source));
+    pub(crate) fn create(vm: &Vm, source: IDBRequestSource) -> Ref<IDBRequest> {
+        let request = allocate(vm, |_| IDBRequest::new(source));
         request.event_target.set_owner(request);
         request
     }
@@ -138,10 +136,6 @@ impl IDBRequest {
 
     pub(crate) fn transaction_object(&self) -> Option<Ref<IDBTransaction>> {
         self.transaction.get()
-    }
-
-    pub(crate) fn realm(&self) -> Gc<Realm> {
-        self.realm
     }
 
     pub(crate) fn set_done(&self, done: bool) {

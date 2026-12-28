@@ -12,9 +12,9 @@
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/WebDriver/Actions.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebDriver/BiDi/BrowsingContext.h>
-#include <LibWeb/WebDriver/BiDi/Input.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/PageClient.h>
@@ -79,12 +79,12 @@ static Web::WebDriver::Response create_a_new_top_level_traversable(Web::HTML::Na
         return no_such_frame();
 
     auto& active_window = *local_navigable->active_window();
-    Web::HTML::TemporaryExecutionContext execution_context { active_window.document()->relevant_settings_object() };
-    auto opened_window = active_window.window_open_steps_internal(u"about:blank"sv, u""sv, u"noopener"sv);
-    if (opened_window.is_error() || !opened_window.value().navigable)
+    Web::HTML::TemporaryExecutionContext execution_context { active_window.associated_document().relevant_settings_object() };
+    auto opened_navigable = Web::HTML::Window::open_window("about:blank"_utf16, {}, "noopener"_utf16);
+    if (!opened_navigable)
         return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnsupportedOperation, "Unable to create a top-level traversable"sv);
 
-    auto traversable = opened_window.value().navigable->traversable_navigable();
+    auto traversable = opened_navigable->traversable_navigable();
     auto const* local_traversable = as_if<Web::HTML::LocalTraversableNavigable>(*traversable);
     if (!local_traversable)
         return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnsupportedOperation, "Unable to create a top-level traversable"sv);
@@ -116,7 +116,7 @@ void run_webdriver_bidi_command(PageClient& page_client, Web::HTML::CrossProcess
         return Web::WebDriver::BiDi::capture_screenshot(*navigable, params, *screenshot_request_id, move(on_complete));
     }
     if (method == "input.performActions"sv)
-        return Web::WebDriver::BiDi::perform_actions(*navigable, params, move(on_complete));
+        return Web::WebDriver::BiDi::perform_actions(*navigable, params_value, move(on_complete));
     if (method == "input.releaseActions"sv)
         return Web::WebDriver::BiDi::release_actions(*navigable, move(on_complete));
     if (method == "browsingContext.create"sv)

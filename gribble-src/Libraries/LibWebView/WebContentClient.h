@@ -26,6 +26,7 @@
 #include <LibGfx/Point.h>
 #include <LibGfx/SharedImage.h>
 #include <LibHTTP/Header.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibIPC/File.h>
 #include <LibIPC/Transport.h>
@@ -80,6 +81,14 @@
 #include <LibWebView/WebDriverBiDiNetworkEvents.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentServerEndpoint.h>
+
+class AudioServerEndpoint;
+class CameraServerEndpoint;
+class ImageDecoderServerEndpoint;
+class MediaServerEndpoint;
+class ScreenCaptureServerEndpoint;
+class WebRTCClientServerEndpoint;
+class WebWorkerClientEndpoint;
 
 namespace WebView {
 
@@ -303,6 +312,7 @@ public:
     virtual void did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) override;
     virtual Messages::WebContentClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;
     virtual Messages::WebContentClient::DidRequestBrowserNavigationResponse did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint) override;
+    virtual Messages::WebContentClient::DidRequestBlobUrlEntryOriginResponse did_request_blob_url_entry_origin(Utf16String url) override;
 
     WebContentClient(NonnullOwnPtr<IPC::Transport>, BrowsingSession&, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
     ~WebContentClient();
@@ -334,8 +344,9 @@ public:
     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
     RequestServerSiteBindings const& request_server_site_bindings() const { return m_request_server_site_bindings; }
     void remove_blob_url_entries();
+    bool hosts_the_top_level_document_created_at(Utf16String const& url);
 
-    void connect_test_endpoint(NonnullOwnPtr<IPC::Transport>);
+    ErrorOr<void> connect_test_endpoint();
     // Null outside test mode: the test endpoint is only connected when the UI process runs tests.
     WebContentTestClient* test_connection() { return m_test_connection; }
 
@@ -368,6 +379,8 @@ public:
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
     // A tab that a page of this process belongs to was shown or hidden.
     void did_change_visibility_of_a_tab();
+    // Something the user may notice, or that other processes may wait for, started or stopped in this process.
+    void did_change_activity();
     enum class HTTPCookieAccess : u8 {
         Allowed,
         // A WebDriver cookie command runs, but for another document, which the renderer may not have heard of yet.
@@ -386,7 +399,7 @@ public:
     void did_host_document_of_site(Utf16String site);
 
     // Connects a client to the ImageDecoder of this process, for its main thread or for a worker on a thread of it.
-    Optional<IPC::TransportHandle> connect_new_image_decoder_client(Optional<u64>& client_generation);
+    void connect_new_image_decoder_client(IPC::ChannelEnd<ImageDecoderServerEndpoint> client, Optional<u64>& client_generation);
 
     // A process that has hosted local file content may read local files. Site isolation gives such content processes
     // of its own, which host nothing else.
@@ -417,13 +430,18 @@ public:
     // other origins. The user may let the tabs of all origins of a site share processes, which then go by site.
     void note_hosted_document(CanonicalDocument const&);
     bool has_hosted_only_tabs_like(CanonicalDocument const&) const;
-    bool has_hosted_only_tabs_unlike(CanonicalDocument const&) const;
+    // Whether it has hosted a document already, other than tabs like this one and about:blank documents.
+    bool has_hosted_documents_unlike(CanonicalDocument const&) const;
     void register_embedded_page(Web::PageId page_id, CanonicalTraversable&);
     void unregister_embedded_page(Web::PageId page_id);
     Optional<Web::PageId> page_id_for_traversable(CanonicalTraversable const&) const;
     bool holds_part_of_a_tab_in_the_group_of(CanonicalTraversable const&);
     void release_unneeded_representing_pages();
     bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&);
+
+    // Whether the process may have the blob URL entries of `origin`, which decides every use of an entry it names.
+    bool may_have_blob_url_entries_of(URL::Origin const&);
+    void rebind_named_blob_url_entry(URL::URL&);
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id);
 
     WebContentPage* page(Web::PageId page_id) const;
@@ -520,12 +538,14 @@ private:
     virtual Messages::WebContentClient::DidRequestNamedCookieResponse did_request_named_cookie(URL::URL, String) override;
     virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
     virtual void did_request_open_extension_popup_for_testing(Web::PageId, String extension_id, IPC::Reply<String>) override;
+    virtual Messages::WebContentClient::DidRequestExtensionFrameInfoResponse did_request_extension_frame_info(Web::PageId, Web::HTML::CrossProcessId) override;
     virtual Messages::WebContentClient::DidRequestExtensionPopupStateForTestingResponse did_request_extension_popup_state_for_testing(Web::PageId) override;
     virtual void did_request_extension_popup_state_change_for_testing(Web::PageId, String state, IPC::Reply<String>) override;
     virtual void did_request_extension_change_for_testing(Web::PageId, String action, String argument, IPC::Reply<String>) override;
     virtual Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvailableResponse did_request_is_user_verifying_platform_authenticator_available(Web::PageId) override;
     virtual Messages::WebContentClient::DidRequestVirtualAuthenticatorCommandForTestingResponse did_request_virtual_authenticator_command_for_testing(Web::PageId, String command, String parameters) override;
     virtual Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Web::PageId page_id, Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::Source) override;
+    virtual void did_cancel_screenshot(Compositing::ScreenshotRequestId) override;
     virtual void did_close_browsing_context(Web::PageId page_id) override;
     virtual Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
     virtual Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
@@ -559,15 +579,15 @@ private:
     virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
     virtual Messages::WebContentClient::DidRequestIdentityResponse did_request_identity(Web::PageId page_id, URL::URL top_level_url) override;
-    virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
+    virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
     virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
-    virtual void request_media_server_connection(IPC::Reply<Optional<IPC::TransportHandle>> reply) override;
-    virtual Messages::WebContentClient::RequestAudioServerConnectionResponse request_audio_server_connection() override;
-    virtual Messages::WebContentClient::RequestCameraServerConnectionResponse request_camera_server_connection() override;
-    virtual Messages::WebContentClient::RequestScreenCaptureServerConnectionResponse request_screen_capture_server_connection() override;
-    virtual Messages::WebContentClient::RequestWebrtcClientConnectionResponse request_webrtc_client_connection() override;
-    virtual Messages::WebContentClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
+    virtual void request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client) override;
+    virtual void request_audio_server_connection(IPC::ChannelEnd<AudioServerEndpoint> client) override;
+    virtual void request_camera_server_connection(IPC::ChannelEnd<CameraServerEndpoint> client) override;
+    virtual void request_screen_capture_server_connection(IPC::ChannelEnd<ScreenCaptureServerEndpoint> client) override;
+    virtual void request_webrtc_client_connection(IPC::ChannelEnd<WebRTCClientServerEndpoint> client) override;
+    virtual void request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client) override;
     virtual void did_release_image_decoder() override;
     virtual void request_video_presentation_channel() override;
     virtual void gamepad_play_effect(Web::Gamepad::GamepadHandle handle, Web::Gamepad::GamepadEffect effect) override;
@@ -664,7 +684,7 @@ private:
 
     ChildIdentity m_child_identity;
 
-    ErrorOr<IPC::TransportHandle> connect_audio_server_client();
+    ErrorOr<void> connect_audio_server_client(IPC::ChannelEnd<AudioServerEndpoint> client);
     ErrorOr<void> ensure_audio_server_controller();
     ErrorOr<void> initialize_audio_server_controller();
     ErrorOr<void> tell_audio_server_of_capture_permission();
@@ -684,7 +704,7 @@ private:
     Vector<Web::PageId> capture_stream_labels(CaptureDevice) const;
     void update_capture_indicators(CaptureDevice);
 
-    ErrorOr<IPC::TransportHandle> connect_camera_server_client();
+    ErrorOr<void> connect_camera_server_client(IPC::ChannelEnd<CameraServerEndpoint> client);
     ErrorOr<void> ensure_camera_server_controller();
     ErrorOr<void> tell_camera_server_of_capture_permission();
     bool page_permits_camera_capture(WebContentPage const&) const;
@@ -697,7 +717,6 @@ private:
     // The controller connections to the MediaServer and AudioServer spawned for this process, from its first media use
     // until it exits. The AudioServer mixes for this process alone, so a compromised one hears only its own site.
     RefPtr<MediaClient::MediaServerControllerClient> m_media_server_client;
-    Optional<int> m_media_server_client_id;
     RefPtr<AudioServerControlClient> m_audio_server_client;
     u64 m_audio_tab_id { 0 };
     // The pages the user let capture audio, and whether an open page is one of them; the AudioServer is told of the latter,
@@ -732,6 +751,11 @@ private:
     bool all_tabs_are_hidden() const;
     void release_memory_of_hidden_tabs();
     RefPtr<Core::Timer> m_release_memory_of_hidden_tabs_timer;
+
+    bool may_run_in_background() const;
+    void run_in_background_if_possible();
+    RefPtr<Core::Timer> m_run_in_background_timer;
+    bool m_runs_in_background { false };
 
     // When this process last got a WebRTCClient, so that it can't make us spawn them in a loop.
     Vector<MonotonicTime> m_webrtc_client_launch_times;

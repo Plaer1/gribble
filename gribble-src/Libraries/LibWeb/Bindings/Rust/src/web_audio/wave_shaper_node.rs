@@ -11,12 +11,12 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Trace, Value};
+use libjs_rust::api::{Gc, RecordedCell, Trace, Value};
 use libjs_rust::api::{TypedArrayBase, TypedArrayKind, create_typed_array};
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::rendering::audio_data::WaveShaperCurve;
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, SetWaveShaperParameters};
-use libweb_rust::web_audio::rendering::render_nodes::create_wave_shaper_render_node;
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::rendering::audio_data::WaveShaperCurve;
+use libweb_webaudio::rendering::node_message::{NodeMessage, SetWaveShaperParameters};
+use libweb_webaudio::rendering::render_nodes::create_wave_shaper_render_node;
 
 use super::audio_array::{copy_float32_array, float32_array_length, overwrite_float32_array};
 use super::audio_node::{
@@ -24,20 +24,21 @@ use super::audio_node::{
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredValue;
 use crate::bindings::{Exception, WebIdlResult};
 
-pub(crate) use libweb_rust::web_audio::rendering::node_message::OverSampleType;
+pub(crate) use libweb_webaudio::rendering::node_message::OverSampleType;
 
 // https://webaudio.github.io/web-audio-api/#WaveShaperNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WaveShaperNode {
     node: AudioNode,
 
     // https://webaudio.github.io/web-audio-api/#dom-waveshapernode-curve
-    curve: Cell<StoredValue>,
+    curve: RecordedCell<StoredValue>,
 
     // When this attribute is set, an internal copy of the curve is created by the WaveShaperNode.
     #[gc(untraced)]
@@ -51,11 +52,7 @@ pub(crate) struct WaveShaperNode {
     oversample: Cell<OverSampleType>,
 }
 
-impl Inherits<AudioNode> for WaveShaperNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(WaveShaperNode, AudioNode, node);
 
 impl Wrappable for WaveShaperNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -91,7 +88,7 @@ impl WaveShaperNode {
         // initialize the AudioNode this, with context and options as arguments.
         let node = allocate(cx.vm(), |defer_gc| Self {
             node: AudioNode::new(defer_gc, context, 2),
-            curve: Cell::new(StoredValue::NULL),
+            curve: RecordedCell::new(StoredValue::NULL),
             curve_copy: RefCell::new(None),
             curve_set: Cell::new(false),
             oversample: Cell::new(OverSampleType::None),

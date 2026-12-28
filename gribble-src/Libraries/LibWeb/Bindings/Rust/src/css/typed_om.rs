@@ -81,11 +81,13 @@ pub(crate) fn calculated_style_value(
 /// The value of the property for a CSSKeywordValue, if the keyword matches the grammar of the property.
 pub(crate) fn keyword_style_value_for_property(
     property_id: u16,
+    property_name: &Utf16String,
     value: &Utf16String,
     perform_type_check: PerformTypeCheck,
 ) -> Option<RetainedStyleValue> {
     typed_om::keyword_style_value(
         property_id,
+        property_name,
         value,
         perform_type_check == PerformTypeCheck::Yes,
         typed_om::property_is_list_valued(property_id),
@@ -96,8 +98,14 @@ pub(crate) fn style_value_list(values: Vec<RetainedStyleValue>) -> RetainedStyle
     typed_om::style_value_list(values, false)
 }
 
-pub(crate) fn comma_separated_style_value_list(values: Vec<RetainedStyleValue>) -> RetainedStyleValue {
-    typed_om::style_value_list(values, true)
+pub(crate) fn comma_separated_style_value_list(values: Vec<RetainedStyleValue>) -> WebIdlResult<RetainedStyleValue> {
+    // https://drafts.csswg.org/css-values-4/#value-defs
+    // All CSS properties also accept the CSS-wide keyword values as the sole component of their property value.
+    // NB: set() handles a single CSS-wide keyword without building a list. append() always takes list items.
+    if values.iter().any(RetainedStyleValue::is_css_wide_keyword) {
+        return Err(Exception::type_error("A CSS-wide keyword cannot be a list item"));
+    }
+    Ok(typed_om::style_value_list(values, true))
 }
 
 // https://drafts.css-houdini.org/css-typed-om-1/#parse-a-cssstylevalue
@@ -118,7 +126,7 @@ pub(crate) fn parse_values(
     // 3. Attempt to parse cssText according to property’s grammar.
     //    If this fails, throw a TypeError.
     //    Otherwise, let whole value be the parsed result.
-    let Some(whole_value) = typed_om::parse_value_for_property(property_id, &css_text) else {
+    let Some(whole_value) = typed_om::parse_declaration_value(property_id, &property, &css_text, false) else {
         return Err(Exception::TypeError(Utf16String::from_utf8(&format!(
             "Failed to parse '{}' as a value for '{}' property",
             to_rust_string(&css_text),
@@ -132,7 +140,9 @@ pub(crate) fn parse_values(
     // 5. For each value in values, replace it with the result of reifying value for property.
     let reified_values = MarkedVec::new(vm);
     for value in &values {
-        reified_values.push(reify(vm, value, &name));
+        // NB: The shorthand spelling can affect how its value parses when set again.
+        let name = if value.is_shorthand() { &property } else { &name };
+        reified_values.push(reify(vm, value, name));
     }
 
     // 6. If parseMultiple is false, return values[0]. Otherwise, return values.

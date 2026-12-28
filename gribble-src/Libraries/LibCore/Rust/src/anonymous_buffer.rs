@@ -19,6 +19,12 @@ pub type SharedMemoryHandle = std::os::fd::OwnedFd;
 #[cfg(windows)]
 pub type SharedMemoryHandle = std::os::windows::io::OwnedHandle;
 
+// The handle as C++ names it.
+#[cfg(unix)]
+pub type RawSharedMemoryHandle = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type RawSharedMemoryHandle = std::os::windows::io::RawHandle;
+
 // Shared memory as its size and a handle to it, or nothing for a buffer that holds nothing. The size of a buffer that
 // another process sent is that process's claim until the buffer is mapped.
 #[derive(Debug)]
@@ -52,6 +58,26 @@ impl AnonymousBuffer {
         Self { shared_memory: None }
     }
 
+    // As share(), for memory that C++ lends.
+    // The handle must be open.
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn share_lent(handle: RawSharedMemoryHandle, size: u64) -> Self {
+        #[cfg(unix)]
+        // SAFETY: The caller lends the handle.
+        let handle = unsafe { std::os::fd::BorrowedFd::borrow_raw(handle) };
+        #[cfg(windows)]
+        // SAFETY: The caller lends the handle.
+        let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+        Self {
+            shared_memory: handle.try_clone_to_owned().ok().map(|handle| (size, handle)),
+        }
+    }
+
+    // Another buffer over the same memory, or one that holds nothing if the memory can no longer be shared.
+    pub fn share(&self) -> Self {
+        duplicate_anonymous_buffer(self).unwrap_or_else(|_| Self::empty())
+    }
+
     // The new memory holds zeros.
     pub fn create(size: usize) -> io::Result<Self> {
         Ok(Self {
@@ -59,7 +85,15 @@ impl AnonymousBuffer {
         })
     }
 
-    // Memory with these bytes that no process with a handle to it can change, except on Windows.
+    // Memory with a copy of the bytes, which C++ can map.
+    pub fn create_with_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let buffer = Self::create(bytes.len())?;
+        let copied = buffer.map_read_write()?.copy_from(0, bytes);
+        copied.expect("the mapping has room for the bytes");
+        Ok(buffer)
+    }
+
+    // Memory with these bytes that no process with a handle to it can change.
     pub fn create_immutable(bytes: &[u8]) -> io::Result<Self> {
         Ok(Self {
             shared_memory: Some((bytes.len() as u64, platform::create_immutable_shared_memory(bytes)?)),
@@ -180,6 +214,14 @@ impl Deref for WritableSharedMemoryMapping {
     fn deref(&self) -> &SharedMemoryMapping {
         &self.0
     }
+}
+
+// Hands the handle over to C++.
+pub fn into_raw_shared_memory_handle(handle: SharedMemoryHandle) -> RawSharedMemoryHandle {
+    #[cfg(unix)]
+    return std::os::fd::IntoRawFd::into_raw_fd(handle);
+    #[cfg(windows)]
+    return std::os::windows::io::IntoRawHandle::into_raw_handle(handle);
 }
 
 pub fn duplicate_anonymous_buffer(buffer: &AnonymousBuffer) -> io::Result<AnonymousBuffer> {
@@ -346,7 +388,11 @@ mod platform {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::NonNull;
 
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Foundation::{DuplicateHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
         PrefetchVirtualMemory, UnmapViewOfFile, WIN32_MEMORY_RANGE_ENTRY,
@@ -356,14 +402,20 @@ mod platform {
     use super::Access;
 
     pub fn create_shared_memory(size: usize) -> io::Result<OwnedHandle> {
+        // SAFETY: The section gets no security attributes.
+        unsafe { create_section(size, std::ptr::null()) }
+    }
+
+    // The attributes must be null or valid for the call.
+    unsafe fn create_section(size: usize, attributes: *const SECURITY_ATTRIBUTES) -> io::Result<OwnedHandle> {
         // CreateFileMapping rejects a zero-size mapping backed by INVALID_HANDLE_VALUE, so allocate at least one byte
         // and track the logical size separately.
         let section_size = size.max(1) as u64;
-        // SAFETY: This makes an unnamed section in the paging file, and reads nothing through the null pointers.
+        // SAFETY: This makes an unnamed section in the paging file, and the caller vouches for the attributes.
         let section = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                std::ptr::null(),
+                attributes,
                 PAGE_READWRITE,
                 (section_size >> 32) as u32,
                 section_size as u32,
@@ -378,13 +430,59 @@ mod platform {
     }
 
     pub fn create_immutable_shared_memory(bytes: &[u8]) -> io::Result<OwnedHandle> {
-        let buffer = super::AnonymousBuffer::create(bytes.len())?;
+        // A read-only handle only protects a section that has an access list. This one lets its owner read, and also
+        // keeps the owner from changing the list.
+        let access_list: Vec<u16> = "D:P(A;;GR;;;OW)\0".encode_utf16().collect();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: The string ends in a NUL, and the descriptor is freed below.
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                access_list.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        // SAFETY: The attributes and their descriptor are valid for the call.
+        let section = unsafe { create_section(bytes.len(), &raw const attributes) };
+        // SAFETY: The descriptor came from the conversion, and nothing uses it afterwards.
+        unsafe { LocalFree(descriptor) };
+
+        let buffer = super::AnonymousBuffer {
+            shared_memory: Some((bytes.len() as u64, section?)),
+        };
         buffer
             .map_read_write()?
             .copy_from(0, bytes)
             .expect("the mapping has room for the bytes");
-        let (_, section) = buffer.shared_memory.expect("a created buffer has memory");
-        Ok(section)
+        let (_, section) = buffer.shared_memory.expect("the buffer was made with memory");
+
+        let mut read_only_section = std::ptr::null_mut();
+        // SAFETY: This duplicates an open handle within the process.
+        let duplicated = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                section.as_raw_handle(),
+                GetCurrentProcess(),
+                &raw mut read_only_section,
+                FILE_MAP_READ,
+                0,
+                0,
+            )
+        };
+        if duplicated == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: The handle is new, and nothing else owns it.
+        Ok(unsafe { OwnedHandle::from_raw_handle(read_only_section) })
     }
 
     pub fn map(section: &OwnedHandle, size: usize, access: Access) -> io::Result<NonNull<u8>> {
@@ -447,11 +545,10 @@ mod tests {
     #[test]
     fn an_immutable_buffer_is_not_mapped_for_writing() {
         // Every helper gets a descriptor of the font catalog. None of them may change the catalog that the others read.
-        // On Linux the descriptor stays read-write and seals refuse writable mappings, elsewhere it is opened read-only.
+        // On Linux the descriptor stays read-write and seals refuse writable mappings, elsewhere it is read-only.
         let buffer = AnonymousBuffer::create_immutable(b"hello").unwrap();
         let duplicate = duplicate_anonymous_buffer(&buffer).unwrap();
         assert_eq!(duplicate.map_read_only().unwrap().to_vec(), b"hello");
-        #[cfg(unix)]
         assert!(duplicate.map_read_write().is_err());
     }
 

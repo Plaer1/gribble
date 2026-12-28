@@ -48,12 +48,10 @@ set(TEST_SOURCES
     TestNumbers.cpp
     TestRuntimeIdentity.cpp
     TestScreenshotCaptureLimits.cpp
-    TestPageHoverLink.cpp
     TestSecureContexts.cpp
     TestSessionHistoryEntry.cpp
     TestSharedCompiledStyleSheet.cpp
     TestSimpleRealm.cpp
-    TestSourceHighlighter.cpp
     TestStyleEngineBridge.cpp
     TestWindowProxyWorld.cpp
     TestWorldCallback.cpp
@@ -80,7 +78,7 @@ target_sources(TestLibWeb PRIVATE
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/DocumentLoadEventDelayer.cpp
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
 )
-target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCore LibCrypto LibFetch LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
+target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCore LibCrypto LibFetch LibFileSystem LibGC LibGfx LibHTTP LibImageDecoderClient LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
 
 # This test needs a process of its own: its agents must not share one with the persistent main-thread VM of the suite.
 ladybird_test(TestAgentThreads.cpp LibWeb LIBS LibCore LibGC LibGfx LibIPC LibJS LibThreading LibURL LibWeb LibWebCommon)

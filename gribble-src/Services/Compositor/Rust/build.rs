@@ -65,8 +65,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("PathGeometryData", "Gfx::FFI::PathGeometryData"),
         ("SpatialNodeIndex", "Compositing::SpatialNodeIndex"),
         ("RawAttachment", "IPC::RawAttachment"),
-        ("RawMessage", "IPC::FfiRawMessage"),
-        ("FfiReceivedMessageBytes", "IPC::FfiReceivedMessageBytes"),
         ("EncodedValue", "AK::ReadonlyBytes"),
         ("FfiRasterPainter", "Compositing::RustFFI::FfiRasterPainter"),
         ("CanvasId", "Compositing::CanvasId"),
@@ -78,6 +76,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         ),
         ("ImageFrameResourceId", "Compositing::ImageFrameResourceId"),
         ("PaintingSurface", "Gfx::PaintingSurface"),
+        ("DecodedImageFrame", "Gfx::DecodedImageFrame"),
+        ("DrawnFont", "Gfx::Font"),
+        ("DrawnResources", "Compositor::DrawnResources"),
         ("PresentableSurface", "Compositor::PresentableSurface"),
         ("NativeHandle", "Core::Handle::NativeType"),
         ("VideoFrame", "LadybirdMediaRustVideoFrame"),
@@ -89,9 +90,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     config.export.exclude.extend(
         [
             "PaintingSurface",
+            "DecodedImageFrame",
+            "DrawnFont",
+            "DrawnResources",
             "PresentableSurface",
             "NativeHandle",
-            "FfiReceivedMessageBytes",
             "VideoFrame",
             "FfiTransportHandle",
         ]
@@ -100,6 +103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     config.includes.extend(
         [
             "AK/Span.h",
+            "Compositor/DrawnResources.h",
             "Compositor/PaintingSurface.h",
             "Compositor/PresentableSurface.h",
             "LibCompositing/DisplayList/ContextRef.h",
@@ -116,7 +120,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             "LibCore/Handle.h",
             "LibIPC/RawAttachment.h",
             "LibCompositing/RustFFI.h",
-            "LibIPC/RawMessage.h",
             "LibIPC/TransportHandleFFI.h",
             "Compositor/RustVideoFrame.h",
             "LibWebCommon/Bindings/PredefinedColorSpace.h",
@@ -131,6 +134,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "src/host.rs",
         "src/frame_inputs.rs",
         "src/raster_host.rs",
+        "src/resources.rs",
         "src/core/presenting.rs",
         "src/core/mod.rs",
         "src/backing_stores.rs",

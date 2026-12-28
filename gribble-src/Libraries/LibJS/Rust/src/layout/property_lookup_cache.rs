@@ -13,7 +13,7 @@ use super::member::NullableMember;
 use super::object::Object;
 use super::shape::{Shape, WatchpointSet};
 use super::value::Value;
-use crate::layout_forward::ObjectPropertyIteratorCacheDataStorage;
+use crate::layout_forward::{ObjectPropertyIteratorCacheDataStorage, OwnedSlot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -29,6 +29,11 @@ pub enum PropertyLookupCacheEntryType {
     /// of the shape have no own property of the name, whatever their prototypes have. Own property checks
     /// (`hasOwnProperty`, `in`) look for these; property gets ignore them.
     MissingOwnProperty,
+    /// Only in the caches of GetById instructions that saw nothing but proxies: `shape` is the shape of proxies,
+    /// `prototype` the handler of the first one, and `property_offset` the instruction's index in the property key
+    /// table. Nothing but the JIT compiler reads it: without a `prototype_chain_validity`, every other reader of the
+    /// cache takes it for an entry that no longer applies.
+    GetThroughProxy,
 }
 
 /// One cached property access. The shapes and objects are not traced; the VM's sweep callback clears entries whose
@@ -36,9 +41,15 @@ pub enum PropertyLookupCacheEntryType {
 #[repr(C)]
 pub struct PropertyLookupCacheEntry {
     pub entry_type: Cell<PropertyLookupCacheEntryType>,
-    pub property_offset: Cell<u32>,
+    /// Right after the type, so that JIT code tells with one comparison of the two that an entry has some type and is
+    /// for a shape that is no dictionary, whose generation is 0 and never changes.
     pub shape_dictionary_generation: Cell<u32>,
+    pub property_offset: Cell<u32>,
     pub writes_data_property: Cell<bool>,
+    /// For an own data property found by GetById, whether the base was only ever the object itself. The entries for
+    /// primitives look the same otherwise, as they are for own properties of the prototypes of these. Never set for
+    /// accessors, whose entries do not tell whether primitives used them later.
+    pub base_is_object: Cell<bool>,
     pub new_shape: Cell<Option<Gc<Shape>>>,
     pub shape: Cell<Option<Gc<Shape>>>,
     pub prototype: Cell<Option<Gc<Object>>>,
@@ -55,18 +66,25 @@ pub struct PropertyLookupCacheEntry {
 }
 
 const _: () = assert!(size_of::<PropertyLookupCacheEntry>() == 64);
+const _: () = {
+    use core::mem::offset_of;
+    type Entry = PropertyLookupCacheEntry;
+    assert!(offset_of!(Entry, shape_dictionary_generation) == offset_of!(Entry, entry_type) + size_of::<u32>());
+};
 
 /// The layout of an entry of the VM's keyed property lookup cache (KeyedPropertyLookupCacheEntry of the bytecode
-/// executable, which asserts that it matches), for the interpreter, which looks up own data properties in it.
+/// executable, which asserts that it matches), for the interpreter, which looks up own data properties in it. Its parts
+/// are where a PropertyLookupCacheEntry has them, so that JIT code reads the entries of both with the same code.
 #[repr(C, align(64))]
 pub struct KeyedPropertyLookupCacheEntryLayout {
     pub entry_type: PropertyLookupCacheEntryType,
-    pub property_offset: u32,
     pub shape_dictionary_generation: u32,
+    pub property_offset: u32,
+    pub writes_data_property: bool,
+    pub new_shape: Option<Gc<Shape>>,
     pub shape: Option<Gc<Shape>>,
     pub prototype: Option<Gc<Object>>,
     pub prototype_chain_validity: Option<Gc<WatchpointSet>>,
-    pub new_shape: Option<Gc<Shape>>,
     /// The identity of the name of the property, the word of a fly string, or 0.
     pub property_name: u64,
 }
@@ -129,9 +147,10 @@ pub struct ObjectPropertyIteratorCacheData {
     pub storage: ObjectPropertyIteratorCacheDataStorage,
 }
 
+#[derive(Default)]
 #[repr(C)]
 pub struct ObjectPropertyIteratorCache {
-    pub data: Cell<Option<Gc<ObjectPropertyIteratorCacheData>>>,
+    pub data: OwnedSlot<Option<Gc<ObjectPropertyIteratorCacheData>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

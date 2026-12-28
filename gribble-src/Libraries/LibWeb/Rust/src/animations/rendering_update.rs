@@ -7,33 +7,29 @@
 //! What the animated style updates and the rendering updates of a document decide of the animations associated with
 //! it.
 
-use super::animation::{AnimationCell, AnimationHandle};
+use super::animation::{AnimationCell, AnimationHandle, WaitsForUpdate};
+use super::animation_effect::{AnimationUpdateContext, update_computed_properties};
 use super::composite_order::composite_order;
 use super::compositor_update::{
     next_throttled_animation_iteration_event_time, request_observation_sample, set_needs_animated_style_update,
 };
-use super::document_animations::{DocumentAnimationSetKind, DocumentAnimations};
-use super::effect::{AnimationEffectCell, EffectFlag, EffectHandle, ObservationSampleRequest};
+use super::document_animations::{CssAnimationsBegin, DocumentAnimationSetKind, DocumentAnimations};
+use super::effect::{EffectFlag, EffectHandle, ObservationSampleRequest};
 use super::element_animations::ElementAnimations;
-use super::ffi::{FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure};
+use super::ffi::{
+    AnimationRoots, FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure,
+    web_animation_perform_host_effect,
+};
 use super::host_timing::FfiAnimationKind;
-use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
+use super::throttling::{
+    can_skip_per_frame_animation_tick, can_skip_per_frame_style_update, is_held_in_skipped_contents,
+};
+use super::timeline_host::document_animations;
 use super::timing::{AnimationPlayState, OptionalNumber, TimeValueType};
+use crate::dom::entry_node::EntryNode;
+use crate::dom::node_ref::NodeRef;
+use crate::stage::MainThread;
 use std::ffi::c_void;
-
-/// What sampling the effects that need an animated style update of a document asks of the host, which hands each
-/// function `context`.
-#[repr(C)]
-pub struct FfiAnimatedStyleSampleHost {
-    pub context: *mut c_void,
-    pub keep_alive: FfiKeepAlive,
-    /// Readies the host to sample the effects.
-    pub begin: unsafe extern "C" fn(context: *mut c_void),
-    /// Samples `effect` into the style of its target.
-    pub update: unsafe extern "C" fn(context: *mut c_void, effect: &AnimationEffectCell),
-    /// Has the host publish what it sampled.
-    pub end: unsafe extern "C" fn(context: *mut c_void),
-}
 
 /// What sampling the effects that need an animated style update of a document found.
 #[repr(C)]
@@ -44,31 +40,32 @@ pub struct FfiAnimatedStyleSampleOutcome {
     pub has_throttled_animation_style_update: bool,
 }
 
-/// Samples the effects whose animated style a document's next animated style update samples, in the composite order
+/// Samples the effects whose animated style the next animated style update of `document` samples, in the composite order
 /// of their animations, or, where `force_throttled`, those of every animation associated with it that is not idle,
 /// and the idle ones that need it, skipping those that can skip their per-frame style update and that no observation
 /// asked for unless `force_throttled`. `has_throttled` is whether an earlier update left a throttled effect unsampled.
-///
-/// # Safety
-/// `animations` must be what a live document knows of animations, which the host may reach as it samples.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_animations_sample_effects_needing_style_update(
-    animations: *mut DocumentAnimations,
+pub extern "C" fn animations_document_sample_effects_needing_style_update(
+    document: EntryNode<'_>,
     force_throttled: bool,
     has_throttled: bool,
-    host: &FfiAnimatedStyleSampleHost,
 ) -> FfiAnimatedStyleSampleOutcome {
+    let (mut main_thread, document) = document.enter();
+    // SAFETY: The document is live, and the reference ends here.
+    let document_animations = std::ptr::from_mut(unsafe { document_animations(document.as_host_pointer()) });
     let mut effects: Vec<(AnimationHandle, EffectHandle)> = Vec::new();
     {
-        // SAFETY: Guaranteed by the caller, and the borrow ends before the host is called.
-        let animations = unsafe { &mut *animations };
+        // SAFETY: As above, and the borrow ends before the effects are sampled.
+        let animations = unsafe { &mut *document_animations };
         if force_throttled {
             for animation in animations.associated_animations() {
                 let Some(effect) = animation.borrow().effect().cloned() else {
                     continue;
                 };
                 // NB: Dirty idle effects still need to remove their last sampled values after cancellation.
-                if animation.borrow().play_state() == AnimationPlayState::Idle
+                //     One in skipped contents is sampled where script changed it, and keeps its last sample otherwise.
+                if (animation.borrow().play_state() == AnimationPlayState::Idle
+                    || is_held_in_skipped_contents(&animation))
                     && !animations.needing_animated_style_update().contains(&effect)
                 {
                     continue;
@@ -95,12 +92,6 @@ pub unsafe extern "C" fn animations_document_animations_sample_effects_needing_s
         };
     }
 
-    // NB: The effects stay alive for as long as the update holds them.
-    for (animation, _) in &effects {
-        // SAFETY: The host keeps alive an animation it is handed for as long as this call lasts.
-        unsafe { (host.keep_alive)(host.context, animation) };
-    }
-
     let has_requested_observation_sample = effects
         .iter()
         .any(|(_, effect)| effect.borrow().has_flag(EffectFlag::NeedsObservationSample));
@@ -108,32 +99,67 @@ pub unsafe extern "C" fn animations_document_animations_sample_effects_needing_s
     // A timeline script observed ahead of its current time in this task is sampled at that time too, so that a style
     // read agrees with the time script read, however many reads the task makes. Where an observation asked for the
     // sample, all of them are.
-    DocumentAnimations::at_observed_times(animations, force_throttled || has_requested_observation_sample, || {
-        // SAFETY: The host answers synchronously.
-        unsafe { (host.begin)(host.context) };
-        // SAFETY: As above.
-        let has_throttled_animation_style_update =
-            unsafe { sample_effects_in_composite_order(effects, force_throttled, has_throttled, host) };
-        // SAFETY: As above.
-        unsafe { (host.end)(host.context) };
-        FfiAnimatedStyleSampleOutcome {
-            sampled: true,
-            has_throttled_animation_style_update,
+    let at_all_observed_times = force_throttled || has_requested_observation_sample;
+    // NB: The animations of the effects stay alive for as long as the update holds them.
+    let has_throttled_animation_style_update = AnimationRoots::scope(|roots| {
+        for (animation, _) in &effects {
+            roots.keep_alive(animation);
         }
+        let sampled = DocumentAnimations::at_observed_times(document_animations, at_all_observed_times, || {
+            AnimationUpdateContext::update(&mut main_thread, |main_thread, context| {
+                sample_effects_in_composite_order(main_thread, effects, force_throttled, has_throttled, context)
+            })
+        });
+        // OPTIMIZATION: A canceled transition stays associated with its target until the next rendering update finds
+        //               the events due for it. Script that changes a style back and forth, and reads style or layout in
+        //               between, cancels a transition each time, which no rendering update saw and no event is due for.
+        //               The update above took what it had left in its target's style out, so it leaves the target now
+        //               rather than pile up there. The last animation stays, as whether an element has any is style
+        //               input, which the next read of the layout would have to take in.
+        for animation in &sampled.canceled_without_events {
+            if is_only_animation_of_target(animation) {
+                continue;
+            }
+            run_procedure(animation, web_animation_perform_host_effect, |procedures| {
+                procedures.leave_target_if_inert();
+            });
+        }
+        sampled.has_throttled_animation_style_update
+    });
+    FfiAnimatedStyleSampleOutcome {
+        sampled: true,
+        has_throttled_animation_style_update,
+    }
+}
+
+/// Whether no other animation is associated with the target of `animation`.
+fn is_only_animation_of_target(animation: &AnimationHandle) -> bool {
+    let target = animation
+        .borrow()
+        .effect()
+        .and_then(|effect| effect.borrow().target_element());
+    target.is_none_or(|element| {
+        // SAFETY: The effect keeps its target alive.
+        unsafe { NodeRef::from_cell_unchecked(element.cast()) }
+            .element_animations()
+            .is_none_or(|animations| animations.associated().len() <= 1)
     })
 }
 
-/// Samples `effects` through `host` in the composite order of their animations, answering whether an effect that can
-/// skip its per-frame style update was left unsampled.
-///
-/// # Safety
-/// The host must sample synchronously.
-unsafe fn sample_effects_in_composite_order(
+struct SampledEffects {
+    /// Whether an effect that can skip its per-frame style update was left unsampled.
+    has_throttled_animation_style_update: bool,
+    /// The sampled transitions that were canceled before any animation frame saw them run.
+    canceled_without_events: Vec<AnimationHandle>,
+}
+
+fn sample_effects_in_composite_order(
+    main_thread: &MainThread<'_>,
     mut effects: Vec<(AnimationHandle, EffectHandle)>,
     force_throttled: bool,
     has_throttled: bool,
-    host: &FfiAnimatedStyleSampleHost,
-) -> bool {
+    context: &mut AnimationUpdateContext<'_, '_>,
+) -> SampledEffects {
     let mut tree_order = element_tree_order();
     effects.sort_by(|(a, _), (b, _)| {
         if a.ptr_eq(b) {
@@ -143,18 +169,25 @@ unsafe fn sample_effects_in_composite_order(
     });
 
     let mut has_throttled_animation_style_update = !force_throttled && has_throttled;
-    for (_, effect) in &effects {
+    let mut canceled_without_events = Vec::new();
+    for (animation, effect) in effects {
         let observation_sample_requested = effect.borrow_mut().set_flag(EffectFlag::NeedsObservationSample, false);
-        if can_skip_per_frame_style_update(effect) {
+        if can_skip_per_frame_style_update(&effect) {
             has_throttled_animation_style_update = true;
             if !force_throttled && !observation_sample_requested {
                 continue;
             }
         }
-        // SAFETY: The host answers synchronously, and the effect stays alive through the call.
-        unsafe { (host.update)(host.context, effect) };
+        // NB: An effect that skips its update may still have values in the style of its target.
+        let updated = update_computed_properties(main_thread, &effect, context);
+        if updated && animation.borrow().is_canceled_transition_without_events() {
+            canceled_without_events.push(animation);
+        }
     }
-    has_throttled_animation_style_update
+    SampledEffects {
+        has_throttled_animation_style_update,
+        canceled_without_events,
+    }
 }
 
 /// A change of the sets of the effects a document's animated style updates sample.
@@ -223,12 +256,15 @@ pub unsafe extern "C" fn animations_element_animations_request_observation_sampl
     is_updating_animated_style: bool,
     task_generation: u64,
 ) {
-    let effects: Vec<EffectHandle> = element
+    let effects: Vec<(AnimationHandle, EffectHandle)> = element
         .associated()
         .iter()
-        .filter_map(|animation| animation.borrow().effect().cloned())
+        .filter_map(|animation| {
+            let effect = animation.borrow().effect().cloned()?;
+            Some((animation.clone(), effect))
+        })
         .collect();
-    for effect in &effects {
+    for (animation, effect) in &effects {
         // NB: An effect that changed since it was last sampled, such as one script seeked after an earlier read in
         //     this task, is sampled for the read whether or not it can skip per-frame style updates now: the sample
         //     decides that again, from a layout that may have moved since.
@@ -241,7 +277,7 @@ pub unsafe extern "C" fn animations_element_animations_request_observation_sampl
             request_observation_sample(effect);
             continue;
         }
-        if !can_skip_per_frame_style_update(effect) {
+        if !can_skip_per_frame_style_update(effect) || is_held_in_skipped_contents(animation) {
             continue;
         }
         if is_updating_animated_style {
@@ -338,7 +374,12 @@ pub unsafe extern "C" fn animations_document_animations_frame_pump(
             record.effect().cloned()
         };
         if let Some(effect) = effect {
-            if can_skip_per_frame_animation_tick(&effect) {
+            let is_held = is_held_in_skipped_contents(animation);
+            if is_held {
+                // SAFETY: Guaranteed by the caller, and the borrow ends here.
+                unsafe { &mut *animations }.held_in_skipped_contents.insert(animation);
+            }
+            if is_held || can_skip_per_frame_animation_tick(&effect) {
                 effect
                     .borrow_mut()
                     .set_flag(EffectFlag::PerFrameAnimationTickWasSkipped, true);
@@ -389,6 +430,15 @@ fn rendering_update_makes_ready(animation: &AnimationCell) -> bool {
         }
 }
 
+/// Whether the pending play tasks run as a rendering update ends, or as a style read beside it takes its style in.
+#[expect(dead_code, reason = "C++ constructs the variants")]
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EndsRenderingUpdate {
+    No,
+    Yes,
+}
+
 /// Runs the pending play tasks of the CSS animations and transitions associated with the timelines of a document whose
 /// animations are `animations` that the style of a rendering update began, which the update makes ready once its style
 /// and layout are done, having the host keep each alive through `keep_alive` with `context`.
@@ -399,6 +449,7 @@ fn rendering_update_makes_ready(animation: &AnimationCell) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
     animations: *mut DocumentAnimations,
+    ends_rendering_update: EndsRenderingUpdate,
     context: *mut c_void,
     keep_alive: FfiKeepAlive,
     perform: HostEffectPerformer,
@@ -412,8 +463,20 @@ pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
             timeline
                 .associated_animations_needing_update()
                 .into_iter()
-                .filter(|animation| rendering_update_makes_ready(animation)),
+                .filter(|animation| rendering_update_makes_ready(animation))
+                .filter(|animation| {
+                    matches!(
+                        animation.borrow().waits_for_update,
+                        WaitsForUpdate::No | WaitsForUpdate::EndOfNextOnly
+                    )
+                }),
         );
+    }
+    if ends_rendering_update == EndsRenderingUpdate::Yes {
+        // SAFETY: Guaranteed by the caller, and the borrow ends here.
+        unsafe { &mut *animations }.note_end_of_rendering_update();
+        // SAFETY: Guaranteed by the caller.
+        unsafe { DocumentAnimations::resume_animations_in_shown_contents(animations) };
     }
     for animation in &pending {
         // SAFETY: Guaranteed by the caller.
@@ -424,6 +487,23 @@ pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
             procedures.run_pending_play_task_if_ready();
         });
     }
+}
+
+/// Has the CSS animations that a task beside the last rendering update began, which wait for the next one, wait no more:
+/// the style read that comes now would have created them.
+#[unsafe(no_mangle)]
+pub extern "C" fn animations_document_note_style_read(animations: &mut DocumentAnimations) {
+    animations.note_style_read();
+}
+
+/// Has the CSS animations that are associated with a document whose animations are `animations` from now on begin with
+/// the rendering update `begin` says, and answers which one they began with so far.
+#[unsafe(no_mangle)]
+pub extern "C" fn animations_document_set_css_animations_begin(
+    animations: &mut DocumentAnimations,
+    begin: CssAnimationsBegin,
+) -> CssAnimationsBegin {
+    std::mem::replace(&mut animations.css_animations_begin, begin)
 }
 
 /// Whether an animation associated with a timeline of a document whose animations are `animations` has a rendering

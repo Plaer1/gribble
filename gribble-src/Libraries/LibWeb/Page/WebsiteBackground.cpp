@@ -64,11 +64,11 @@ static void load_emoji_image(DOM::Document& document, GC::Weak<Customization::Sc
         return web_resolve_background_emoji_bytes(promise, nullptr, 0);
 
     SVG::decode_svg_image(document.page(), *url, resource.value()->data())
-        ->when_resolved([root = GC::Root { promise }, world](auto& image) {
+        ->when_resolved([root = GC::Root { promise }, world, scheme = document.page().preferred_color_scheme()](auto& image) {
             if (!world || world->is_detached())
                 return;
             HTML::TemporaryExecutionContext context(WebIDL::promise_relevant_settings_object(*root), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            auto frame = image->default_frame({ 128, 128 });
+            auto frame = image->default_frame({ 128, 128 }, scheme);
             if (!frame.has_value())
                 return web_resolve_background_emoji_bytes(*root, nullptr, 0);
             WebIDL::resolve_promise(*root, HTML::ImageBitmap::create(move(frame)));

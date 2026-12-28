@@ -12,8 +12,8 @@ use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels, FfiCssPixelPoint
 use libjs_rust::api::{Value, Vm};
 use libweb_rust::dom::cssom_view::{ScrollBox, ScrollLayoutUpdate, normalize_non_finite_values};
 
-use super::{NodeCell, ScrollBehavior, on_main_thread, scrolling_of_document};
-use crate::bindings::global_object::web_bindings_window_associated_document;
+use super::{ScrollBehavior, on_main_thread, scrolling_of_document};
+use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::promise::promise_from_abi;
 use crate::bindings::world::StoredPromise;
@@ -38,12 +38,12 @@ pub(crate) fn scroll(
     relative_displacement: Option<CssPixelPoint>,
 ) {
     let vm = Vm::of_this_thread();
-    // SAFETY: The window is live, and so is its associated Document.
-    let document = unsafe { &*web_bindings_window_associated_document(window).cast::<NodeCell>() };
+    // SAFETY: The window is live.
+    let document = unsafe { CppWindow::from_raw(window) }.associated_document();
 
     // 4. If there is no viewport, return a resolved Promise and abort the remaining steps.
     // AD-HOC: Done here as step 1 requires the viewport.
-    let Some(scrolling) = scrolling_of_document(document) else {
+    let Some(scrolling) = scrolling_of_document(document.cell()) else {
         if let Some(promise) = promise {
             promise.resolve(vm, Value::UNDEFINED);
         }
@@ -52,7 +52,21 @@ pub(crate) fn scroll(
 
     // 1. If invoked with one argument, follow these substeps:
     //    1. Let options be the argument.
-    let viewport_rect = scrolling.facts().viewport_rect;
+    let document = scrolling
+        .active_document()
+        .expect("a navigable with a viewport has an active document");
+    let mut viewport_rect = scrolling.facts().viewport_rect;
+
+    // OPTIMIZATION: If we're scrolling to (0, 0), we don't need to do any of the overflow calculations.
+    //               This also means we don't need to update layout in that case.
+    // NB: Layout only ever clamps the scroll position, so a position of 0 is 0 after it too.
+    let scrolls_to_origin =
+        left.unwrap_or(viewport_rect.x.to_double()) == 0.0 && top.unwrap_or(viewport_rect.y.to_double()) == 0.0;
+    if !scrolls_to_origin {
+        // NB: Make sure layout is up-to-date before looking at the viewport and scrollable overflow metrics.
+        scrolling.update_layout_for_scroll(&document, ScrollLayoutUpdate::WindowScroll);
+        viewport_rect = scrolling.facts().viewport_rect;
+    }
     let (viewport_x, viewport_y) = (viewport_rect.x.to_float(), viewport_rect.y.to_float());
 
     //    2. Let x be the value of the left dictionary member of options, if present, or the viewport’s current scroll
@@ -78,15 +92,7 @@ pub(crate) fn scroll(
     // 6. Let viewport height be the height of the viewport excluding the height of the scroll bar, if any.
     let viewport_height = viewport_rect.height.to_float();
 
-    let document = scrolling
-        .active_document()
-        .expect("a navigable with a viewport has an active document");
-
-    // OPTIMIZATION: If we're scrolling to (0, 0), we don't need to do any of the overflow calculations.
-    //               This also means we don't need to update layout in that case.
     if x != 0.0 || y != 0.0 {
-        // NB: Make sure layout is up-to-date before looking at scrollable overflow metrics.
-        scrolling.update_layout_for_scroll(&document, ScrollLayoutUpdate::WindowScroll);
         let (scrolling_area, rightward, downward) =
             ScrollBox::of_node(on_main_thread(), document.node(), document.node())
                 .expect("a document with a viewport has a box")
@@ -121,7 +127,11 @@ pub(crate) fn scroll(
 
     // 10. If position is the same as the viewport’s current scroll position, and the viewport does not have an ongoing
     //     smooth scroll, return a resolved Promise and abort the remaining steps.
-    if position.x.to_float() == viewport_x && position.y.to_float() == viewport_y {
+    // NB: The compositor may keep the viewport elsewhere than this thread does, which the scroll then takes it back from.
+    if position.x.to_float() == viewport_x
+        && position.y.to_float() == viewport_y
+        && !scrolling.box_may_leave_its_offset(document.viewport_id())
+    {
         with_temporary_execution_context(document.realm(), || {
             if let Some(promise) = promise {
                 promise.resolve(vm, Value::UNDEFINED);
@@ -157,9 +167,19 @@ pub(crate) fn scroll_by(
     let left = left.map_or(0.0, normalize_non_finite_values);
     let top = top.map_or(0.0, normalize_non_finite_values);
 
-    // SAFETY: The window is live, and so is its associated Document.
-    let document = unsafe { &*web_bindings_window_associated_document(window).cast::<NodeCell>() };
-    let viewport_rect = scrolling_of_document(document).map(|scrolling| scrolling.facts().viewport_rect);
+    // SAFETY: The window is live.
+    let document = unsafe { CppWindow::from_raw(window) }.associated_document();
+    // NB: scrollX and scrollY are read as of the current layout.
+    let viewport_rect = scrolling_of_document(document.cell()).map(|scrolling| {
+        let viewport_rect = scrolling.facts().viewport_rect;
+        match scrolling.active_document() {
+            Some(document) if viewport_rect.x != CssPixels::default() || viewport_rect.y != CssPixels::default() => {
+                scrolling.update_layout_for_scroll(&document, ScrollLayoutUpdate::WindowScroll);
+                scrolling.facts().viewport_rect
+            }
+            _ => viewport_rect,
+        }
+    });
 
     // 3. Add the value of scrollX to the left dictionary member.
     let left_option = left + viewport_rect.map_or(0.0, |rect| rect.x.to_double());

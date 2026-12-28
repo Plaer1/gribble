@@ -25,13 +25,18 @@
 //! works out the interested observers here, and calls into C++ only when there are some, or when something but the
 //! observers hears of the mutation.
 
+use crate::dom::entry_node::EntryNode;
+use crate::html::document_accessibility;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::ffi::c_void;
 
 use libgc_api::Trace;
 use libgc_api::member::store_member;
+use libgc_api::visitor::EdgeStores;
 
+use super::element_core::ElementRareCore;
+use super::element_core::RARE_DATA_ELEMENT_CORE_OFFSET;
 use super::hooks;
 use super::node::NodeCell;
 use super::node::heap_region_base;
@@ -40,16 +45,12 @@ use super::node_core::DOCUMENT_OBSERVES_ATTRIBUTES;
 use super::node_core::DOCUMENT_OBSERVES_CHARACTER_DATA;
 use super::node_core::DOCUMENT_OBSERVES_CHILD_LIST;
 use super::node_core::NodeMember;
-use super::node_core::TEXT_RARE_DATA_CORE_OFFSET;
-use super::node_core::TextCore;
 use super::node_ref::NodeRef;
 use super::rare_extras::RARE_DATA_EXTRAS_OFFSET;
 use super::rare_extras::RareExtrasField;
 use super::raw_buffer::RawBuffer;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 // The options of a registered observer, a bit each in its options byte. Each is set where the option is true, and clear
 // where it does not exist or is false.
@@ -100,11 +101,11 @@ pub struct MutationRecordFacts {
 }
 
 /// An observer that is interested in a mutation record, and whether its record's oldValue is the old value rather
-/// than null, as C++ reads it.
+/// than null, as the bindings read it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct InterestedObserver {
-    /// The DOM::MutationObserver, which the registered observer lists keep alive.
+    /// The MutationObserver, which the registered observer lists keep alive.
     pub observer: *const c_void,
     pub mapped_old_value: bool,
 }
@@ -116,7 +117,7 @@ pub struct MutationObserverCell {
     _owned_by_cpp: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
 }
 
-/// A field that holds a MutationObserver, laid out as C++'s GC::Member<DOM::MutationObserver>.
+/// A field that holds a MutationObserver, laid out as a compressed pointer to a cell of the bindings crate.
 #[repr(transparent)]
 pub struct MutationObserverMember(Cell<u32>);
 
@@ -355,6 +356,13 @@ pub struct RareDataField(Cell<*mut u8>);
 unsafe impl Trace for RareDataField {
     #[inline(always)]
     fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        if self.is_null() {
+            return;
+        }
+        // NB: C++ and Rust store into the rare data all over, which is outside the heap, so a node that has some stays
+        //     remembered. Whatever gives a node its rare data dirties it for the first time.
+        // SAFETY: The field is in a live node, which is traced on the thread that owns its heap once it has rare data.
+        unsafe { libgc_api::member::remember(self) };
         if let Some(list) = self.registered_observer_list() {
             // SAFETY: See above.
             unsafe { visitor.visit_owned_slots(list) };
@@ -362,6 +370,11 @@ unsafe impl Trace for RareDataField {
         if let Some(extras) = self.extras_field() {
             extras.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: trace() dirties the field while there is rare data, so every minor collection visits such a node.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -374,7 +387,7 @@ impl RareDataField {
 
     /// Whether the node has no rare data.
     #[inline(always)]
-    pub(super) fn is_null(&self) -> bool {
+    pub(crate) fn is_null(&self) -> bool {
         self.0.get().is_null()
     }
 
@@ -412,20 +425,20 @@ impl RareDataField {
         Some(unsafe { &*rare_data.add(offset).cast() })
     }
 
-    /// The core of a Text node in its rare data, or none where the node has no rare data.
+    /// The core of the rare data of an element, or none where it has no rare data.
     ///
     /// # Safety
     ///
-    /// The field must be that of a Text node, whose rare data is a DOM::Text::RareData.
+    /// The field must be that of an element.
     #[inline(always)]
-    pub(super) unsafe fn text_core<'a>(&self) -> Option<&'a TextCore> {
+    pub(super) unsafe fn element_rare_core<'a>(&self) -> Option<&'a ElementRareCore> {
         let rare_data = self.0.get();
         if rare_data.is_null() {
             return None;
         }
-        // SAFETY: Guaranteed by the caller: Text::RareData keeps the core at the offset, which Text.cpp asserts, and
-        //         lives as long as its node.
-        Some(unsafe { &*rare_data.add(TEXT_RARE_DATA_CORE_OFFSET).cast() })
+        // SAFETY: Element::RareData keeps the core at the offset, which Element.cpp asserts, and lives as long as its
+        //         element.
+        Some(unsafe { &*rare_data.add(RARE_DATA_ELEMENT_CORE_OFFSET).cast() })
     }
 
     /// Points the field at `rare_data`, for a test tree, which owns it.
@@ -576,6 +589,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
     // AD-HOC: An assistive technology, the document's translator and DevTools hear of every mutation in the document,
     //         whether or not any MutationObserver is registered.
     if target.document_core().flags() & DOCUMENT_HAS_MUTATION_LISTENER != 0 {
+        document_accessibility::invalidate(main_thread, target, facts.name, added_nodes, removed_nodes);
         hooks::mutation_side_effects(
             main_thread,
             target,
@@ -649,7 +663,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
     //    2. Enqueue record to observer's record queue.
     //    3. Append observer to the surrounding agent's pending mutation observers.
     // 6. Queue a mutation observer microtask.
-    // NB: The callback does these steps, which make objects C++ keeps.
+    // NB: The bindings, which keep the records and the agent's pending mutation observers, do these steps.
     let interested_observers: Vec<InterestedObserver> = interested_observers
         .into_iter()
         .map(|(observer, mapped_old_value)| InterestedObserver {
@@ -778,7 +792,7 @@ pub(crate) fn add_transient_registered_observers(main_thread: &mut MainThread<'_
             // 6. Append a weak reference to node to observer's transient node set.
             // 7. Append observer to the surrounding agent's pending mutation observers.
             // 8. Queue a mutation observer microtask.
-            // NB: The callback does these steps, on the state of the observer and the agent that C++ keeps.
+            // NB: The bindings, which keep the state of the observer and of the agent, do these steps.
             hooks::transient_registered_observer_added(main_thread, observer_address(observer), node);
         }
         current = inclusive_ancestor.parent();
@@ -793,11 +807,10 @@ pub(crate) fn add_transient_registered_observers(main_thread: &mut MainThread<'_
 /// The element and the name must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_attribute_mutation_reaches_an_observer(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     local_name: usize,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, target) = unsafe { main_thread_and_node(element) };
+    let (_, target) = element.enter();
     if !record_may_reach_an_observer(target, MutationRecordType::Attributes) {
         return false;
     }
@@ -831,9 +844,11 @@ pub unsafe extern "C" fn rust_dom_attribute_mutation_reaches_an_observer(
 ///
 /// The element and the strings of the facts must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_queue_an_attribute_mutation_record(element: &NodeCell, facts: &MutationRecordFacts) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, target) = unsafe { main_thread_and_node(element) };
+pub unsafe extern "C" fn rust_dom_queue_an_attribute_mutation_record(
+    element: EntryNode<'_>,
+    facts: &MutationRecordFacts,
+) {
+    let (mut main_thread, target) = element.enter();
     debug_assert!(facts.record_type == MutationRecordType::Attributes);
     queue_a_mutation_record(&mut main_thread, target, facts, &[], &[], None, None);
 }

@@ -13,6 +13,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibTextCodec/Decoder.h>
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/PublicSuffixData.h>
 #include <LibURL/URL.h>
@@ -185,6 +186,13 @@ Vector<AutocompleteSuggestion> web_ui_autocomplete_suggestions(StringView input)
     return ByteString::formatted("[{}]", ByteString::join(", "sv, values));
 }
 
+URL::URL search_settings_url()
+{
+    auto url = URL::about_settings();
+    url.set_fragment("search"sv);
+    return url;
+}
+
 static Optional<AutocompleteSuggestion> search_for_query_suggestion(Optional<SearchEngine> const& search_engine, StringView query)
 {
     if (query.is_empty())
@@ -196,7 +204,7 @@ static Optional<AutocompleteSuggestion> search_for_query_suggestion(Optional<Sea
     if (!search_engine.has_value()) {
         return AutocompleteSuggestion {
             .source = AutocompleteSuggestionSource::ChooseSearchEngine,
-            .text = "about:settings#search"_string,
+            .text = search_settings_url().serialize(),
             .title = "Choose a search engine…"_string,
             .subtitle = MUST(String::formatted("to search for “{}”", query_string)),
             .favicon_png = {},
@@ -625,7 +633,9 @@ void Autocomplete::deliver_current_result()
     auto address_search_enabled = m_is_search_field || m_host.autocomplete_settings().search_engine_settings().address_search_enabled;
     Optional<AutocompleteSuggestion> verbatim_suggestion;
     if (additional_suggestions.is_empty() && m_external_url_handler_query_complete) {
-        if (m_external_url_has_handler) {
+        auto const& search_engine = m_host.autocomplete_settings().search_engine_settings().engine;
+        // Without a handler or a search engine, Return reports the missing handler.
+        if (m_external_url_has_handler || (m_external_url.has_value() && !search_engine.has_value())) {
             verbatim_suggestion = make_literal_url_suggestion(m_query);
             // NB: The app that handles the address is where Return goes, so a search for text with a space, such as
             //     "tel:+1 555 1234", must not outrank it.

@@ -91,6 +91,7 @@ pub mod breakpoint;
 pub mod breakpoint_positions;
 pub mod build_configuration;
 pub mod bytecode;
+mod called_functions;
 pub mod compile;
 #[cfg(not(test))]
 pub mod console;
@@ -122,14 +123,14 @@ compile_error!("the JIT supports Windows on x86-64 only: build without the jit f
 #[path = "jit/disabled.rs"]
 pub mod jit;
 // NB: The thread pool of the compiles and the options of the JIT use nothing of the runtime, so they are part of a
-//     test build, which `jit` is not.
-#[cfg(feature = "jit")]
+//     test build, which `jit` is not. The pool also compiles bytecode, in builds without the JIT as well.
 pub mod jit_compile_pool;
 // NB: The table of JIT hints uses nothing of the runtime, so it is part of a test build, and embedders give scripts
 //     hint keys the same way in builds without the JIT.
 pub mod jit_hints;
 #[cfg(feature = "jit")]
 pub mod jit_options;
+mod json_number;
 #[cfg(not(test))]
 pub mod layout;
 #[cfg(not(test))]
@@ -152,8 +153,6 @@ pub mod random;
 pub mod runtime;
 #[cfg(not(test))]
 pub mod script;
-#[cfg(not(test))]
-pub mod simdjson;
 pub mod slice_block;
 #[cfg(not(test))]
 pub mod source_code;

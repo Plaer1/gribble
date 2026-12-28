@@ -16,6 +16,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/FileWatcher.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibCore/Platform/ProcessResourceUsage.h>
 #include <LibCore/Process.h>
 #include <LibCore/Resource.h>
 #include <LibCore/Socket.h>
@@ -26,6 +27,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
+#include <LibThreading/Thread.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
@@ -141,6 +143,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QFont>
 #include <QFontDatabase>
@@ -682,6 +685,9 @@ Hub::UIInfo Application::current_ui_info() const
 
 [[maybe_unused]] static bool user_wants_to_replace_unresponsive_browser()
 {
+    // Qt keeps the cursor theme that it finds when the pointer first enters a window, so read the settings before that.
+    SystemAppearance::the();
+
     QMessageBox dialog;
     dialog.setIcon(QMessageBox::Warning);
     dialog.setText(QObject::tr(BROWSER_NAME " is already running, but it is not responding."));
@@ -860,7 +866,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     auto state = initial_state.release_value();
     m_hub_connection->did_initialize();
 
-    m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
+    m_settings = adopt_own(*new WebView::Settings(WebView::Settings::create_from_json(state.settings_json.view())));
     m_data_directory = state.data_directory;
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
@@ -962,7 +968,8 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
 
 Vector<WebView::ProcessSnapshot> Application::process_snapshots()
 {
-    auto snapshots = HubConnection::the().process_snapshots();
+    auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ProcessSnapshots>();
+    auto snapshots = response ? response->take_processes() : Vector<WebView::ProcessSnapshot> {};
 
     // NB: The Hub knows the processes that it launched. Only this one can always tell how it is doing itself.
     if (m_ui_process_statistics.processes.is_empty()) {
@@ -983,8 +990,32 @@ Vector<WebView::ProcessSnapshot> Application::process_snapshots()
     snapshot.pid = statistics.pid;
     snapshot.type = WebView::ProcessType::UI;
     snapshot.cpu_percent = statistics.cpu_percent;
-    snapshot.memory_usage_bytes = statistics.memory_usage_bytes;
+    // NB: Where the statistics count memory that this process has freed, leave that out as the Hub does for its
+    //     processes, with the same times. That walks every page of this process, so it is measured off the main
+    //     thread for the next time.
+    static constexpr auto measurement_interval = AK::Duration::from_seconds(2);
+    static constexpr auto measurement_lifetime = AK::Duration::from_seconds(6);
+    auto measurement_age = m_ui_memory_in_use->measured_at.map([](auto time) { return MonotonicTime::now() - time; });
+    auto is_measured = measurement_age.has_value() && (*measurement_age <= measurement_lifetime || m_ui_memory_in_use->is_pending);
+    snapshot.memory_usage_bytes = is_measured ? m_ui_memory_in_use->bytes.value_or(statistics.memory_usage_bytes) : statistics.memory_usage_bytes;
     snapshots.append(move(snapshot));
+
+    auto is_due = !measurement_age.has_value() || *measurement_age > measurement_interval;
+    if (Core::Platform::attributed_memory_counts_freed_memory && is_due && !m_ui_memory_in_use->is_pending) {
+        auto thread = Threading::Thread::construct("Memory use"sv, [pid = statistics.pid, memory = m_ui_memory_in_use, event_loop = Core::EventLoop::current_weak()] mutable -> intptr_t {
+            auto bytes = Core::Platform::attributed_memory_in_use_bytes(pid);
+            event_loop->deferred_invoke([bytes, memory = move(memory)] {
+                memory->bytes = bytes;
+                memory->measured_at = MonotonicTime::now();
+                memory->is_pending = false;
+            });
+            return 0;
+        });
+        if (!thread->try_start().is_error()) {
+            thread->detach();
+            m_ui_memory_in_use->is_pending = true;
+        }
+    }
     return snapshots;
 }
 
@@ -1224,11 +1255,12 @@ void Application::initialize_platform_actions(PageOptions const& options)
 {
     if (m_application)
         install_chrome_translator();
-    if (auto* hub = HubConnection::the_if_connected())
-        hub->set_settings_from_hub(m_settings->serialize_json());
-    m_settings->on_persist = [](JsonValue const& settings) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->send_settings_changes(settings);
+    m_settings->on_persist = [this] {
+        auto* hub = HubConnection::the_if_connected();
+        if (!hub)
+            return;
+        if (auto changes = m_settings->take_changes_for_hub(); changes.has_value())
+            hub->async_update_settings(changes->id, move(changes->json));
     };
     m_settings->on_private_force_dark_change = [this](String const& host, Optional<bool> enabled) {
         if (auto* hub = HubConnection::the_if_connected())
@@ -1298,9 +1330,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     m_application->setApplicationDisplayName(QStringLiteral("Gribble"));
     m_application->setWindowIcon(QIcon(QStringLiteral(":/Icons/gribble.png")));
     m_platform_ui_font = QGuiApplication::font();
-    auto qt_version = WebView::version_number_from(StringView { qVersion(), strlen(qVersion()) });
-    auto ui_toolkit = qt_version.is_empty() ? "Qt"_string : MUST(String::formatted("Qt {}", qt_version));
-    WebView::set_ui_toolkit_for_reports(move(ui_toolkit), ak_string_from_qstring(QGuiApplication::platformName()));
+    WebView::set_ui_toolkit_for_reports("Qt"_string, MUST(String::from_utf8(StringView { qVersion(), strlen(qVersion()) })), ak_string_from_qstring(QGuiApplication::platformName()));
 #if defined(AK_OS_MACOS)
     // NB: Qt owns its converters, and deletes them along with the QApplication.
     new PNGMimeConverter;
@@ -1535,11 +1565,14 @@ Optional<String> Application::system_font_family() const
 #endif
 }
 
-BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation, Function<void(BrowserWindow&)> const& arrange)
+BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<TabNavigation> initial_navigation, Function<void(BrowserWindow&)> const& arrange)
 {
     auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id);
     // NB: The Hub hears of the window once, as it shows, with its tabs and its frame as arrange() left them.
     auto batch = window->batch_reports_to_hub();
+
+    if (configuration.allow_scripts_to_close_initial_tabs)
+        window->for_each_tab([](Tab& tab) { tab.view().allow_scripts_to_close(); });
 
     auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == Application::settings().new_tab_page_url();
     if (should_focus_location_editor) {
@@ -1614,6 +1647,8 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
 ExtensionWindow& Application::open_extension_window(URL::URL const& url, String const& extension_name, WindowConfiguration const& configuration)
 {
     auto* window = new ExtensionWindow(qstring_from_ak_string(extension_name), url);
+    if (configuration.allow_scripts_to_close_initial_tabs)
+        window->view().allow_scripts_to_close();
     window->set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
     show_in_front(*window, configuration);
     window->view().load_from_user_input(url);
@@ -2049,7 +2084,7 @@ void Application::finish_private_session_restart()
 
     for (auto const& window : windows) {
         if (window)
-            window->close();
+            window->close_after_checks();
     }
 
     m_private_session_restart_in_progress = false;
@@ -2308,12 +2343,47 @@ void Application::update_feedback_buttons()
     }
 }
 
+void Application::remember_open_file(QString const& path, WebView::IsPrivate is_private)
+{
+    if (!QDir::isAbsolutePath(path))
+        return;
+    settings().set_last_open_directory(ak_byte_string_from_qstring(QFileInfo(path).absolutePath()), is_private);
+}
+
+void Application::show_open_file_picker(QWidget* parent, QString const& title, QString const& name_filter, WebView::IsPrivate is_private, Function<void(QUrl const&)> on_chosen)
+{
+    // NB: A page can close its tab or window, and so destroy the parent, while the user is choosing. The picker must
+    //     not run an event loop of its own then, as a platform's native picker is destroyed inside that loop.
+    auto directory = qstring_from_ak_string(settings().last_open_directory(is_private));
+    auto* dialog = new QFileDialog(parent, title, directory, name_filter);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setFileMode(QFileDialog::ExistingFile);
+
+    QObject::connect(dialog, &QDialog::finished, dialog, [dialog, is_private, on_chosen = move(on_chosen)](int result) {
+        auto urls = dialog->selectedUrls();
+        if (result != QDialog::Accepted || urls.isEmpty())
+            return;
+        remember_open_file(urls.first().toLocalFile(), is_private);
+        on_chosen(urls.first());
+    });
+
+    dialog->open();
+}
+
+void Application::choose_file_to_open(QWidget* parent, WebView::IsPrivate is_private, Function<void(URL::URL)> on_chosen)
+{
+    show_open_file_picker(parent, QObject::tr("Open file"), QObject::tr("All Files (*.*)"), is_private, [on_chosen = move(on_chosen)](QUrl const& file) {
+        if (auto url = ak_url_from_qurl(file); url.has_value())
+            on_chosen(url.release_value());
+    });
+}
+
 void Application::open_file()
 {
     if (!m_active_window) {
-        auto filename = QFileDialog::getOpenFileUrl(nullptr, QObject::tr("Open file"), QDir::homePath(), QObject::tr("All Files (*.*)"));
-        if (auto url = ak_url_from_qurl(filename); url.has_value())
-            new_window({ url.release_value() });
+        choose_file_to_open(nullptr, WebView::IsPrivate::No, [this](URL::URL url) {
+            new_window({ move(url) });
+        });
         return;
     }
 
@@ -2394,7 +2464,8 @@ void Application::finish_quit()
         return;
 
     // Downloads are stopped only once every page has agreed, so a page that keeps the windows open leaves them running.
-    if (!confirm_stop_active_downloads(active_window_if_any())) {
+    auto stop_downloads = prepare_to_stop_active_downloads(active_window_if_any());
+    if (!stop_downloads) {
         cancel_quit();
         return;
     }
@@ -2402,6 +2473,7 @@ void Application::finish_quit()
     // The downloads prompt runs an event loop of its own, in which windows can open or lose their approval too.
     if (ask_windows_yet_to_agree_to_quit())
         return;
+    stop_downloads();
 
     // The session store hears of the quit only once every window has agreed, so a canceled quit never reaches it. In
     // quitting mode, it keeps each window that closes as an open one, for the next launch to recover.
@@ -2411,7 +2483,7 @@ void Application::finish_quit()
     // Each window's pages agreed, so it closes at once; the active window goes last, so no close activates another.
     auto windows = windows_to_quit(m_active_window);
     for (auto* window : windows.in_reverse())
-        window->widget().close();
+        window->close_after_checks();
 
     QApplication::quit();
 }
@@ -2437,11 +2509,10 @@ void Application::cancel_quit()
         m_active_window->report_activation_to_session_store();
 }
 
-bool Application::confirm_stop_active_downloads(QWidget* parent)
+Function<void()> Application::prepare_to_stop_active_downloads(QWidget* parent)
 {
-    auto& downloader = RemoteDownloads::the();
-
-    if (downloader.has_unresumable_downloads()) {
+    auto cancel_unresumable = RemoteDownloads::the().has_unresumable_downloads();
+    if (cancel_unresumable) {
         QPointer<QMessageBox> dialog = new QMessageBox(parent ? parent : active_window_if_any());
         dialog->setWindowTitle(BROWSER_NAME);
         dialog->setIcon(QMessageBox::Warning);
@@ -2452,18 +2523,20 @@ bool Application::confirm_stop_active_downloads(QWidget* parent)
         dialog->setDefaultButton(QMessageBox::Cancel);
         dialog->exec();
         if (!dialog)
-            return false;
+            return {};
 
         auto wants_to_quit = dialog->clickedButton() == quit_button;
         delete dialog;
         if (!wants_to_quit)
-            return false;
-
-        downloader.cancel_unresumable_downloads();
+            return {};
     }
 
-    downloader.pause_active_downloads();
-    return true;
+    return [cancel_unresumable] {
+        auto& downloader = RemoteDownloads::the();
+        if (cancel_unresumable)
+            downloader.cancel_unresumable_downloads();
+        downloader.pause_active_downloads();
+    };
 }
 
 void Application::open_picture_in_picture_window(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size)
@@ -2543,9 +2616,12 @@ static Tab* tab_with_view(u64 view_id, BrowserWindow*& window)
     return window ? window->tab_for_view(*view) : nullptr;
 }
 
-// NB: The Hub asks for no move between a private and a non-private window. This refuses one anyway, as a drag does.
-static Optional<String> private_move_error(BrowserWindow const& window, WebView::IsPrivate target_is_private)
+static Optional<String> move_between_windows_error(BrowserWindow const& window, WebView::IsPrivate target_is_private)
 {
+    // Moving the last tab would have to close the window whose prompt is still open.
+    if (window.is_deciding_on_downloads())
+        return "The window is closing"_string;
+    // NB: The Hub asks for no move between a private and a non-private window. Refuse one anyway, as a drag does.
     if (window.is_private() == target_is_private)
         return {};
     if (target_is_private == WebView::IsPrivate::Yes)
@@ -2564,8 +2640,10 @@ static Optional<String> move_tabs_for_extension(Vector<WebView::TabMove> const& 
         auto* target = as_if<BrowserWindow>(Application::window_with_hub_key(tab_move.window_key));
         if (!tab_with_view(tab_move.view_id, window) || !target)
             return "The tab or the window is gone"_string;
-        if (auto error = private_move_error(*window, target->is_private()); error.has_value())
-            return error;
+        if (target != window) {
+            if (auto error = move_between_windows_error(*window, target->is_private()); error.has_value())
+                return error;
+        }
     }
     for (auto const& tab_move : moves) {
         BrowserWindow* window = nullptr;
@@ -2627,6 +2705,22 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
 {
     using Kind = WebView::WindowRequest::Kind;
 
+    if (request.kind == Kind::RemoveTab) {
+        // The Hub has checked beforeunload. Confirm the same documents are still
+        // there once the user has decided whether to stop any downloads.
+        auto view_id = request.view_id.value_or(0);
+        bool closed = false;
+        if (auto* popup = extension_window_with_view(view_id)) {
+            closed = popup->close_for_extension();
+        } else {
+            BrowserWindow* window = nullptr;
+            if (auto* tab = tab_with_view(view_id, window); tab && !tab->has_pending_close_request())
+                closed = window->close_tab_for_extension(window->tab_index(tab));
+        }
+        on_done(closed ? Optional<String> {} : "The tab was not closed"_string, {});
+        return;
+    }
+
     if (request.view_id.has_value() && extension_window_with_view(*request.view_id)) {
         // The window always shows its only tab.
         if (request.kind == Kind::ActivateTab)
@@ -2655,13 +2749,15 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
             window->pin_tab(*tab);
         else
             window->unpin_tab(*tab);
-        on_done({}, {});
+        auto pin_was_refused = request.kind == Kind::SetTabPinned && request.pinned && !tab->is_pinned();
+        on_done(pin_was_refused ? "Cannot pin a tab while it is closing"_string : Optional<String> {}, {});
         return;
     }
 
     if (request.kind == Kind::OpenWindow) {
         // NB: What the request does not give is as for a window that the user opens.
         auto configuration = configuration_for_new_window();
+        configuration.allow_scripts_to_close_initial_tabs = request.allow_scripts_to_close;
         auto has_bounds = request.left.has_value() || request.top.has_value() || request.width.has_value() || request.height.has_value();
         if (has_bounds || request.state.has_value()) {
             configuration.x = device_pixels(request.left).value_or(configuration.x.value_or(0));
@@ -2671,11 +2767,13 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
             configuration.maximized = false;
         }
         auto is_popup = request.is_popup ? BrowserWindow::IsPopupWindow::Yes : BrowserWindow::IsPopupWindow::No;
-        auto arrange = [&](QWidget& new_window) {
+        auto arrange = [&](HubWindow& new_window) {
+            if (request.title_preface.has_value())
+                new_window.set_title_preface(*request.title_preface);
             if (has_bounds)
-                set_window_frame(new_window, request);
+                set_window_frame(new_window.widget(), request);
             if (request.state.has_value())
-                set_window_state(new_window, *request.state);
+                set_window_state(new_window.widget(), *request.state);
         };
 
         // A page of an extension has controls of its own, while the user needs the address of a website. The new tab page
@@ -2690,7 +2788,7 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
 
         auto is_private = request.is_private ? WebView::IsPrivate::Yes : WebView::IsPrivate::No;
         if (tab) {
-            if (auto error = private_move_error(*window, is_private); error.has_value()) {
+            if (auto error = move_between_windows_error(*window, is_private); error.has_value()) {
                 on_done(move(error), {});
                 return;
             }
@@ -2699,7 +2797,7 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
             if (tab)
                 window->move_tab_to_window(window->tab_index(tab), new_window, 0);
             else if (request.urls.is_empty())
-                new_window.open_new_tab();
+                new_window.open_new_tab(BrowserWindow::TabLocation::end(), request.allow_scripts_to_close);
             arrange(new_window);
         });
 
@@ -2714,6 +2812,8 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
     }
     auto& widget = target->widget();
     if (request.kind == Kind::ChangeWindow) {
+        if (request.title_preface.has_value())
+            target->set_title_preface(*request.title_preface);
         if (request.state.has_value())
             set_window_state(widget, *request.state);
         // NB: A bound that the request does not give stays as it is. The Hub takes bounds only with the normal state.
@@ -2730,14 +2830,8 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
         return;
     }
     // NB: The window closes as when the user closes it, once its pages may close.
-    if (!target->may_stop_active_downloads_on_close()) {
-        on_done("The window was not closed"_string, {});
-        return;
-    }
-    target->request_close_preflight([widget = QPointer { &widget }, on_done = move(on_done)](bool approved) mutable {
-        if (approved && widget)
-            widget->close();
-        on_done(approved ? Optional<String> {} : "The window was not closed"_string, {});
+    target->request_window_close([on_done = move(on_done)](bool closed) {
+        on_done(closed ? Optional<String> {} : "The window was not closed"_string, {});
     });
 }
 
@@ -2904,7 +2998,7 @@ void Application::activate_or_open_tab_with_url(URL::URL const& url)
             tab->view().setFocus();
             return;
         }
-        tab->view().load(url);
+        tab->navigate(url);
         return;
     }
 
@@ -3019,18 +3113,18 @@ void Application::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate
     new_window({ url }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private);
 }
 
-void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) const
+void Application::open_navigation_in_new_tab(TabNavigation navigation, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) const
 {
     auto* window = window_for_new_tab(source_view_id, is_private);
     if (!window) {
-        auto url = navigation.url;
+        auto url = navigation.descriptor.url;
         const_cast<Application&>(*this).new_window({ move(url) }, {}, BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
         return;
     }
 
     // NB: Only a plain HTTP(S) GET waits to load in the background, as other navigations may need their source
     //     document, and a session restore or a duplicated tab could not repeat a POST.
-    auto can_wait_to_load = navigation.url.scheme().is_one_of("http"sv, "https"sv) && navigation.document_resource.has<Empty>();
+    auto can_wait_to_load = navigation.descriptor.url.scheme().is_one_of("http"sv, "https"sv) && navigation.descriptor.document_resource.has<Empty>();
     if (activate_tab == Web::HTML::ActivateTab::No && can_wait_to_load) {
         background_tab_loader().enqueue(window->create_deferred_tab(move(navigation), tab_location_for_opening_source(*window, source_view_id)));
         return;
@@ -3038,7 +3132,7 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
 
     auto* tab = window->try_create_new_tab(activate_tab, tab_location_for_opening_source(*window, source_view_id));
     if (!tab) {
-        auto url = navigation.url;
+        auto url = navigation.descriptor.url;
         const_cast<Application&>(*this).new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
         return;
     }
@@ -3048,16 +3142,19 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
 void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
 {
     auto url = navigation.url;
-    new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
+    new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, TabNavigation { move(navigation), TabNavigation::Source::Hub });
 }
 
 void Application::ask_user_for_download_path(ByteString const& file, IPC::Reply<Optional<ByteString>> reply) const
 {
-    // NB: The suggestion is either an absolute path in the downloads directory or a bare file name.
+    // NB: The suggestion is either an absolute path in the downloads directory or, if there is no such directory, a bare
+    //     file name. A dialog given a directory that does not exist suggests the name of that directory for the file.
     auto suggested_path = LexicalPath { file };
     auto directory = suggested_path.is_absolute()
         ? qstring_from_ak_string(suggested_path.dirname())
         : QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (!QDir { directory }.exists())
+        directory = QDir::homePath();
 
     auto* dialog = new QFileDialog(nullptr, QObject::tr("Select save location"), directory);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -3204,7 +3301,7 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
 #if defined(AK_OS_LINUX)
 void Application::watch_for_replaced_installation()
 {
-    if (!WebView::install_method_traits(WebView::describe_current_system().install_method).is_native_package)
+    if (!WebView::is_installed_as_native_package())
         return;
     // /proc/self/exe stays the file that this process runs, even once another one took its place at its path.
     auto running = Core::System::stat("/proc/self/exe"sv);
@@ -3317,7 +3414,7 @@ void Application::show_update_popover(BrowserWindow& window)
 
     auto text = ui_formatted("You're on {}.", current_version);
     MessagePopover::Action primary { QObject::tr("Download"), open_url(move(release_page)) };
-    if (WebView::install_method_traits(offer.install_method).repository.has_value()) {
+    if (WebView::updates_from_repository(offer.install_method)) {
         text = ui_formatted("You're on {}. Your system's software updater installs it.", current_version);
         primary = release_notes.release_value();
     }
@@ -3396,6 +3493,10 @@ void Application::open_file(String const& path) const
 
 void Application::resolve_external_url_handler(URL::URL const& url, WebView::ExternalURLHandlerCallback callback) const
 {
+    if (external_url_handler_resolver_for_testing) {
+        external_url_handler_resolver_for_testing(url, move(callback));
+        return;
+    }
 #if defined(AK_OS_LINUX)
     Ladybird::resolve_external_url_handler(url, ak_string_from_qstring(QGuiApplication::desktopFileName()), move(callback));
 #elif defined(AK_OS_MACOS)
@@ -3570,7 +3671,7 @@ Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData cons
             // Keep unsupported names so an async read still asks for confirmation when no format is supported.
             // An extra name tells is_clipboard_data_written_by() that the offer isn't the page's own clipboard write.
             ByteString data;
-            if (parsed_mime_type->essence().is_one_of("text/html"sv, "image/png"sv))
+            if (parsed_mime_type->essence().is_one_of("text/html"sv, "image/png"sv, Web::Clipboard::web_custom_data_format))
                 data = ak_byte_string_from_qbytearray(mime_data.data(format));
             representations.empend(move(mime_type), move(data));
         }

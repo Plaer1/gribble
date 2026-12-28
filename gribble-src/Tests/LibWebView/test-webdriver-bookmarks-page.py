@@ -101,6 +101,14 @@ class BookmarksPage:
         # The browser saves the bookmarks before it sends them to the page, so the file is complete by now.
         assert describe(json.loads(self.bookmarks_path.read_text())["items"]) == expected
 
+    def import_bookmarks(self, html):
+        export = self.bookmarks_path.with_suffix(".html")
+        export.write_text(html)
+        (picker_id,) = self.command("element", {"using": "css selector", "value": "#import-file"}).values()
+        self.command(f"element/{picker_id}/value", {"text": str(export)})
+        self.wait_until(lambda: self.script("return window.shownBookmarks?.at(-1).title;"), "Imported Bookmarks")
+        return json.loads(self.bookmarks_path.read_text())["items"][-1]["children"]
+
     def rows(self):
         return self.script("return [...document.querySelectorAll('.row')].map(row => row.dataset.id).join(' ');")
 
@@ -494,6 +502,30 @@ def test_editing_multiple_items(page):
     assert page.selected() == "d"
 
 
+def test_importing_wrapped_bookmark_list(page):
+    (bookmark,) = page.import_bookmarks('<div><DL><DT><A HREF="https://a.example/">A</A></DT></DL></div>')
+    assert bookmark["url"] == "https://a.example/", bookmark
+
+
+def test_importing_safari_bookmarks(page):
+    def child_urls(folder):
+        return [child["url"] for child in folder["children"]]
+
+    folders = page.import_bookmarks("""
+        <DT><H3>Empty Folder</H3>
+        <DT><H3>Favorites</H3>
+        <DL><p><DT><A HREF="https://a.example/">A</A></DL><p>
+        <DT><H3>Bookmarks Menu</H3>
+        <DL><p><DT><A HREF="https://b.example/">B</A></DL><p>
+    """)
+    assert all(item["type"] == "folder" for item in folders), folders
+    assert [(folder["title"], child_urls(folder)) for folder in folders] == [
+        ("Empty Folder", []),
+        ("Favorites", ["https://a.example/"]),
+        ("Bookmarks Menu", ["https://b.example/"]),
+    ], folders
+
+
 def run_test(webdriver_binary):
     # The browser's UI answers about:bookmarks, so there is no such page without it. The offscreen platform lets the UI
     # run with no display, as on CI, unless the environment names another.
@@ -509,6 +541,8 @@ def run_test(webdriver_binary):
         test_deleting_several_items_asks_first,
         test_moving_a_selection_to_a_folder,
         test_editing_multiple_items,
+        test_importing_wrapped_bookmark_list,
+        test_importing_safari_bookmarks,
     ):
         with tempfile.TemporaryDirectory() as directory:
             bookmarks_path = Path(directory) / "config" / "Bookmarks.json"

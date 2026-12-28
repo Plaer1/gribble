@@ -59,6 +59,21 @@ public:
     void when_body_ends(Engine::DeliveryId, GC::Ptr<GC::Function<void(HighResolutionTime::DOMHighResTimeStamp)>> steps);
     void did_end_body(Engine::Event::EndOfBody const&);
     void did_end_fetch();
+    // Whether the fetch's engine is done with it, by when all of its body has arrived, so that there is nothing left to
+    // stop. The body of a response that a service worker made can still arrive then, and an abort cancels it.
+    [[nodiscard]] bool has_nothing_to_stop() const { return m_fetch_ended && !m_handle_fetch_cancel_steps; }
+    // Forgets how to cancel the body, as script has read all of it. Returns whether the fetch's engine is done as well: it
+    // can still be sending the body of the request.
+    bool did_read_body_to_end()
+    {
+        m_handle_fetch_cancel_steps = nullptr;
+        return m_fetch_ended;
+    }
+    // Lets go of the algorithms and of the body of the request, once the fetch's engine is done with it and its response
+    // was processed. The body of the response keeps the controller alive for as long as script holds it.
+    void let_go_of_request();
+    // Sets the steps to run, once, when the fetch's engine is done with it, if there is nothing left to stop.
+    void set_fetch_ended_steps(GC::Ref<GC::Function<void()>> steps) { m_fetch_ended_steps = steps; }
     // https://fetch.spec.whatwg.org/#fetch-controller-abort
     // NB: Aborts the controller without an error. The Rust bindings run the steps, given the realm to create the
     //     fallback error in.
@@ -92,6 +107,11 @@ public:
     // AD-HOC: Whether the preload whose response the fetch consumes reports its own timing to Resource Timing.
     [[nodiscard]] bool preload_reports_timing() const { return m_preload_reports_timing; }
     void set_preload_reports_timing(bool preload_reports_timing) { m_preload_reports_timing = preload_reports_timing; }
+
+    // AD-HOC: Whether the fetch waits for the response of a preload whose entry it consumed. That response comes from
+    //         the fetch of the preload, which this controller does not control.
+    [[nodiscard]] bool waits_for_preloaded_response() const { return m_waits_for_preloaded_response; }
+    void set_waits_for_preloaded_response(bool waits_for_preloaded_response) { m_waits_for_preloaded_response = waits_for_preloaded_response; }
 
     // The network observation of the request the controller's fetch params were created with.
     [[nodiscard]] RefPtr<NetworkObservation> const& network_observation() const { return m_network_observation; }
@@ -160,6 +180,7 @@ private:
     };
     Optional<AwaitedEndOfBody> m_awaited_end_of_body;
     bool m_fetch_ended { false };
+    GC::Ptr<GC::Function<void()>> m_fetch_ended_steps;
 
     // https://fetch.spec.whatwg.org/#fetch-controller-report-timing-steps
     // serialized abort reason (default null)
@@ -192,6 +213,7 @@ private:
 
     bool m_is_keepalive { false };
     bool m_preload_reports_timing { false };
+    bool m_waits_for_preloaded_response { false };
 
     struct StartedFetch {
         Engine::FetchId fetch_id;

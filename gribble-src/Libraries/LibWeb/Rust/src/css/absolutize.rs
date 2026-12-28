@@ -481,27 +481,6 @@ fn canonical_legacy_rgb(value: &StyleValueData) -> Option<StyleValueData> {
     ))
 }
 
-/// Whether `value` is the canonical computed form of a fully-resolved opaque legacy sRGB color, which
-/// computes to itself.
-pub(crate) fn color_function_is_canonical_legacy_rgb(value: &StyleValueData) -> bool {
-    let StyleValueData::ColorFunction(color_function) = value else {
-        return false;
-    };
-    let channel_is_a_byte = |channel: &RetainedStyleValueData| {
-        matches!(channel.optional_data(), Some(StyleValueData::Number { value })
-            if (0.0..=255.0).contains(value) && value.fract() == 0.0)
-    };
-    color_function.color_base.has_color_type
-        && color_function.color_base.color_type == crate::css::color_conversion::RGB
-        && color_function.color_base.color_syntax == COLOR_SYNTAX_LEGACY
-        && !color_function.has_name
-        && color_function.origin_color.optional_data().is_none()
-        && channel_is_a_byte(&color_function.channel_0)
-        && channel_is_a_byte(&color_function.channel_1)
-        && channel_is_a_byte(&color_function.channel_2)
-        && matches!(color_function.alpha.optional_data(), Some(StyleValueData::Number { value }) if *value == 1.0)
-}
-
 /// Port of hsl_to_absolutized_rgb() in ColorFunctionStyleValue.cpp.
 // https://drafts.csswg.org/css-color-4/#hsl-to-rgb
 fn hsl_to_absolutized_rgb(
@@ -2541,7 +2520,7 @@ impl<'a> ElementFacts<'a> {
 
     /// The viewport of the element's document, or none where that has no navigable.
     pub(crate) fn viewport_size(&mut self) -> Option<FfiViewportSize> {
-        FfiViewportSize::of_document(&mut self.main_thread, self.element.document())
+        crate::css::media_features::viewport_size(&mut self.main_thread, self.element.document())
     }
 
     /// What lengths resolve against as the style the element holds computes them, but for its query containers, and
@@ -2648,16 +2627,15 @@ pub(crate) fn absolutize_with_element_facts(
 }
 
 /// What the initial value of a registered custom property computes to in a document with this viewport and base URL,
-/// and whether that depends on the viewport. Returns one strong reference to it.
+/// and whether that depends on the viewport.
 /// https://drafts.css-houdini.org/css-properties-values-api/#calculation-of-computed-values
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_compute_registered_custom_property_initial_value(
-    initial_value: &StyleValueData,
+pub(crate) fn compute_registered_custom_property_initial_value(
+    initial_value: &RetainedStyleValueData,
     viewport_width: f64,
     viewport_height: f64,
-    document_base_url: ak::Span<'_, u8>,
+    document_base_url: &[u8],
     depends_on_viewport_metrics: &mut bool,
-) -> *const StyleValueData {
+) -> RetainedStyleValueData {
     // NB: Our regular computed-value computation already behaves how the calculation of computed values wants.
     let length = FfiLengthResolutionContext {
         resolved_viewport_relative_length: std::ptr::from_mut(depends_on_viewport_metrics),
@@ -2666,10 +2644,9 @@ pub extern "C" fn rust_compute_registered_custom_property_initial_value(
             height: viewport_height,
         })
     };
-    match absolutize_with_element_facts(initial_value, &length, None, document_base_url.as_slice(), None) {
-        Some(Absolutized::Changed(computed)) => computed.into_raw().cast(),
-        // SAFETY: The value is live, and the caller takes the reference.
-        Some(Absolutized::Unchanged) | None => unsafe { crate::css::style_value::retain_style_value(initial_value) },
+    match absolutize_with_element_facts(initial_value.data(), &length, None, document_base_url, None) {
+        Some(Absolutized::Changed(computed)) => computed,
+        Some(Absolutized::Unchanged) | None => initial_value.clone(),
     }
 }
 
@@ -2695,5 +2672,39 @@ mod color_channel_tests {
             };
             assert_eq!(actual.to_bits(), value.to_bits());
         }
+    }
+}
+
+/// https://drafts.csswg.org/css-viewport/#zoom-om
+/// Computed style APIs (i.e., all values returned by getComputedStyle()) that are non-auto and non-percentage lengths
+/// must be unscaled.
+/// The computed value `value` of an element whose effective zoom is `zoom`, with its lengths unscaled, retained for the
+/// caller; null where unscaling changes nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_style_value_unscaled_by_zoom(value: &StyleValueData, zoom: f64) -> *const StyleValueData {
+    if zoom == 1.0 || !zoom.is_normal() || zoom < 0.0 {
+        return std::ptr::null();
+    }
+    let length = crate::css::style_compute::FfiLengthResolutionContext {
+        zoom: 1.0 / zoom,
+        ..Default::default()
+    };
+    let context = crate::css::absolutize::AbsolutizationContext {
+        length: &length,
+        scheme: None,
+        resolved_viewport_relative_length: std::cell::Cell::new(false),
+        tree_counting: None,
+        random_base_values: &[],
+        document_base_url: &[],
+        style_sheet_resource_context: None,
+        current_color: None,
+    };
+    match crate::css::absolutize::absolutize(value, &context) {
+        Some(crate::css::absolutize::Absolutized::Changed(unscaled)) => {
+            let pointer = unscaled.pointer();
+            std::mem::forget(unscaled);
+            pointer
+        }
+        _ => std::ptr::null(),
     }
 }

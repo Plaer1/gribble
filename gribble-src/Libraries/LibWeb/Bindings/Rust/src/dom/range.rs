@@ -124,9 +124,16 @@ pub(crate) struct Range {
 
 impl Wrappable for Range {}
 
-impl Inherits<AbstractRange> for Range {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, core) == 0;
+const _: () = {
+    use crate::bindings::interface::Wrapped;
+    assert!(offset_of!(Range, core) == 0);
+    assert!(Wrapped::<Range>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<AbstractRange>::IMPLEMENTATION_OFFSET_IN_CELL);
+};
 
+// SAFETY: Both implementations are transparent over a core that starts with RangeCore.
+unsafe impl crate::bindings::interface::InlineParent<AbstractRange> for Range {}
+
+impl Inherits<AbstractRange> for Range {
     #[inline(always)]
     fn parent(&self) -> &AbstractRange {
         AbstractRange::from_core(self.core.range())
@@ -514,8 +521,7 @@ fn create_contextual_fragment_from_compliant_input(
     let element = if node_is_a(NodeClassId::Element) {
         Some(*node)
     } else if node_is_a(NodeClassId::Text) || node_is_a(NodeClassId::Comment) {
-        // SAFETY: The node is wrapped before anything calls into C++.
-        unsafe { dom_bindings::parent_element(cx, node.cell()) }.map(node_of)
+        dom_bindings::parent_element(cx, node.cell()).map(node_of)
     } else {
         None
     };

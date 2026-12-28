@@ -13,6 +13,11 @@
 //! An HTML script element keeps its state in its payload, and an SVG script element in its rare extras. C++ keeps the
 //! scripts themselves, and fetches, creates and runs them, for which the steps here call into HTML/HTMLScriptElement.cpp.
 
+use crate::dom::element::block_rendering;
+use crate::dom::element::is_render_blocking;
+use crate::dom::element::unblock_rendering;
+use crate::dom::entry_node::EntryNode;
+use crate::html::html_or_svg_element::nonce;
 use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::RefCell;
@@ -26,6 +31,8 @@ use libwebcommon_rust::mime_sniff::mime_type::is_javascript_mime_type_essence_ma
 
 use super::event_loop::task::TaskSource;
 use super::event_loop::task::queue_an_element_task;
+use crate::dom::attributes::changed_attribute_value;
+use crate::dom::attributes::synchronize_attribute;
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
 use crate::dom::dispatch::ERROR;
@@ -38,6 +45,7 @@ use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
+use crate::dom::hooks::InlineType;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
@@ -54,61 +62,37 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::equals_ignoring_ascii_case;
 use crate::dom::trace::WrappableMember;
-use crate::encoding_detection::standardized_encoding;
-use crate::html::body::changed_attribute_value;
+use crate::encoding_detection::get_an_encoding;
 use crate::html::hyperlink::xlink_href_value;
 use crate::html::image::cors_setting_attribute_from_keyword;
+use crate::html::link::is_potentially_render_blocking;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 unsafe extern "C" {
     /// Tells that the scripts of the parser of `document`, whose script-inserted scripts wait for them, are done or will
     /// not finish.
     fn web_html_document_parser_scripts_are_done(document: NonNull<NodeCell>);
-    /// Whether the steps of getting the Trusted Type compliant string for `script_text`, which is to run as the script
-    /// of `element`, gave a string rather than an exception, with that string in `*compliant_string`, whose reference
-    /// passes to the caller. The sink is "HTMLScriptElement text" where `sink_is_html` says so, and otherwise
-    /// "SVGScriptElement text". NB: Can run script.
-    fn web_html_script_element_get_trusted_type_compliant_text(
-        element: NonNull<NodeCell>,
-        script_text: usize,
-        sink_is_html: bool,
-        compliant_string: &mut usize,
-    ) -> bool;
-    /// Whether the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
-    /// for `element`, "script" and `source_text`.
     fn gribble_filter_inline_script(element: NonNull<NodeCell>, source_text: usize) -> bool;
-    fn web_html_script_element_inline_behavior_is_blocked_by_csp(
-        element: NonNull<NodeCell>,
-        source_text: usize,
-    ) -> bool;
     /// Whether the running script is of a wrapper world other than the main one.
     pub(crate) fn web_html_script_element_running_script_is_of_other_world() -> bool;
-    /// The [[CryptographicNonce]] of `element`, whose reference passes to the caller, where `element` is nonceable, and
-    /// otherwise the empty string.
-    fn web_html_script_element_cryptographic_nonce_if_nonceable(element: NonNull<NodeCell>) -> usize;
-    /// The result of encoding-parsing a URL given `url`, relative to the node document of `element`, which a fetch then
-    /// takes over, or none where it is failure.
-    fn web_html_script_element_encoding_parse_url(element: NonNull<NodeCell>, url: usize) -> Option<NonNull<c_void>>;
-    /// Fetches a classic script for `element`, given `url`, which it takes over, the relevant settings object of its
+    /// Fetches a classic script for `element`, given `url`, the relevant settings object of its
     /// node document, `options`, `cors_setting` and `encoding`, and then marks `element` as ready given the result.
     fn web_html_script_element_fetch_a_classic_script(
         element: NonNull<NodeCell>,
-        url: NonNull<c_void>,
+        url: *const c_void,
         options: &FfiScriptFetchOptions,
         cors_setting: u8,
         encoding: usize,
     );
-    /// Fetches an external module script graph for `element`, given `url`, which it takes over, the relevant settings
+    /// Fetches an external module script graph for `element`, given `url`, the relevant settings
     /// object of its node document and `options`, whose integrity metadata it resolves first where
     /// `resolve_integrity_metadata` says so, and then queues a task that marks `element` as ready given the result.
     fn web_html_script_element_fetch_an_external_module_script_graph(
         element: NonNull<NodeCell>,
-        url: NonNull<c_void>,
+        url: *const c_void,
         options: &FfiScriptFetchOptions,
         resolve_integrity_metadata: bool,
     );
@@ -144,18 +128,6 @@ unsafe extern "C" {
     /// Registers an import map given the relevant global object of `element` and `result`.
     fn web_html_script_element_register_an_import_map(element: NonNull<NodeCell>, result: NonNull<c_void>);
 
-    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#potentially-render-blocking
-    pub(crate) fn web_dom_element_is_potentially_render_blocking(element: NonNull<NodeCell>) -> bool;
-    /// Whether `element` is in the render-blocking element set of its node document.
-    pub(crate) fn web_dom_element_is_render_blocking(element: NonNull<NodeCell>) -> bool;
-    /// https://html.spec.whatwg.org/multipage/dom.html#block-rendering
-    pub(crate) fn web_dom_element_block_rendering(element: NonNull<NodeCell>);
-    /// https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering
-    pub(crate) fn web_dom_element_unblock_rendering(element: NonNull<NodeCell>);
-
-    /// The name of the encoding of `document`, whose reference passes to the caller.
-    /// https://dom.spec.whatwg.org/#concept-document-encoding
-    fn web_dom_document_encoding_or_default(document: NonNull<NodeCell>) -> usize;
     /// Has `document` see whether its parser or "the end" of its parser can go on, now that a script is ready or a style
     /// sheet no longer blocks scripts.
     pub(crate) fn web_dom_document_schedule_html_parser_end_check(document: NonNull<NodeCell>);
@@ -209,6 +181,9 @@ enum StepsToRunWhenTheResultIsReady {
 pub(crate) struct ScriptCore {
     /// The SCRIPT_* flags of the element.
     flags: Cell<u8>,
+    /// Whether the token that the parser made the element from had a duplicate attribute.
+    /// AD-HOC: There is no specified way to know this. See https://github.com/whatwg/html/issues/3257.
+    had_duplicate_attribute_during_tokenization: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-type
     script_type: Cell<ScriptType>,
     /// https://html.spec.whatwg.org/multipage/scripting.html#steps-to-run-when-the-result-is-ready
@@ -223,7 +198,8 @@ pub(crate) struct ScriptCore {
     preparation_time_document: NodeMember,
     /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-delay-load
     document_load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
-    source_line_number: Cell<usize>,
+    /// NB: The line is a u32 so that the element stays small. One past what that holds saturates.
+    source_line_number: Cell<u32>,
     /// https://www.w3.org/TR/trusted-types/#htmlscriptelement-script-text
     script_text: RefCell<ak::Utf16String>,
 }
@@ -248,6 +224,7 @@ impl Default for ScriptCore {
     fn default() -> Self {
         Self {
             flags: Cell::new(SCRIPT_FORCE_ASYNC),
+            had_duplicate_attribute_during_tokenization: Cell::new(false),
             script_type: Cell::new(ScriptType::Null),
             steps_to_run_when_the_result_is_ready: Cell::new(StepsToRunWhenTheResultIsReady::Null),
             result_kind: Cell::new(ScriptResultKind::Uninitialized),
@@ -355,7 +332,7 @@ impl ScriptCore {
     fn document_source_line(&self) -> Option<usize> {
         self.parser_document()?;
         (self.has(SCRIPT_FROM_DOCUMENT_SOURCE) && !self.has(SCRIPT_CHILDREN_CHANGED_BY_API))
-            .then_some(self.source_line_number.get())
+            .then_some(self.source_line_number.get() as usize)
     }
 
     fn parser_document(&self) -> Option<NodeRef> {
@@ -500,14 +477,9 @@ pub(crate) fn set_pending_parsing_blocking_script(
 //          and the scripts that execute when parsing has finished have run, as other browsers do, so that it cannot
 //          run between the parser's scripts.
 /// Makes the script-inserted scripts of `document` wait for the scripts of its parser.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_document_make_script_inserted_scripts_wait_for_parsing(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_html_document_make_script_inserted_scripts_wait_for_parsing(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     ensure_document_scripts(&mut main_thread, document)
         .script_inserted_scripts_wait_for_parsing
         .set(true);
@@ -587,15 +559,14 @@ pub(crate) fn discard_scripts_waiting_for_parsing(document: NodeRef) {
 }
 
 /// Whether the script-inserted scripts of `document` wait for the scripts of its parser.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_document_script_inserted_scripts_wait_for_parsing(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub(super) fn script_inserted_scripts_wait_for_parsing(document: NodeRef) -> bool {
     document_scripts(document).is_some_and(|scripts| scripts.script_inserted_scripts_wait_for_parsing.get())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_document_script_inserted_scripts_wait_for_parsing(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
+    script_inserted_scripts_wait_for_parsing(document)
 }
 
 /// The first script in the list of scripts that will execute when `document` has finished parsing.
@@ -661,51 +632,15 @@ pub(crate) fn script_blocking_style_sheet_set_is_empty(document: NodeRef) -> boo
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_has_a_style_sheet_that_is_blocking_scripts(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_html_has_a_style_sheet_that_is_blocking_scripts(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
     has_a_style_sheet_that_is_blocking_scripts(document)
-}
-
-/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
-///
-/// # Safety
-///
-/// The document and the element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_contains(
-    document: &NodeCell,
-    element: &NodeCell,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: As above.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    script_blocking_style_sheet_set_contains(document, element)
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
 pub(crate) fn script_blocking_style_sheet_set_contains(document: NodeRef, element: NodeRef) -> bool {
     document_scripts(document).is_some_and(|scripts| scripts.script_blocking_style_sheet_set.contains(element))
-}
-
-/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
-///
-/// # Safety
-///
-/// The document and the element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_append(document: &NodeCell, element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: As above.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    script_blocking_style_sheet_set_append(&mut main_thread, document, element);
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
@@ -718,20 +653,6 @@ pub(crate) fn script_blocking_style_sheet_set_append(
     if !set.contains(element) {
         set.push(element);
     }
-}
-
-/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
-///
-/// # Safety
-///
-/// The document and the element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_remove(document: &NodeCell, element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: As above.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    script_blocking_style_sheet_set_remove(document, element);
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
@@ -759,6 +680,13 @@ pub(crate) fn set_force_async(main_thread: &mut MainThread<'_>, element: NodeRef
     script_core(main_thread, element).set(SCRIPT_FORCE_ASYNC, value);
 }
 
+/// Records that the token of the script element `element` had a duplicate attribute.
+pub(crate) fn set_had_duplicate_attribute_during_tokenization(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    script_core(main_thread, element)
+        .had_duplicate_attribute_during_tokenization
+        .set(true);
+}
+
 /// Sets the already started of the script element `element` to `value`.
 /// https://html.spec.whatwg.org/multipage/scripting.html#already-started
 pub(crate) fn set_already_started(main_thread: &mut MainThread<'_>, element: NodeRef, value: bool) {
@@ -782,7 +710,7 @@ pub(crate) fn set_parser_document(
 pub(crate) fn set_source_line_number(main_thread: &mut MainThread<'_>, element: NodeRef, source_line_number: usize) {
     script_core(main_thread, element)
         .source_line_number
-        .set(source_line_number);
+        .set(u32::try_from(source_line_number).unwrap_or(u32::MAX));
 }
 
 /// Sets the script text of the script element `element`.
@@ -883,23 +811,83 @@ fn prepare_script_text(main_thread: &mut MainThread<'_>, element: NodeRef, core:
     if *core.script_text.borrow() != text {
         // INTEROP: Step 2 currently names TrustedScriptURL, but script bodies use the createScript policy callback
         //          in other engines, consistently with the script text setters.
-        let mut compliant_string = 0;
-        // SAFETY: The element is live, and the string is lent for the call.
-        if !unsafe {
-            web_html_script_element_get_trusted_type_compliant_text(
-                element.cell().into(),
-                text.raw_identity(),
-                sink_is_html,
-                &mut compliant_string,
-            )
-        } {
+        let Some(compliant_string) =
+            hooks::trusted_type_compliant_script_text(main_thread, element, &text, sink_is_html)
+        else {
             return false;
-        }
-        // SAFETY: The reference to the string passed to the caller.
-        core.script_text
-            .replace(unsafe { ak::Utf16String::from_raw_owned(compliant_string) });
+        };
+        core.script_text.replace(compliant_string);
     }
     true
+}
+
+/// Whether the script element `element` is nonceable.
+/// https://w3c.github.io/webappsec-csp/#is-element-nonceable
+fn is_element_nonceable(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // SPEC ISSUE 7: This processing is meant to mitigate the risk of dangling markup attacks that steal the nonce from
+    //               an existing element in order to load injected script. It is fairly expensive, however, as it
+    //               requires that we walk through all attributes and their values in order to determine whether the
+    //               script should execute. Here, we try to minimize the impact by doing this check only for script
+    //               elements when a nonce is present, but we should probably consider this algorithm as "at risk"
+    //               until we know its impact. [Issue #w3c/webappsec-csp#98] (https://github.com/w3c/webappsec-csp/issues/98)
+
+    let had_duplicate_attribute = script_core(main_thread, element)
+        .had_duplicate_attribute_during_tokenization
+        .get();
+
+    // 1. If element does not have an attribute named "nonce", return "Not Nonceable".
+    // INTEROP: An element whose [[CryptographicNonce]] was set through the nonce IDL attribute, which intentionally
+    //          does not update the content attribute, is treated as if it had a nonce attribute.
+    if !has_attribute(as_element(main_thread, element), ak::fly_string_raw!("nonce")) && nonce(element).is_empty() {
+        return false;
+    }
+
+    // 2. If element is a script element, then for each attribute of element’s attribute list:
+    // FIXME: File spec issue to ask if this should include SVGScriptElement.
+    synchronize_attribute(main_thread, element, || true);
+    let attributes = element
+        .element_core()
+        .expect("a script element is an element")
+        .attributes();
+    for attribute in attributes {
+        // 1. If attribute’s name contains an ASCII case-insensitive match for "<link", "<script", or "<style", return
+        //    "Not Nonceable".
+        // 2. If attribute’s value contains an ASCII case-insensitive match for "<link", "<script", or "<style", return
+        //    "Not Nonceable".
+        if contains_dangling_markup(attribute.name().as_string().units())
+            || contains_dangling_markup(attribute.value().units())
+        {
+            return false;
+        }
+    }
+
+    // 3. If element had a duplicate-attribute parse error during tokenization, return "Not Nonceable".
+    // 4. Return "Nonceable".
+    !had_duplicate_attribute
+}
+
+/// Whether the string contains an ASCII case-insensitive match for "<link", "<script", or "<style".
+fn contains_dangling_markup(units: ak::Utf16StringUnits<'_>) -> bool {
+    let has_name_at = |start: usize, name: &str| {
+        start + name.len() <= units.len()
+            && name.bytes().enumerate().all(|(index, byte)| {
+                u8::try_from(units.code_unit_at(start + index)).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
+            })
+    };
+    (0..units.len()).any(|index| {
+        units.code_unit_at(index) == u16::from(b'<')
+            && ["link", "script", "style"]
+                .iter()
+                .any(|name| has_name_at(index + 1, name))
+    })
+}
+
+/// The [[CryptographicNonce]] of the script element `element`, where it is nonceable.
+pub(crate) fn cryptographic_nonce_if_nonceable(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+) -> Option<ak::Utf16String> {
+    is_element_nonceable(main_thread, element).then(|| nonce(element))
 }
 
 /// The script fetch options of a script element, as C++ takes them.
@@ -956,12 +944,7 @@ fn script_element_fetch_options(
     // 26. Let cryptographic nonce be el's [[CryptographicNonce]] internal slot's value.
     // AD-HOC: A script element that is not nonceable gets no nonce. Content Security Policy only checks this for inline
     //         scripts, which lets dangling markup take the nonce of a following element to load an external script.
-    // SAFETY: The element is live, and the reference to the string passes to the caller.
-    let cryptographic_nonce = unsafe {
-        ak::Utf16String::from_raw_owned(web_html_script_element_cryptographic_nonce_if_nonceable(
-            element.cell().into(),
-        ))
-    };
+    let cryptographic_nonce = cryptographic_nonce_if_nonceable(main_thread, element).unwrap_or_default();
 
     let is_html_script_element = element.class_id() == NodeClassId::HTMLScriptElement;
     let element = as_element(main_thread, element);
@@ -1027,19 +1010,9 @@ fn encoding_of_charset_attribute(main_thread: &MainThread<'_>, element: NodeRef)
         return None;
     }
     let charset = attribute(as_element(main_thread, element), ak::fly_string_raw!("charset"))?;
-    let label = match charset.units() {
-        Utf16StringUnits::Ascii(bytes) => standardized_encoding(bytes),
-        Utf16StringUnits::Latin1(bytes) if bytes.is_ascii() => standardized_encoding(bytes),
-        Utf16StringUnits::Utf16(units) => {
-            let bytes: Option<Vec<u8>> = units
-                .iter()
-                .map(|&unit| u8::try_from(unit).ok().filter(u8::is_ascii))
-                .collect();
-            standardized_encoding(&bytes?)
-        }
-        Utf16StringUnits::Latin1(_) => None,
-    };
-    Some(ak::Utf16String::from_ascii(label?.as_bytes()))
+    Some(ak::Utf16String::from_ascii(
+        get_an_encoding(charset.units())?.as_bytes(),
+    ))
 }
 
 /// Steps 23 to 32, and the steps of step 33 from step 5 on, of preparing the script element `element`, whose core is
@@ -1052,10 +1025,8 @@ fn fetch_external_script(main_thread: &mut MainThread<'_>, element: NodeRef, cor
     //     charset attribute.
     //     If el does not have a charset attribute, or if getting an encoding failed, then let encoding be el's node
     //     document's the encoding.
-    let encoding = encoding_of_charset_attribute(main_thread, element).unwrap_or_else(|| {
-        // SAFETY: The document is live, and the reference to the string passes to the caller.
-        unsafe { ak::Utf16String::from_raw_owned(web_dom_document_encoding_or_default(document.cell().into())) }
-    });
+    let encoding = encoding_of_charset_attribute(main_thread, element)
+        .unwrap_or_else(|| document.document_core().encoding_or_default());
 
     // 24. Let classic script CORS setting be the current state of el's crossorigin content attribute.
     // NB: The options hold it.
@@ -1073,17 +1044,13 @@ fn fetch_external_script(main_thread: &mut MainThread<'_>, element: NodeRef, cor
     // 5. Let url be the result of encoding-parsing a URL given src, relative to el's node document.
     // 6. If url is failure, then queue an element task on the DOM manipulation task source given el to fire an event
     //    named error at el, and return.
-    // SAFETY: The element is live, and the string is lent for the call.
-    let Some(url) = (unsafe { web_html_script_element_encoding_parse_url(element.cell().into(), src.raw_identity()) })
-    else {
+    let Some(url) = element.document_object().encoding_parse_url(src.as_units()) else {
         return false;
     };
 
     // 7. If el is potentially render-blocking, then block rendering on el.
-    // SAFETY: The element is live.
-    if unsafe { web_dom_element_is_potentially_render_blocking(element.cell().into()) } {
-        // SAFETY: As above.
-        unsafe { web_dom_element_block_rendering(element.cell().into()) };
+    if is_potentially_render_blocking(main_thread, element) {
+        block_rendering(element);
     }
 
     // 8. Set el's delaying the load event to true.
@@ -1093,8 +1060,7 @@ fn fetch_external_script(main_thread: &mut MainThread<'_>, element: NodeRef, cor
     );
 
     // 9. If el is currently render-blocking, then set options's render-blocking to true.
-    // SAFETY: The element is live.
-    if unsafe { web_dom_element_is_render_blocking(element.cell().into()) } {
+    if is_render_blocking(element) {
         options.is_render_blocking = true;
     }
 
@@ -1102,17 +1068,19 @@ fn fetch_external_script(main_thread: &mut MainThread<'_>, element: NodeRef, cor
     //     1. Mark as ready el given result.
     // NB: The fetches call rust_html_mark_script_element_as_ready() once they are complete.
 
+    let ffi_url = liburl_rust::RustUrl::from_url(&url);
+
     // 11. Switch on el's type:
     match core.script_type.get() {
         // -> "classic"
         ScriptType::Classic => {
             // Fetch a classic script given url, settings object, options, classic script CORS setting, encoding, and
             // onComplete.
-            // SAFETY: The element is live, the options and the strings live for the call, which takes over the URL.
+            // SAFETY: The element is live, the options, URL and strings live for the call.
             options.with_ffi(|ffi_options| unsafe {
                 web_html_script_element_fetch_a_classic_script(
                     element.cell().into(),
-                    url,
+                    (&raw const ffi_url).cast(),
                     ffi_options,
                     options.cors_setting,
                     encoding.raw_identity(),
@@ -1126,11 +1094,11 @@ fn fetch_external_script(main_thread: &mut MainThread<'_>, element: NodeRef, cor
             let resolve_integrity_metadata = options.integrity_metadata.is_none();
 
             // Fetch an external module script graph given url, settings object, options, and onComplete.
-            // SAFETY: The element is live, the options live for the call, which takes over the URL.
+            // SAFETY: The element is live, the options and URL live for the call.
             options.with_ffi(|ffi_options| unsafe {
                 web_html_script_element_fetch_an_external_module_script_graph(
                     element.cell().into(),
-                    url,
+                    (&raw const ffi_url).cast(),
                     ffi_options,
                     resolve_integrity_metadata,
                 );
@@ -1155,11 +1123,9 @@ fn fetch_inline_module_script(main_thread: &mut MainThread<'_>, element: NodeRef
     );
 
     // 2. If el is potentially render-blocking:
-    // SAFETY: The element is live.
-    if unsafe { web_dom_element_is_potentially_render_blocking(element.cell().into()) } {
+    if is_potentially_render_blocking(main_thread, element) {
         // 1. Block rendering on el.
-        // SAFETY: As above.
-        unsafe { web_dom_element_block_rendering(element.cell().into()) };
+        block_rendering(element);
 
         // 2. Set options's render-blocking to true.
         options.is_render_blocking = true;
@@ -1250,9 +1216,11 @@ fn mark_as_ready(main_thread: &mut MainThread<'_>, element: NodeRef, result: Scr
 /// The element must be a live script element, the script a live HTML::Script if it is not null, and the call must be
 /// made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_mark_script_element_as_ready(element: &NodeCell, script: Option<NonNull<c_void>>) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub unsafe extern "C" fn rust_html_mark_script_element_as_ready(
+    element: EntryNode<'_>,
+    script: Option<NonNull<c_void>>,
+) {
+    let (mut main_thread, element) = element.enter();
     mark_as_ready(
         &mut main_thread,
         element,
@@ -1262,47 +1230,27 @@ pub unsafe extern "C" fn rust_html_mark_script_element_as_ready(element: &NodeCe
 
 /// Whether the script element `element` is parser-inserted.
 /// https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
-///
-/// # Safety
-///
-/// The element must be a live script element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_script_element_is_parser_inserted(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    script_core(&mut main_thread, element).parser_document().is_some()
+pub(crate) fn is_parser_inserted(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    script_core(main_thread, element).parser_document().is_some()
 }
 
 /// https://html.spec.whatwg.org/multipage/scripting.html#ready-to-be-parser-executed
-///
-/// # Safety
-///
-/// The element must be a live script element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_script_element_is_ready_to_be_parser_executed(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_html_script_element_is_ready_to_be_parser_executed(element: EntryNode<'_>) -> bool {
+    let (mut main_thread, element) = element.enter();
     is_ready_to_be_parser_executed(&mut main_thread, element)
 }
 
-/// Whether `element`, an HTML script element, is implicitly potentially render-blocking.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#implicitly-potentially-render-blocking
-///
-/// # Safety
-///
-/// The element must be a live HTML script element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_script_is_implicitly_potentially_render_blocking(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    let core = script_core(&mut main_thread, element);
+pub(super) fn is_implicitly_potentially_render_blocking(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    let core = script_core(main_thread, element);
 
     // A script element el is implicitly potentially render-blocking if el's type is "classic", el is parser-inserted,
     // and el does not have an async or defer attribute.
     core.script_type.get() == ScriptType::Classic
         && core.parser_document().is_some()
-        && !has_content_attribute(&main_thread, element, ak::fly_string_raw!("async"))
-        && !has_content_attribute(&main_thread, element, ak::fly_string_raw!("defer"))
+        && !has_content_attribute(main_thread, element, ak::fly_string_raw!("async"))
+        && !has_content_attribute(main_thread, element, ak::fly_string_raw!("defer"))
 }
 
 fn has_content_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: usize) -> bool {
@@ -1547,10 +1495,7 @@ pub(crate) fn prepare_script(main_thread: &mut MainThread<'_>, element: NodeRef)
     //     Security Policy? algorithm returns "Blocked" when given el, cspType, and source text, then return [CSP]
     if !has_source_attribute(main_thread, element) {
         let source_text = core.script_text.borrow().clone();
-        // SAFETY: The element is live, and the string lives for the call.
-        if unsafe {
-            web_html_script_element_inline_behavior_is_blocked_by_csp(element.cell().into(), source_text.raw_identity())
-        } {
+        if hooks::inline_behavior_is_blocked(main_thread, element, InlineType::Script, source_text.raw_identity()) {
             return;
         }
     }
@@ -1715,8 +1660,7 @@ pub(crate) fn prepare_script(main_thread: &mut MainThread<'_>, element: NodeRef)
             );
 
             // 2. Block rendering on el.
-            // SAFETY: The element is live.
-            unsafe { web_dom_element_block_rendering(element.cell().into()) };
+            block_rendering(element);
 
             // 3. Set el's steps to run when the result is ready to the following: set el's ready to be
             //    parser-executed to true. (The parser will handle executing the script.)
@@ -1768,8 +1712,7 @@ pub(crate) fn execute_script(main_thread: &mut MainThread<'_>, element: NodeRef)
     }
 
     // 3. Unblock rendering on el.
-    // SAFETY: The element is live.
-    unsafe { web_dom_element_unblock_rendering(element.cell().into()) };
+    unblock_rendering(main_thread, element);
 
     // 3. If el's result is null, then fire an event named error at el, and return.
     let result = core.result();
@@ -1925,6 +1868,7 @@ pub(crate) fn children_changed_steps(
     element: NodeRef,
     kind: ChildrenChangeKind,
     _removed_child: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     let core = script_core(main_thread, element);
     if !core.has(SCRIPT_PARSER_IS_CHANGING_CHILDREN) {

@@ -7,16 +7,15 @@
 //! PictureInPictureEvent, https://w3c.github.io/picture-in-picture/#pictureinpictureevent
 
 use core::ffi::c_void;
-use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::picture_in_picture::picture_in_picture_window::PictureInPictureWindow;
 
@@ -34,25 +33,18 @@ pub(crate) struct PictureInPictureEvent {
     picture_in_picture_window: Ref<PictureInPictureWindow>,
 }
 
-impl Inherits<Event> for PictureInPictureEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(PictureInPictureEvent, Event, event);
 
 impl Wrappable for PictureInPictureEvent {}
 
 impl PictureInPictureEvent {
     pub(crate) fn create(
         vm: &Vm,
-        time_stamp: f64,
         event_name: &Utf16String,
         event_init: &EventInit,
         picture_in_picture_window: Ref<PictureInPictureWindow>,
     ) -> Ref<PictureInPictureEvent> {
-        let event = Event::new_at::<PictureInPictureEvent>(time_stamp, event_name, event_init);
+        let event = Event::new::<PictureInPictureEvent>(event_name, event_init);
         allocate(vm, |_| PictureInPictureEvent {
             event,
             picture_in_picture_window,
@@ -66,7 +58,6 @@ impl PictureInPictureEvent {
     ) -> WebIdlResult<Ref<PictureInPictureEvent>> {
         Ok(Self::create(
             cx.vm(),
-            current_high_resolution_time(cx.realm()),
             &r#type,
             &event_init_dict.parent,
             event_init_dict.picture_in_picture_window,
@@ -83,7 +74,6 @@ impl PictureInPictureEvent {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_picture_in_picture_event_create(
-    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
     bubbles: bool,
     cancelable: bool,
@@ -97,12 +87,6 @@ pub extern "C" fn web_rust_picture_in_picture_event_create(
         composed,
     };
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = PictureInPictureEvent::create(
-        vm,
-        time_stamp,
-        &r#type,
-        &event_init,
-        window.object::<PictureInPictureWindow>(),
-    );
+    let event = PictureInPictureEvent::create(vm, &r#type, &event_init, window.object::<PictureInPictureWindow>());
     cell_into_abi(event)
 }

@@ -32,7 +32,7 @@ use libjs_rust::api::{
     length_of_array_like, make_data_view_with_buffer_witness_record, make_typed_array_with_buffer_witness_record,
     regexp_create,
 };
-use libwebcommon_rust::html::serialization_records::SerializationType;
+use libwebcommon_rust::html::serialization_records::{SerializationType, ValueTag};
 
 use crate::bindings::interface::{
     Interface, Ref, implementation_if_wrapper, implementation_of, is_exact_wrapper, with_temporary_execution_context,
@@ -49,7 +49,6 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::html::image_bitmap::ImageBitmap;
 use crate::html::message_port::MessagePort;
 use crate::html::offscreen_canvas::OffscreenCanvas;
-use crate::html::serialization_tag::ValueTag;
 use crate::html::structured_serialize::cpp::{
     SharedPixelBuffers, current_settings_object_agent_cluster,
     current_settings_object_cross_origin_isolated_capability, data_clone_error_from_serialization_error,
@@ -1349,13 +1348,13 @@ impl Deserializer<'_, '_, '_> {
                     self.serialized
                         .array_buffer_sharing_side_table_entry(vm, side_table_index, bytes.len(), true)
                 {
-                    array_buffer.set_max_byte_length(max_byte_length);
+                    array_buffer.set_max_byte_length(vm, max_byte_length);
                     value = Value::from_object(array_buffer);
                     break 'growable_shared_array_buffer;
                 }
 
                 let data = array_buffer_from_bytes(vm, realm, bytes, ArrayBufferShared::Yes)?;
-                data.set_max_byte_length(max_byte_length);
+                data.set_max_byte_length(vm, max_byte_length);
 
                 value = Value::from_object(data);
             }
@@ -1382,7 +1381,7 @@ impl Deserializer<'_, '_, '_> {
                 }
 
                 let data = array_buffer_from_bytes(vm, realm, bytes, ArrayBufferShared::No)?;
-                data.set_max_byte_length(max_byte_length);
+                data.set_max_byte_length(vm, max_byte_length);
 
                 value = Value::from_object(data);
             }
@@ -1981,7 +1980,7 @@ pub(crate) fn structured_deserialize_with_transfer_internal(
         }
 
         let data = array_buffer_from_bytes(vm, target_realm, bytes, ArrayBufferShared::No)?;
-        data.set_max_byte_length(max_byte_length);
+        data.set_max_byte_length(vm, max_byte_length);
 
         value = Value::from_object(data);
     }

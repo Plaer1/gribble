@@ -130,14 +130,14 @@ public:
     }
 
     struct Frame {
-        u64 frame_id { 0 };
         u32 buffer_index { 0 };
         MonotonicTime captured_at;
         // As the buffer held it when the frame arrived.
         ByteBuffer picture;
+        IPC::Reply<> reply;
     };
 
-    void release(u64 frame_id) { async_release_frame(frame_id); }
+    void release(Frame& frame) { frame.reply(); }
 
     Vector<i64> capture_times() const
     {
@@ -171,13 +171,13 @@ private:
         ++start_count;
     }
 
-    virtual void frame_captured(u64 frame_id, u32 buffer_index, MonotonicTime captured_at) override
+    virtual void frame_captured(u32 buffer_index, MonotonicTime captured_at, IPC::Reply<> reply) override
     {
         ByteBuffer picture;
         auto size = i420_size(width, height);
         if (buffer_index < buffers.size() && buffers[buffer_index].size() >= size)
             picture = MUST(ByteBuffer::copy(buffers[buffer_index].data<u8>(), size));
-        frames.append({ frame_id, buffer_index, captured_at, move(picture) });
+        frames.append({ buffer_index, captured_at, move(picture), move(reply) });
     }
 };
 
@@ -269,9 +269,8 @@ struct CameraStreams {
 
     TestReader& attach_reader(u64 stream_id)
     {
-        auto paired = MUST(IPC::Transport::create_paired());
-        client->async_attach_capture_stream_reader(stream_id, move(paired.remote_handle));
-        auto reader = adopt_ref(*new TestReader(move(paired.local)));
+        auto [reader, writer_end] = MUST(IPC::open_channel<TestReader>());
+        client->async_attach_capture_stream_reader(stream_id, writer_end);
         readers.append(reader);
         VERIFY(wait_until([&] { return reader->start_count > 0; }));
         return *reader;
@@ -294,7 +293,7 @@ struct CameraStreams {
     void deliver_at(i64 nanoseconds) { deliver(at(nanoseconds), next_luma++); }
 
     // Gives frames until one reaches the reader, as many as it takes for the server to see a release.
-    Optional<TestReader::Frame> deliver_until_a_frame_arrives(TestReader& reader)
+    Optional<TestReader::Frame const&> deliver_until_a_frame_arrives(TestReader& reader)
     {
         auto frame_count = reader.frames.size();
         auto deadline = MonotonicTime::now() + AK::Duration::from_seconds(10);
@@ -339,7 +338,6 @@ TEST_CASE(a_reader_maps_the_announced_buffers_and_finds_each_picture_in_one)
         picture[i] = static_cast<u8>(i + 1);
     streams.camera().frame_arrived({ .format = PixelFormat::I420, .width = WIDTH, .height = HEIGHT, .data = picture, .bytes_per_row = WIDTH, .captured_at = at(1234) });
     EXPECT(streams.wait_until([&] { return reader.frames.size() == 1; }));
-    EXPECT_EQ(reader.frames[0].frame_id, 1u);
     EXPECT_EQ(reader.frames[0].captured_at, at(1234));
     EXPECT(reader.frames[0].picture.bytes() == picture.bytes());
 }
@@ -352,9 +350,6 @@ TEST_CASE(a_reader_that_holds_every_buffer_gets_no_frame_until_it_releases_one)
     for (i64 i = 0; i < 3; ++i)
         streams.deliver_at(frame_time(i));
     EXPECT(streams.wait_until([&] { return reader.frames.size() == 3; }));
-    EXPECT_EQ(reader.frames[0].frame_id, 1u);
-    EXPECT_EQ(reader.frames[1].frame_id, 2u);
-    EXPECT_EQ(reader.frames[2].frame_id, 3u);
     EXPECT_NE(reader.frames[0].buffer_index, reader.frames[1].buffer_index);
     EXPECT_NE(reader.frames[1].buffer_index, reader.frames[2].buffer_index);
     EXPECT_NE(reader.frames[0].buffer_index, reader.frames[2].buffer_index);
@@ -365,11 +360,10 @@ TEST_CASE(a_reader_that_holds_every_buffer_gets_no_frame_until_it_releases_one)
     streams.next_capture_time = frame_time(3);
     streams.deliver_at(streams.next_capture_time);
 
-    reader.release(reader.frames[1].frame_id);
+    reader.release(reader.frames[1]);
     auto frame = streams.deliver_until_a_frame_arrives(reader);
     EXPECT(frame.has_value());
     EXPECT_EQ(frame->buffer_index, reader.frames[1].buffer_index);
-    EXPECT_EQ(frame->frame_id, 4u);
     EXPECT(first_sample(*frame) > 4);
     // The pictures the reader still holds are as they were.
     EXPECT_EQ(reader.buffers[reader.frames[0].buffer_index].data<u8>()[0], 1);
@@ -393,9 +387,8 @@ TEST_CASE(a_reader_attached_before_the_camera_opens_is_ignored)
 {
     CameraStreams streams;
     streams.create_stream(1);
-    auto paired = MUST(IPC::Transport::create_paired());
-    streams.client->async_attach_capture_stream_reader(1, move(paired.remote_handle));
-    auto early_reader = adopt_ref(*new TestReader(move(paired.local)));
+    auto [early_reader, writer_end] = MUST(IPC::open_channel<TestReader>());
+    streams.client->async_attach_capture_stream_reader(1, writer_end);
     streams.settle();
 
     streams.camera().format_decided(WIDTH, HEIGHT, 30);
@@ -426,7 +419,6 @@ TEST_CASE(a_replacement_reader_gets_every_buffer_and_the_next_frame)
         streams.deliver_at(frame_time(i));
     EXPECT(streams.wait_until([&] { return second_reader.frames.size() == 3; }));
     EXPECT_EQ(second_reader.capture_times(), (Vector<i64> { frame_time(5), frame_time(7), frame_time(9) }));
-    EXPECT_EQ(second_reader.frames[0].frame_id, 1u);
     EXPECT_EQ(first_reader.frames.size(), 3u);
 }
 

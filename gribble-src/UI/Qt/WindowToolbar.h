@@ -156,6 +156,7 @@ private:
 
     BrowserWindow& browser_window() const;
     void show_tab(Tab&);
+    void show_identity_menu();
     void show_location_edit(LocationEdit*);
     void update_location_leading_controls();
     void place_menu_button();
@@ -247,6 +248,9 @@ private:
     ReloadButton* m_reload_button { nullptr };
     QAction* m_home_action { nullptr };
     QToolButton* m_home_button { nullptr };
+
+    QToolButton* m_identity_button { nullptr };
+    QPointer<QMenu> m_identity_menu;
 
     DownloadsButton* m_downloads_button { nullptr };
     QPointer<DownloadsPopover> m_downloads_popover;

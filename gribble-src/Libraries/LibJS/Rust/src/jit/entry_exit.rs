@@ -75,8 +75,7 @@ pub fn enter_jit_code(vm: &Vm, frame: NonNull<ExecutionContext>) -> JitResult {
     let executable = executable_of(frame_ref);
     // NB: The executable keeps its code attached while JIT code may run frames of it, even if it is discarded
     //     meanwhile (see Executable::detach_discarded_jit_code_if_unused()).
-    let entry = executable.jit_code(vm).expect("the executable has JIT code").entry();
-    enter_from_native_code(vm, frame, entry)
+    enter_from_native_code(vm, frame, executable.jit_entry(vm))
 }
 
 /// Continues the running frame, which the interpreter is running at the loop back edge `pc`, in its executable's JIT
@@ -275,9 +274,11 @@ pub unsafe extern "C" fn libjs_jit_push_inlined_call_frames(
     translate::materialize_call_site_frames(vm, root, site, frame_pointer, None).as_ptr()
 }
 
-/// Called by compiled code when the callee of a direct call at an inlined call site did not return to it: materializes
-/// the frames of the call's inlined calls below the callee's frame, and finishes the call in the innermost one like
-/// `libjs_jit_finish_direct_call()`.
+/// Called by compiled code when the callee of a direct call at an inlined call site did not return to it: runs the
+/// callee's frame to completion in the interpreter as needed. If the callee returned, returns its value like JIT code
+/// does, with the callee's frame still the running one. If it threw, materializes the frames of the call's inlined
+/// calls below the callee's frame, finishes the call in the innermost one like `libjs_jit_finish_direct_call()`, and
+/// returns the slow path control word with another status.
 ///
 /// # Safety
 ///
@@ -290,11 +291,26 @@ pub unsafe extern "C" fn libjs_jit_finish_inlined_direct_call(
     site: u32,
     frame_pointer: u64,
     status: u64,
-) -> i64 {
+) -> JitResult {
     // SAFETY: JIT code passes live pointers.
     let vm_ref = unsafe { &*vm };
     let root = NonNull::new(frame).expect("JIT code passes its frame");
     let callee = call_site_callee_frame(vm_ref, root);
+    let mut status = status;
+    // OPTIMIZATION: Stack walks find the inlined calls through the callee's frame, as while compiled callees run, so
+    //               only an exception needs their frames. A debugger looks into them, too.
+    if !vm_ref.debugging_enabled() {
+        super::calls::run_direct_call_frames(vm_ref, root, status);
+        assert_eq!(vm_ref.running_execution_context(), Some(callee));
+        let callee_ref = frame_of(callee);
+        if callee_ref.register(register::EXCEPTION).get() == Value::EMPTY {
+            return JitResult {
+                value: callee_ref.register(register::RETURN_VALUE).get().to_raw(),
+                status: EntryStatus::Returned,
+            };
+        }
+        status = EntryStatus::ExitInterpreter as u64;
+    }
     let innermost = translate::materialize_call_site_frames(vm_ref, root, site, frame_pointer, Some(callee));
     let pc = executable_of(frame_of(root))
         .jit_code(vm_ref)
@@ -303,7 +319,11 @@ pub unsafe extern "C" fn libjs_jit_finish_inlined_direct_call(
         .frame(0)
         .pc();
     // SAFETY: The innermost frame of the inlined calls is the call's frame now.
-    unsafe { super::calls::libjs_jit_finish_direct_call(vm, innermost.as_ptr(), pc, status) }
+    let control = unsafe { super::calls::libjs_jit_finish_direct_call(vm, innermost.as_ptr(), pc, status) };
+    JitResult {
+        value: control as u64,
+        status: EntryStatus::Resume,
+    }
 }
 
 /// Called by compiled code when the native function of a native call at an inlined call site threw: materializes the
@@ -333,7 +353,7 @@ pub unsafe extern "C" fn libjs_jit_inlined_raw_native_exception(
     //     site, whose realm the runtime unwinds to.
     vm.head.current_realm.set(frame_of(root).realm());
     translate::materialize_call_site_frames(vm, root, site, frame_pointer, Some(native_frame));
-    crate::interpreter::slow_paths::calls::handle_raw_native_exception(vm, Value::from_bits(exception)).0
+    crate::interpreter::slow_paths::calls::handle_raw_native_exception(vm, Value::from_bits(exception)).to_bits()
 }
 
 /// Called by JIT code that never created the arguments object of the frame (whose arguments are unchanged) when it

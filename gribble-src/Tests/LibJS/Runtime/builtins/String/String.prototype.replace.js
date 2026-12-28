@@ -325,10 +325,19 @@ test("repeated literal replacements still perform every conversion and callback"
 
 test("literal replacement chains survive eviction and collection", () => {
     const source = "0123456789".repeat(4);
-    for (let i = 0; i < 600; ++i) {
+    for (let i = 0; i < 1200; ++i) {
         const replacement = String(i);
         const first = source.replace("012", replacement);
         expect(first.replace("3456", "!")).toBe(replacement + "!" + source.slice(7));
-        if (i === 300) gc();
+        if (i === 600) gc();
     }
+});
+
+test("many group references without an end or without named captures", () => {
+    const references = "$<".repeat(100_000);
+    expect("abc".replace("b", references) === `a${references}c`).toBeTrue();
+    expect("abc".replaceAll("b", references) === `a${references}c`).toBeTrue();
+    expect("abc".replace(/b/, `${references}>$&`) === `a${references}>bc`).toBeTrue();
+    expect("abc".replace(/(?<group>b)/, references) === `a${references}c`).toBeTrue();
+    expect("abc".replace(/(?<group>b)/, `$<group>$<group>${references}$&$1`) === `abb${references}bbc`).toBeTrue();
 });

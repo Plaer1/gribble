@@ -20,15 +20,14 @@ use libjs_rust::api::{
     Throw, Trace, Utf16View, Value, Vm, utf16_formatted,
 };
 use liburl_rust::{RustUrl, Url};
+use libweb_rust::domurl;
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::settings_object_argument;
-use crate::bindings::interface::with_temporary_execution_context;
+use crate::bindings::interface::{report_an_exception_to_global_object, with_temporary_execution_context};
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::realm_data::{RealmData, realm_data};
-use crate::domurl::url::parse_url;
 use crate::html::debug_output::output_debug_message;
-use crate::html::exception_reporting::report_the_exception;
 use crate::html::fetching::resolve_a_url_like_module_specifier;
 
 /// A key of an ordered map, where a key that is code unit less than another is greater than it, so that iterating the
@@ -358,7 +357,7 @@ fn sort_and_normalize_scopes(
 
         // 2. Let scopePrefixURL be the result of URL parsing scopePrefix with baseURL.
         // 3. If scopePrefixURL is failure, then:
-        let Some(scope_prefix_url) = parse_url(Utf16View::of_string(&scope_prefix), Some(base_url)) else {
+        let Some(scope_prefix_url) = domurl::parse(scope_prefix.as_units(), Some(base_url.as_url_ref()), None) else {
             // 1. The user agent may report a warning to the console that the scope prefix URL was not parseable.
             report_a_warning(&utf16_formatted(
                 "The scope prefix URL ({}) was not parseable",
@@ -635,7 +634,7 @@ pub unsafe extern "C" fn web_html_register_an_import_map(
                 ),
                 ParseError::Threw(exception) => *exception,
             };
-            with_temporary_execution_context(realm, || report_the_exception(vm, exception, realm));
+            with_temporary_execution_context(realm, || report_an_exception_to_global_object(realm, exception));
         }
         // 2. Merge existing and new import maps, given global and result's import map.
         ImportMapParseResult::ImportMap(import_map) => {

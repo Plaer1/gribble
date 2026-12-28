@@ -17,7 +17,10 @@ use crate::runtime::abstract_operations::{
     SYMBOL_SPECIES_GETTER, call_function_object, construct, get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
-use crate::runtime::array_iterator::packed_array_iteration_is_unobservable;
+use crate::runtime::array_iterator::{
+    builtin_array_iterator_after_steps, iterated_array_like_element, iterated_array_like_length,
+    makes_builtin_array_iterator, packed_array_iteration_is_unobservable,
+};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
@@ -284,12 +287,57 @@ impl ArrayConstructor {
                 Array::create(vm, realm, 0, None).must().upcast()
             };
 
-            // c. Let iteratorRecord be ? GetIteratorFromMethod(items, usingIterator).
-            let iterator = get_iterator_from_method_impl(vm, items, using_iterator)?;
-
             // d. Let k be 0.
-            // e. Repeat,
             let mut k: u64 = 0;
+
+            // c. Let iteratorRecord be ? GetIteratorFromMethod(items, usingIterator).
+            // OPTIMIZATION: The builtin array iterator reads the length of its array-like and then one element at each
+            //               step. Nothing but that can be observed while nothing closes the iterator, so the steps
+            //               run here without an iterator, for the elements that are appended to the intrinsic array.
+            let iterator = if constructor_is_intrinsic_array
+                && items.is_object()
+                && makes_builtin_array_iterator(vm, realm, &items.as_object(), using_iterator)
+            {
+                let array_like = items.as_object();
+
+                // OPTIMIZATION: The loop that calls mapfn is written in JavaScript, where the calls need no native
+                //               frames.
+                if let Some(mapfn) = mapfn {
+                    call_function_object(
+                        vm,
+                        realm
+                            .intrinsics()
+                            .map_array_iterator_values_abstract_operation_function(vm)
+                            .upcast(),
+                        Value::UNDEFINED,
+                        &[
+                            Value::from_object(array),
+                            items,
+                            Value::from_bool(array_like.is_typed_array()),
+                            Value::from_object(mapfn),
+                            this_arg,
+                        ],
+                    )?;
+                    return Ok(Value::from_object(array));
+                }
+
+                while k < u64::from(u32::MAX) {
+                    if k >= iterated_array_like_length(vm, &array_like)? {
+                        // NB: The array has the k elements that were appended to it, so its length is k.
+                        return Ok(Value::from_object(array));
+                    }
+                    let value = iterated_array_like_element(vm, &array_like, k)?;
+                    array.indexed_append(value, DEFAULT_ATTRIBUTES);
+                    k += 1;
+                }
+
+                // NB: The steps below take over.
+                builtin_array_iterator_after_steps(vm, realm, items, k)
+            } else {
+                get_iterator_from_method_impl(vm, items, using_iterator)?
+            };
+
+            // e. Repeat,
             loop {
                 // i. If k ≥ 2^53 - 1, then
                 if k as f64 >= MAX_ARRAY_LIKE_INDEX {
@@ -311,7 +359,11 @@ impl ArrayConstructor {
                 // iv. If next is DONE, then
                 let Some(next) = next else {
                     // 1. Perform ? Set(A, "length", 𝔽(k), true).
-                    array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
+                    // OPTIMIZATION: The intrinsic result array has the k elements that were appended to it, so its
+                    //               length is k already.
+                    if !(constructor_is_intrinsic_array && k <= u64::from(u32::MAX)) {
+                        array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
+                    }
 
                     // 2. Return A.
                     return Ok(Value::from_object(array));

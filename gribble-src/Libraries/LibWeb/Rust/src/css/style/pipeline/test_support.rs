@@ -34,6 +34,7 @@ fn resolve_font() -> HeldResolvedFont {
         x_height: 8.0,
         cap_height: 11.0,
         zero_advance: 8.0,
+        ideographic_advance_or_nan: f32::NAN,
         font_size_adjust_from_font: 0.0,
     })
 }
@@ -61,6 +62,7 @@ pub(super) fn hosted_engine() -> StyleEngine {
         cap_height: 11.0,
         zero_advance: 8.0,
         line_height: 18.0,
+        ideographic_advance: 16.0,
     });
     engine
 }
@@ -80,7 +82,7 @@ thread_local! {
 /// The atom of `name`, as the host interns the names elements carry and selectors test.
 pub(super) fn atom(engine: &mut StyleEngine, name: &str) -> StyleAtomID {
     let string = ak::Utf16FlyString::from_utf16(&name.encode_utf16().collect::<Vec<_>>());
-    let atom = engine.intern_atom(string.raw_identity());
+    let atom = engine.atoms.intern(&string);
     // NB: Each engine has atoms of its own, so the name of an atom is the one interned last.
     NAMES.with_borrow_mut(|names| {
         names.strings.push(string);
@@ -274,7 +276,7 @@ pub(super) struct ParsedRule {
 pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
     use crate::css::css_tokenizer::TokenizerInput;
     use crate::css::parser::syntax_parser::parse_shared_stylesheet;
-    use crate::css::rule::{NativeRuleList, NativeRuleType, rust_rule_list_count, rust_rule_type};
+    use crate::css::rule::{NativeRuleList, NativeRuleType, rust_rule_list_count};
     let units: Vec<_> = source.encode_utf16().collect();
     // NB: A random function parses only where its declaration is numbered, as the host numbers
     //     those of a sheet.
@@ -290,7 +292,7 @@ pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
         .map(|index| {
             let rule = rules.rule_at(index);
             assert!(
-                matches!(rust_rule_type(&rule), NativeRuleType::Style),
+                matches!(rule.cssom_type(), NativeRuleType::Style),
                 "only style rules are published: {source:?}"
             );
             ParsedRule {

@@ -7,7 +7,6 @@
 
 //! DragEvent, https://html.spec.whatwg.org/multipage/dnd.html#the-dragevent-interface
 
-use core::mem::offset_of;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -17,9 +16,10 @@ use libweb_rust::dom::event::EventKind;
 use super::data_transfer::DataTransfer;
 use super::drag_data_store::{DragDataStore, Mode};
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInterface;
+use crate::dom::event::inherits_event;
 use crate::ui_events::mouse_event::{MouseEvent, MouseEventData, MouseEventInit};
 use crate::ui_events::ui_event::UIEvent;
 
@@ -37,13 +37,7 @@ pub(crate) struct DragEvent {
     data_drag_store_was_changed: bool,
 }
 
-impl Inherits<MouseEvent> for DragEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, mouse_event) == 0;
-
-    fn parent(&self) -> &MouseEvent {
-        &self.mouse_event
-    }
-}
+inherits_event!(DragEvent, MouseEvent, mouse_event);
 
 impl Wrappable for DragEvent {}
 
@@ -61,8 +55,8 @@ impl DragEvent {
         })
     }
 
-    pub(crate) fn create_for_create_event(vm: &Vm, time_stamp: f64) -> Ref<Self> {
-        let ui_event = UIEvent::new_for_create_event::<Self>(EventKind::MouseEvent, time_stamp);
+    pub(crate) fn create_for_create_event(vm: &Vm) -> Ref<Self> {
+        let ui_event = UIEvent::new_for_create_event::<Self>(EventKind::MouseEvent);
         Self::create(vm, MouseEvent::new(ui_event, MouseEventData::default()), None, false)
     }
 
@@ -72,7 +66,7 @@ impl DragEvent {
         init: DragEventInit,
     ) -> WebIdlResult<Ref<Self>> {
         let mouse = &init.parent;
-        let mouse_event = mouse.create_event::<Self>(cx.realm(), &name, EventKind::MouseEvent);
+        let mouse_event = mouse.create_event::<Self>(&name, EventKind::MouseEvent);
         let object = Self::create(cx.vm(), mouse_event, init.data_transfer, false);
         object.event().set_related_target_to_wrapped(mouse.related_target);
         Ok(object)

@@ -250,10 +250,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
         if (!m_site_specific_settings_available)
             return;
         m_settings.remove_autoplay_site_filter(m_origin);
-        if (m_is_private)
-            m_settings.reset_private_force_dark_for_host(m_host);
-        else
-            m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
+        m_settings.reset_force_dark_for_host(m_host, m_is_private ? WebView::IsPrivate::Yes : WebView::IsPrivate::No);
         update_autoplay();
         if (on_reset_permissions)
             on_reset_permissions();

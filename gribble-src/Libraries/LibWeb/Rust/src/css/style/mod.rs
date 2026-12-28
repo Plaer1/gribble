@@ -41,21 +41,23 @@ macro_rules! define_id {
 }
 
 pub(crate) mod animations;
-pub(crate) mod atoms;
+pub(crate) use libweb_css_parser::css::style::atoms;
 pub(crate) mod boundary;
 pub mod bridge;
 pub mod cascade;
-mod column;
+pub(crate) mod column;
 pub mod compiler;
 pub(crate) mod component_matching;
 mod computed;
 pub mod computed_style_read;
 mod container_queries;
-pub(in crate::css) mod kept_past_release;
+pub(in crate::css) use libweb_css_parser::css::style::kept_past_release;
 pub(crate) mod selector_analysis;
 pub(crate) use container_queries::ContainerUnitBases;
+mod computation_inputs;
 mod custom_property_cascade;
-mod custom_property_environments;
+pub(crate) mod custom_property_environments;
+pub(crate) mod document_style;
 pub mod dom_inputs;
 mod dom_reads;
 mod dom_tree_relations;
@@ -64,6 +66,7 @@ pub(crate) mod effect_descriptions;
 mod element_declarations;
 pub(crate) mod element_facts;
 mod element_host_facts;
+pub(crate) mod element_map;
 pub(crate) mod element_parts;
 mod engine;
 pub mod engine_calls;
@@ -87,11 +90,12 @@ pub(crate) use font_resolution::FontRequest;
 pub use font_resolution::PublishedFontFaces;
 pub(crate) mod hover_lane;
 pub mod identities;
-pub mod index;
+pub(crate) use libweb_css_parser::css::style::index;
 mod inputs;
 mod installed_records;
 pub(crate) use inputs::next_declaration_block_version;
 pub(crate) use inputs::{LayoutInputsPrefetch, LayoutPseudoElements};
+pub mod applied_rules;
 pub(crate) mod arrival_walk;
 pub(crate) mod arrivals;
 pub(crate) mod departure_walk;
@@ -109,6 +113,8 @@ mod projection_writes;
 mod publication;
 pub(crate) mod random_bases;
 pub mod reaction_application;
+pub(crate) mod records_dump;
+pub(crate) mod redundant_inline_style;
 mod resource_contexts;
 pub(crate) mod rule_cache;
 pub(crate) mod rule_writes;
@@ -117,7 +123,8 @@ pub(crate) mod shared_sheets;
 pub mod sheet_fonts;
 pub mod sheet_input;
 pub(crate) mod sheet_owners;
-mod style_invalidation;
+pub(crate) mod style_computer;
+pub(crate) mod style_invalidation;
 pub(crate) mod style_nodes;
 pub(crate) use style_invalidation::{SampleBounds, style_value_is_none};
 pub(crate) mod pipeline;
@@ -129,18 +136,13 @@ pub(crate) use computed::{
 };
 pub(crate) use process_style::ProcessStyle;
 pub(crate) use publication::RecordDemand;
-pub(crate) use transition_baselines::{InheritedAnimatedValue, TransitionBaselines};
+pub(crate) use transition_baselines::{InheritedAnimatedValue, TransitionBaseline, TransitionBaselines};
 pub mod input_types;
 pub mod selector;
 pub mod selector_evaluation;
 mod size_container_invalidation;
 pub(crate) mod slot_assignment;
 mod specified_value;
-
-/// Whether the host has to note what `value` reads of its element's attributes.
-pub(crate) fn value_reads_attributes(value: &crate::css::style_value::StyleValueData) -> bool {
-    custom_property_cascade::unresolved_reading_attributes(value).is_some()
-}
 
 pub mod tree;
 mod weak_pool;
@@ -160,8 +162,7 @@ use std::sync::Mutex;
 pub(crate) type SelectorAttributeNames = Arc<HashSet<StyleAtomID>>;
 
 /// The style record each pseudo-element of an element holds.
-type HeldPseudoStyleRecords =
-    crate::cow_map::CowMap<StyleNodeID, smallvec::SmallVec<[(pipeline::PseudoElementTarget, u64); 1]>>;
+type HeldPseudoStyleRecords = element_map::ElementMap<smallvec::SmallVec<[(pipeline::PseudoElementTarget, u64); 1]>>;
 
 /// What an element's arrival has to carry to reach the anchor of a `:has()` argument: a name whose raw identity is
 /// among `names` as its tag, ID, class or attribute name, or a state among `states`. Where an argument can be reached
@@ -342,6 +343,8 @@ pub struct RetainedState {
     /// What each element that has replaced content gives its natural size, which layout resolves
     /// against the style of the element's box.
     replaced_content_inputs: crate::cow_map::CowMap<StyleNodeID, inputs::ReplacedContentInput>,
+    /// The elements whose entry in `replaced_content_inputs` changed since layout last took them.
+    changed_replaced_content_inputs: crate::cow_map::CowSet<StyleNodeID>,
     /// The before-change style each transition target's transitions are decided against for the
     /// rest of the style stabilization epoch, pinned until the epoch commits.
     transition_baselines: transition_baselines::TransitionBaselines,

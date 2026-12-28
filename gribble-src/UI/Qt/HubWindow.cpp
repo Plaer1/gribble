@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/TemporaryChange.h>
 #include <AK/TypeCasts.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/HubWindow.h>
@@ -11,6 +12,7 @@
 #include <UI/Qt/RemoteDownloads.h>
 
 #include <QApplication>
+#include <QPointer>
 #include <QWidget>
 
 namespace Ladybird {
@@ -20,6 +22,14 @@ HubWindow::HubWindow(QWidget& widget)
 {
     static u64 s_next_hub_window_key = 1;
     m_hub_window_key = s_next_hub_window_key++;
+}
+
+void HubWindow::set_title_preface(String const& prefix)
+{
+    if (m_title_preface == prefix)
+        return;
+    m_title_preface = prefix;
+    title_preface_changed();
 }
 
 void HubWindow::set_window_rect(Optional<Web::DevicePixels> x, Optional<Web::DevicePixels> y, Optional<Web::DevicePixels> width, Optional<Web::DevicePixels> height)
@@ -43,21 +53,40 @@ void HubWindow::bring_to_front()
     m_widget.activateWindow();
 }
 
-bool HubWindow::may_stop_active_downloads_on_close()
+Function<void()> HubWindow::prepare_to_stop_downloads_on_close()
 {
-    if (!RemoteDownloads::the().has_active_downloads())
+    auto is_last_window = [window = QPointer { &m_widget }] {
+        if (!window)
+            return false;
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (widget != window && widget->isVisible() && is<HubWindow>(*widget))
+                return false;
+        }
         return true;
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (widget != &m_widget && widget->isVisible() && is<HubWindow>(*widget))
-            return true;
-    }
-    return Application::the().confirm_stop_active_downloads(&m_widget);
+    };
+    if (!RemoteDownloads::the().has_active_downloads() || !is_last_window())
+        return [] { };
+    auto stop_downloads = Application::the().prepare_to_stop_active_downloads(&m_widget);
+    if (!stop_downloads)
+        return {};
+    // Another window can open while the user or a page is deciding.
+    return [is_last_window, stop_downloads = move(stop_downloads)] {
+        if (is_last_window())
+            stop_downloads();
+    };
+}
+
+bool HubWindow::close_after_checks()
+{
+    TemporaryChange closing { m_is_closing_after_checks, true };
+    return m_widget.close();
 }
 
 WebView::WindowReport HubWindow::report_without_tabs() const
 {
     WebView::WindowReport report;
     report.window_key = m_hub_window_key;
+    report.title_preface = m_title_preface;
     if (m_widget.isFullScreen())
         report.state = WebView::WindowState::Fullscreen;
     else if (m_widget.isMinimized())

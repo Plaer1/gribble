@@ -7,14 +7,13 @@
 
 //! IDBVersionChangeEvent, https://w3c.github.io/IndexedDB/#events
 
-use core::mem::offset_of;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 
 /// The dictionary IDBVersionChangeEventInit of IndexedDB/IDBVersionChangeEvent.idl.
@@ -33,24 +32,17 @@ pub(crate) struct IDBVersionChangeEvent {
     new_version: Option<u64>,
 }
 
-impl Inherits<Event> for IDBVersionChangeEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(IDBVersionChangeEvent, Event, event);
 
 impl Wrappable for IDBVersionChangeEvent {}
 
 impl IDBVersionChangeEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
         event_name: &Utf16String,
         event_init: &IDBVersionChangeEventInit,
     ) -> Ref<IDBVersionChangeEvent> {
-        let event = Event::new::<IDBVersionChangeEvent>(realm, event_name, &event_init.parent);
+        let event = Event::new::<IDBVersionChangeEvent>(event_name, &event_init.parent);
         allocate(vm, |_| IDBVersionChangeEvent {
             event,
             old_version: event_init.old_version,
@@ -63,7 +55,7 @@ impl IDBVersionChangeEvent {
         r#type: Utf16String,
         event_init_dict: IDBVersionChangeEventInit,
     ) -> WebIdlResult<Ref<IDBVersionChangeEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, &event_init_dict))
+        Ok(Self::create(cx.vm(), &r#type, &event_init_dict))
     }
 
     pub(crate) fn old_version(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {

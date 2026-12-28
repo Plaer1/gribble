@@ -9,7 +9,7 @@ use core::ffi::{c_char, c_void};
 use libgc_api::cell::{destroy, trace, visit_edges};
 
 use super::class_id::ClassId;
-use super::visitor::{Trace, Visitor};
+use super::visitor::{EdgeStores, Trace, Visitor};
 use crate::layout::cell::{CellHeader, CellHeaderTail, CellKind, CellState};
 use crate::runtime::object::ObjectMethods;
 
@@ -43,7 +43,17 @@ pub struct Class {
     /// The trace of the cells of this class, which type_info.visit_edges calls with the visitor LibGC passes, for
     /// tracing them with a visitor that is not one of LibGC's (see record_cell_slots()).
     pub trace: unsafe fn(cell: *const c_void, visitor: &mut Visitor<'_>),
+    /// How the cells that the cells of this class reach can change, see has_write_barriers().
+    edge_stores: fn() -> EdgeStores,
+    /// How many classes the class extends, directly and indirectly.
+    depth: u8,
+    /// The ids of the classes the class extends and its own, each at the depth of its class. The places after its own
+    /// hold its own as well, which is the id of no class of that depth. See is_class_of().
+    ids_by_depth: [ClassId; MAX_CLASS_DEPTH],
 }
+
+/// How deep the chains of classes defined by define_cell! may be, which Class::new() checks.
+const MAX_CLASS_DEPTH: usize = 8;
 
 // The layout module's mirror of the class, through which Layout.h tells an embedder where a class keeps its id and
 // the class it extends.
@@ -88,6 +98,18 @@ impl Class {
             }
             None => false,
         };
+        let depth = match parent {
+            Some(parent) => parent.depth + 1,
+            None => 0,
+        };
+        assert!((depth as usize) < MAX_CLASS_DEPTH, "the chain of classes is too deep");
+        let mut ids_by_depth = [id; MAX_CLASS_DEPTH];
+        let mut ancestor_depth = 0;
+        while ancestor_depth < depth as usize {
+            ids_by_depth[ancestor_depth] =
+                parent.expect("a class at the root extends none").ids_by_depth[ancestor_depth];
+            ancestor_depth += 1;
+        }
         Self {
             type_info: CellTypeInfo {
                 cell_size: size_of::<T>() as u32,
@@ -112,6 +134,9 @@ impl Class {
             owner_thread_only: false,
             shares_allocator,
             trace: trace::<T>,
+            edge_stores: T::edge_stores,
+            depth,
+            ids_by_depth,
         }
     }
 
@@ -158,36 +183,18 @@ impl Class {
         self.owner_thread_only
     }
 
-    /// Minor collections can skip old cells of these classes when their cards are clean. This requires every
-    /// new edge to go through a Member or a barrier in the runtime, interpreter and JIT, including writes into
-    /// storage owned by the cell. Changes to external memory must dirty the cell as well. Other classes,
-    /// including host classes, are traced every collection.
+    /// Has minor collections visit all the old cells of the class, whatever the types of its fields say.
+    pub const fn with_unrecorded_stores(mut self) -> Self {
+        self.edge_stores = || EdgeStores::UNRECORDED;
+        self
+    }
+
+    /// Whether minor collections can skip old cells of the class when their cards are clean. The types of the fields say
+    /// if every store of a new edge dirties one (see Trace::edge_stores()), so a class that gets a field which does not
+    /// goes back to being traced every collection. Changes to external memory must dirty the cell as well. Classes
+    /// derived at run time have the layout and the trace of the class they extend, so they record what it does.
     pub fn has_write_barriers(&self) -> bool {
-        !self.is_derived_at_run_time()
-            && matches!(
-                self.id,
-                ClassId::PrimitiveString
-                    | ClassId::RopeString
-                    | ClassId::Substring
-                    | ClassId::InlineString
-                    | ClassId::ValueStorage
-                    | ClassId::IndexedDictionary
-                    | ClassId::Map
-                    | ClassId::Set
-                    | ClassId::Shape
-                    | ClassId::DescriptorArray
-                    | ClassId::DictionaryPropertyTable
-                    | ClassId::Object
-                    | ClassId::Array
-                    | ClassId::EcmascriptFunctionObject
-                    | ClassId::DeclarativeEnvironment
-                    | ClassId::FunctionEnvironment
-                    | ClassId::EnvironmentShape
-                    | ClassId::BigInt
-                    | ClassId::Accessor
-                    | ClassId::NativeAccessor
-                    | ClassId::WatchpointSet
-            )
+        (self.edge_stores)().are_recorded()
     }
 
     /// Whether collections that do not scan the stack may move the cells of this class, see gc_allocator_set_movable().
@@ -215,6 +222,10 @@ impl Class {
                 | ClassId::RopeString
                 | ClassId::Substring
                 | ClassId::InlineString
+                | ClassId::InlineString16
+                | ClassId::InlineString48
+                | ClassId::InlineString64
+                | ClassId::InlineString128
                 | ClassId::Shape
                 | ClassId::DescriptorArray
                 | ClassId::DictionaryPropertyTable
@@ -297,6 +308,8 @@ pub unsafe extern "C" fn finalize<T: Finalize>(cell: *mut c_void) {
 
 /// Cells that own memory outside the heap, which LibGC counts towards the bytes that make it collect, as C++ cells
 /// override Cell::external_memory_size().
+///
+/// If the cells also have write barriers (see Class::has_write_barriers()), a change of the size must dirty the cell.
 pub trait ExternalMemorySize {
     fn external_memory_size(&self) -> usize;
 }
@@ -363,6 +376,9 @@ impl Class {
             // NB: Heap::allocate_in() chooses the allocator of a class derived at run time.
             shares_allocator: false,
             trace: parent.trace,
+            edge_stores: parent.edge_stores,
+            depth: parent.depth,
+            ids_by_depth: parent.ids_by_depth,
         }));
         #[cfg(feature = "address-sanitizer")]
         // SAFETY: The class is a live allocation, which the process keeps for as long as it runs.
@@ -377,11 +393,12 @@ impl Class {
         self.parent.is_some_and(|parent| parent.id == self.id)
     }
 
-    /// Whether the class is that of the cell type `T` or a subclass of it. Classes derived at run time have the id of
-    /// the class they extend, and every cell type has an id of its own, so a class with the id of `T` is the class of
-    /// `T` or one derived from it at run time. That covers the long chains of host classes without walking them.
+    /// Whether the class is that of the cell type `T` or a subclass of it. Every cell type has an id of its own, which
+    /// all of its subclasses hold at its depth, so one look there answers this without a walk of the parents. Classes
+    /// derived at run time have the ids and the depth of the class they extend.
+    #[inline]
     pub fn is_class_of<T: GcCell>(&self) -> bool {
-        self.id == T::CLASS.id || self.is_subclass_of(T::CLASS)
+        self.ids_by_depth[const { T::CLASS.depth as usize }] == T::CLASS.id
     }
 
     pub fn is_subclass_of(&self, ancestor: &Class) -> bool {

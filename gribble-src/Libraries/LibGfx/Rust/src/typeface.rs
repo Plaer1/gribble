@@ -8,11 +8,12 @@
 //! `Gfx::Typeface` of C++.
 
 use crate::face::{self, FfiFaceStyle, FfiFaceVerticalMetrics, HarfBuzzFace, VariationAxis};
-use crate::font::{BoundingBoxInFontUnits, FfiFontRequest, FfiFontSynthesis, FfiVariationAxis, Font};
+use crate::font::{BoundingBoxInFontUnits, FfiFontRequest, FfiFontSynthesis, FfiVariationAxis, Font, FontHandle};
 use crate::harfbuzz::{self, HarfBuzzFont, tag};
 use crate::path::geometry::PathGeometry;
 use ak::{Span, Utf16FlyString};
 use hashbrown::HashTable;
+use libipc_rust::wire::{Decode, Encode};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -27,6 +28,7 @@ unsafe extern "C" {
     // The process-wide state this crate is not allowed to hold; see `LibGfx/RustProcessState.cpp`.
     safe fn ladybird_gfx_process_next_typeface_id() -> u64;
     safe fn ladybird_gfx_process_typeface_destroyed(typeface_id: u64);
+    safe fn ladybird_gfx_process_set_typeface_destruction_observer(observer: extern "C" fn(u64));
     fn ladybird_gfx_process_keep_recent_font(font: *const c_void) -> *const c_void;
 }
 
@@ -115,25 +117,12 @@ impl Drop for FontDataBacking {
 
 /// The designs of the system UI font that CSS can name: a `Gfx::SystemUIFontKind`.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 pub enum SystemUiFontKind {
     System,
     Serif,
     Monospace,
     Rounded,
-}
-
-impl SystemUiFontKind {
-    /// Another process can give any number.
-    #[allow(
-        dead_code,
-        reason = "only the copies of the crate that have `system_fonts` call this"
-    )]
-    pub(crate) fn from_repr(kind: u8) -> Option<Self> {
-        [Self::System, Self::Serif, Self::Monospace, Self::Rounded]
-            .into_iter()
-            .find(|&known| known as u8 == kind)
-    }
 }
 
 /// What another process makes the typeface of a platform font from.
@@ -162,7 +151,7 @@ pub(crate) trait PlatformFont: Send + Sync {
 }
 
 /// What a typeface keeps alive for as long as it uses the font data or the HarfBuzz face.
-enum Source {
+pub(crate) enum Source {
     FontData(FontDataBacking),
     #[allow(dead_code, reason = "only CoreText gives fonts without their data")]
     Platform(Arc<dyn PlatformFont>),
@@ -224,6 +213,11 @@ pub struct Typeface {
 unsafe impl Send for Typeface {}
 // SAFETY: See the Send implementation above.
 unsafe impl Sync for Typeface {}
+
+/// Has the observer hear the id of every typeface of the process as it is destroyed, on whichever thread that happens.
+pub fn set_typeface_destruction_observer(observer: extern "C" fn(u64)) {
+    ladybird_gfx_process_set_typeface_destruction_observer(observer);
+}
 
 impl Drop for Typeface {
     fn drop(&mut self) {
@@ -360,6 +354,10 @@ impl Typeface {
         &self.facts.harfbuzz_face
     }
 
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
+    }
+
     /// The font of the platform, for a typeface that comes without font data.
     pub(crate) fn platform_font(&self) -> Option<&Arc<dyn PlatformFont>> {
         match &self.source {
@@ -428,6 +426,11 @@ impl Typeface {
                 .clamp(-MAX_SYNTHETIC_OBLIQUE_ANGLE, MAX_SYNTHETIC_OBLIQUE_ANGLE);
         }
         synthesis
+    }
+
+    /// As `font()`, for the other crates.
+    pub fn font_for(self: &Arc<Self>, request: &FfiFontRequest) -> FontHandle {
+        FontHandle::new(self.font(request))
     }
 
     /// The font of this typeface that a request asks for: the one that is alive, or else a new one. Each request for an
@@ -500,27 +503,6 @@ pub unsafe extern "C" fn typeface_rust_load(
         Err(reason) => {
             *error = Span::new(reason.as_bytes());
             ptr::null()
-        }
-    }
-}
-
-/// What another process makes a typeface without font data from. Returns whether that is the PostScript name of the font,
-/// which this writes to `postscript_name`. Otherwise, this writes the design of the system UI font.
-#[unsafe(no_mangle)]
-pub extern "C" fn typeface_rust_platform_font_identity<'a>(
-    typeface: &'a Typeface,
-    postscript_name: &mut Span<'a, u8>,
-    system_ui_font_kind: &mut SystemUiFontKind,
-) -> bool {
-    let font = typeface.platform_font().expect("the typeface has no font data");
-    match font.identity() {
-        PlatformFontIdentity::PostScriptName(name) => {
-            *postscript_name = Span::new(name.as_bytes());
-            true
-        }
-        PlatformFontIdentity::SystemUi(kind) => {
-            *system_ui_font_kind = *kind;
-            false
         }
     }
 }

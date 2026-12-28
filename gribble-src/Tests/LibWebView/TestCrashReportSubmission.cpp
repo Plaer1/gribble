@@ -53,16 +53,15 @@ TEST_CASE(crash_report_submission_stays_local)
     // A caller that bypasses review/outbox still cannot redirect the production transport.
     auto previous_endpoint = Core::Environment::get("LADYBIRD_REPORTS_ENDPOINT"sv);
     MUST(Core::Environment::set("LADYBIRD_REPORTS_ENDPOINT"sv, "http://127.0.0.1:9/collect"sv, Core::Environment::Overwrite::Yes));
-    WebView::ReportSubmission::Contents contents;
-    contents.kind = "crash"sv;
-    contents.client_version = ByteString { "1.0"sv };
-    WebView::ReportSubmission::Payload payload;
-    payload.manifest = WebView::ReportSubmission::build_manifest(contents, {});
-    auto submission = WebView::ReportSubmission::create(move(payload));
+    auto submission = WebView::ReportSubmission::create({
+        .manifest = ByteString { R"({"kind":"crash","client_version":"1.0"})"sv },
+        .attachments = {},
+    });
     bool failed = false;
     bool sent = false;
     u32 retry_count = 0;
-    submission->on_failed = [&](auto, String reason) {
+    submission->on_failed = [&](auto failure, String reason) {
+        VERIFY(failure == WebView::ReportSubmission::Failure::Sending);
         failed = true;
         VERIFY(reason.contains("stay on this device"sv));
     };

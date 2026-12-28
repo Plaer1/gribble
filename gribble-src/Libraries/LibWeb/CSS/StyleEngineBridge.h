@@ -21,7 +21,6 @@
 #include <LibGC/Ptr.h>
 #include <LibGC/RootVector.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/ParkedRandomBaseValues.h>
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
 #include <LibWeb/CSS/StyleRecordID.h>
@@ -38,38 +37,23 @@ using Layout::RustFFI::DocumentHost;
 // The entries of the table in Rust/src/css/style/boundary.rs, which cbindgen cannot see: a macro expands to them. A
 // test there checks each declaration against its row. An AK Span crosses by value as the table's FfiSpan.
 extern "C" {
-void style_engine_set_highlight_observing_elements(DocumentHost const*, u8 kind, ReadonlySpan<StyleNodeID> nodes);
-void style_engine_set_custom_highlight_observing_elements(DocumentHost const*, ReadonlySpan<StyleNodeID> nodes, ReadonlySpan<StyleAtomID> names);
 void style_engine_set_view_transition_classes(DocumentHost const*, StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes);
 void style_engine_set_fold_id_and_class_name_case(DocumentHost const*, bool fold);
 void style_engine_mark_relation_only_style_node(DocumentHost const*, StyleNodeID node);
 void style_engine_set_node_dom_paint_facts(DocumentHost const*, StyleNodeID node, u8 facts);
 void style_engine_set_element_unique_node_id(DocumentHost const*, StyleNodeID node, u64 unique_node_id);
 void style_engine_record_environment_change(DocumentHost const*, u8 changes);
-void style_engine_record_custom_property_registration_change(DocumentHost const*);
 void style_engine_flush(DocumentHost const*);
 void style_engine_end_deferred_geometry_transaction_flush(DocumentHost const*);
-void style_engine_record_container_query_input(DocumentHost const*, StyleNodeID node);
 void style_engine_record_derived_element_style_input(DocumentHost const*, StyleNodeID node, u8 reaction, u8 inherited_style_groups);
 void style_engine_record_font_input_changes(DocumentHost const*, ReadonlySpan<u32> family_name_lengths, ReadonlySpan<u16> family_name_units, ReadonlySpan<u64> font_lists);
 void style_engine_fill_loaded_font_faces(DocumentHost const*, ReadonlySpan<u64> fills);
 void style_engine_set_element_replaced_content_input(DocumentHost const*, StyleNodeID node, u8 kind, u8 present, u32 const* values);
-void style_engine_record_transition_baseline(DocumentHost const*, StyleNodeID node, u8 pseudo_kind, void const* style_record);
-void style_engine_record_empty_transition_baselines(DocumentHost const*, ReadonlySpan<u64> targets);
-void style_engine_release_transition_baselines(DocumentHost const*);
-void style_engine_release_starting_style(DocumentHost const*, StyleNodeID node);
-void style_engine_begin_style_record_view_epoch(DocumentHost const*);
-void style_engine_end_style_record_view_epoch(DocumentHost const*);
-void style_engine_set_element_size_container_query_facts(DocumentHost const*, StyleNodeID node, bool is_queried_container, bool depends_on_size_container_query);
 void style_engine_note_size_container_needs_evaluation_after_layout(DocumentHost const*, StyleNodeID node);
 void style_engine_record_size_container_query_dependents(DocumentHost const*, StyleNodeID container);
 void style_engine_evaluate_size_containers_needing_evaluation_after_layout(DocumentHost const*);
-void style_engine_set_held_style_record(DocumentHost const*, StyleNodeID node, void const* record);
-void style_engine_set_held_pseudo_style_record(DocumentHost const*, StyleNodeID node, u8 pseudo_kind, StyleAtomID highlight_name, u64 style_record, void const* released);
-u32 style_engine_connected_element_count(DocumentHost const*, BegunRead const*);
 bool style_engine_self_check_is_enabled(DocumentHost const*);
 bool style_engine_flown_update_awaits_self_check(DocumentHost const*);
-bool style_engine_custom_property_environment_is_engine_made(DocumentHost const*, BegunRead const*, u64 identity);
 bool style_engine_pending_transaction_may_affect_layout_geometry(DocumentHost const*, BegunRead const*);
 void style_engine_defer_pending_transaction_for_geometry_read(DocumentHost const*, BegunRead const*);
 bool style_engine_begin_deferred_geometry_transaction_flush(DocumentHost const*, BegunRead const*);
@@ -80,7 +64,6 @@ bool style_engine_has_deferred_geometry_transaction(DocumentHost const*, BegunRe
 
 namespace Web::CSS {
 
-enum class PseudoElement : u8;
 enum class StyleRecordDependencyFlag : u8;
 
 class CustomPropertyData;
@@ -88,27 +71,6 @@ class StyleComputer;
 class StyleUpdateInputs;
 class RustDeclarationBlock;
 struct PresentationalHint;
-
-// A style sheet's resource context as a rule's cascaded values read it, keyed by its native
-// sheet: an imported sheet has its own.
-struct CollectedStyleSheetResourceContext {
-    u64 source_identity { 0 };
-    String base_url;
-    bool has_base_url { false };
-    bool origin_clean { false };
-};
-
-// The resource contexts of the document's style sheets as the last transaction was lent them,
-// and what they were collected against. A document can have a shadow root, and a sheet, per
-// element, so they are collected again only once either has moved on.
-struct StyleSheetResourceContexts {
-    Vector<CollectedStyleSheetResourceContext> contexts;
-    // What the engine is lent of the contexts, which borrows from them.
-    Vector<StyleEngineFFI::FfiStyleSheetResourceContextEntry> entries;
-    u64 style_sheet_set_generation { 0 };
-    ::URL::URL document_api_base_url;
-    u64 version { 0 };
-};
 
 // Owns one document's StyleEngine. The engine itself lives entirely on the Rust side: selector
 // evaluation, cascade, computed values, and every index and identity they are keyed by. C++ keeps
@@ -127,11 +89,6 @@ public:
 
     void visit_edges(GC::Cell::Visitor&);
 
-    // The random base values of the keys that name an element whose style node this was, which the element keeps while
-    // it has none, and gives to the style node it gets next.
-    [[nodiscard]] ParkedRandomBaseValues park_element_random_base_values(StyleNodeID);
-    void unpark_element_random_base_values(StyleNodeID, ParkedRandomBaseValues);
-
     // The document's style node identities are minted here, without asking the engine, and the engine is told of each
     // mint ahead of anything recorded about its node. Identity 0 is never minted; it means "no node".
     StyleNodeID mint_style_node();
@@ -145,9 +102,6 @@ public:
     // continuation semantics.
     void set_element_inline_style_properties(StyleNodeID node, Parser::ValueParserFFI::DeclarationBlock const*);
     void set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind, ReadonlySpan<PresentationalHint>);
-    // Install the record of a style the host made outside the engine, such as a layout node's, which holds every
-    // computed group. Nothing holds the record until the caller pins it.
-    [[nodiscard]] StyleRecordID install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store);
 
     // Interns one selector-mentioned name and returns its process-global atom, retained by this
     // document.
@@ -156,20 +110,13 @@ public:
     // it interned before with one hash lookup on that word. No string is copied, and neither side pays an ASCII or
     // UTF-16 conversion for a fact a u32 comparison answers.
     StyleAtomID intern_atom(Utf16FlyString const&);
-    // What a read of an element's style, or one of its pseudo-elements', made before the next style update asks of
-    // the style engine, and the pseudo-element a demand may read.
+    // What a read of an element's style made before the next style update asks of the style engine.
     using RecordDemand = StyleEngineFFI::FfiRecordDemand;
-    using PseudoElementRecordDemand = StyleEngineFFI::FfiPseudoElementRecordDemand;
-    using DemandedPseudoElement = StyleEngineFFI::FfiDemandedPseudoElement;
-    // The pseudo-element a record demand reads for a pseudo-element, if it is a synthetic one.
-    [[nodiscard]] static Optional<DemandedPseudoElement> demanded_pseudo_element(PseudoElement);
     // Answers a record demand of an element: the record the engine derived from the document as it is now, or zero
     // where the read is C++'s.
     [[nodiscard]] StyleEngineFFI::FfiRecordDemandAnswer answer_record_demand(Layout::BegunRead const& read, StyleNodeID, RecordDemand);
     [[nodiscard]] bool has_starting_style_rules();
     [[nodiscard]] bool has_size_dependent_starting_style();
-    // Whether the environment `identity` names is one the engine resolved.
-    [[nodiscard]] bool is_engine_custom_property_environment(Layout::BegunRead const& read, u64 identity) const { return identity && StyleEngineFFI::style_engine_custom_property_environment_is_engine_made(host(), &read, identity); }
 
     // A name both a selector and the DOM produce as text, with no interned identity on either side:
     // a language subtag and a `:dir()` keyword. Matched ASCII case-insensitively.
@@ -188,21 +135,7 @@ public:
     {
         return StyleAtomID { StyleEngineFFI::document_host_intern_attribute_value(host(), name.value(), Utf16FlyString { value }.raw_identity()) };
     }
-    // Whether the document host knows that no selector and no attr() reads the attribute name `name`.
-    bool attribute_is_known_unread(StyleAtomID name) const
-    {
-        return StyleEngineFFI::document_host_attribute_is_known_unread(host(), name.value());
-    }
 
-    // Whether the document host knows that no selector tests `:local-link`.
-    bool local_link_is_known_untested() const
-    {
-        return StyleEngineFFI::document_host_local_link_is_known_untested(host());
-    }
-    bool validity_is_known_untested() const
-    {
-        return StyleEngineFFI::document_host_validity_is_known_untested(host());
-    }
     // What an element arrives with that the host knows nothing reads is withheld from the engine: whether a link is a
     // local link where no selector tests `:local-link`, a control's validity where none tests that, and each attribute
     // no selector and no attr() reads. Each
@@ -214,13 +147,10 @@ public:
     };
     // NB: An element's identity may have been retired, or taken by another element, by the time a fact withheld from
     //     it is published: what is published is read from whatever element holds the identity then.
-    void note_local_link_state_withheld() { m_local_link_state_is_withheld = true; }
-    void note_validity_state_withheld() { m_validity_state_is_withheld = true; }
     // What was withheld that something may read now, which is withheld no longer, with the elements it was withheld
     // from.
     struct WithheldFeaturesNowRead {
-        bool local_link_state { false };
-        bool validity_state { false };
+        StyleEngineFFI::FfiWithheldStatesNowRead states {};
         Vector<WithheldAttributeName> attributes;
     };
     WithheldFeaturesNowRead take_withheld_features_now_read(Layout::BegunRead const&);
@@ -235,7 +165,6 @@ public:
     void note_staged_first_input();
     // The hover moves to `target`, or off the document for none, as the events of a mouse move hover it, once the rest
     // of the recorded input is in place.
-    void record_hover(Optional<StyleNodeID> target);
     void record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const&);
     enum StyleReaction : u8 {
         PublishedStyle = 1 << 0,
@@ -245,16 +174,9 @@ public:
     // A style reaction of one element, for the engine to settle where it can. It names what moved,
     // not who computes the element's style again.
     void record_derived_element_style_input_change(StyleNodeID style_node, u8 reaction, u8 inherited_style_groups = 0);
-    // The elements the host shows the highlight pseudo-element of the kind in, which style updates
-    // style that pseudo-element of. Those that start or stop showing it are restyled.
-    void set_highlight_observing_elements(PseudoElement, ReadonlySpan<StyleNodeID>);
-    // The elements the host shows custom highlights in, with the name of each at the same index in `names`.
-    void set_custom_highlight_observing_elements(ReadonlySpan<StyleNodeID> style_nodes, ReadonlySpan<StyleAtomID> names);
     // The classes of the elements a view transition captured, each with the view transition name of its element at the
     // same index in `names`. The named view transition pseudo-elements of the document element are restyled.
     void set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes);
-    // What a container query or container-relative length read of the element's containers moved.
-    void record_container_query_input_change(StyleNodeID style_node);
     // Records every element whose style a size query or container-relative unit decided against the container.
     void record_size_container_query_dependents(StyleNodeID container);
     // Records the dependents of every container a style computation asked about before it had a box.
@@ -268,15 +190,11 @@ public:
     [[nodiscard]] bool has_deferred_geometry_transaction(Layout::BegunRead const& read) const;
     // Whether a geometry read deferred a transaction that has_deferred_geometry_transaction() may still find, which the
     // host knows without reading the render state.
-    [[nodiscard]] bool may_have_deferred_geometry_transaction() const { return m_geometry_read_deferred_transaction; }
+    [[nodiscard]] bool may_have_deferred_geometry_transaction() const;
     [[nodiscard]] bool pending_transaction_may_affect_layout_geometry(Layout::BegunRead const& read);
     void defer_pending_transaction_for_geometry_read(Layout::BegunRead const& read);
     [[nodiscard]] bool begin_deferred_geometry_transaction_flush(Layout::BegunRead const& read);
-    // Geometry reads establish the before-change style used by CSS transitions. Keep this
-    // monotonic because an inactive rule or a later inline edit can expose the transition only
-    // after that boundary.
-    void note_css_transitions_may_observe_style_changes() { m_css_transitions_may_observe_style_changes = true; }
-    [[nodiscard]] bool css_transitions_may_observe_style_changes() const { return m_css_transitions_may_observe_style_changes; }
+    [[nodiscard]] bool css_transitions_may_observe_style_changes() const { return StyleEngineFFI::style_engine_css_transitions_may_observe_style_changes(host()); }
 
     // Submits everything recorded since the last flush as one transaction and normalizes it.
     void flush();
@@ -297,44 +215,17 @@ public:
     // was sealed with. What was written beside it waits for end_flown_style_drain(): it is the next transaction's.
     StyleUpdateTimings drain_flown_style_update(Layout::BegunRead const& read);
 
-    // How long the document goes without a style update before the engine gives back what its passes keep for the
-    // next one. Each update starts the wait over, so a document that styles every frame, as an animation does, keeps it.
-    static constexpr auto scratch_trim_delay = AK::Duration::from_seconds(1);
-    void trim_scratch();
     void end_flown_style_drain();
+    // Queues what a drain that ended while the host's writes were set aside left to wait behind them.
+    void did_queue_writes_set_aside();
     // Takes in the fonts passes resolved against a table older than the document's. Those of a transaction that flew wait
     // for the end of its drain, as what was written beside it does; a drain's own later passes publish the newer table
     // ahead of that.
     void take_in_fonts_resolved_against_older_tables();
-    // Has the engine recompute the children of `parent` whose style reads their place among their siblings, where some
-    // child's does.
-    void restyle_children_reading_sibling_position(DOM::Element& parent);
-    // The transaction that flew counted the children of `parent` as they were when it was sealed. A child whose style
-    // it found to read their count is known to only once the drain installs that style, so the drain's end recounts
-    // them.
-    void note_children_changed_beside_flown_transaction(StyleNodeID parent)
-    {
-        if (parent != 0)
-            m_parents_whose_children_changed_beside_flown_transaction.set(parent);
-    }
     void discard_style_update_outputs();
-
-    using MatchedRule = StyleEngineFFI::FfiMatchedRule;
-
-    // Every rule that matches one element, user agent rules included, in the order the cascade
-    // applies them. Returns false when matching could not complete.
-    bool matched_rules(Layout::BegunRead const& read, StyleNodeID node, Vector<MatchedRule>&);
 
     // Give the engine the document's @font-face table and cascade memo, when they moved since it was last given them.
     void publish_font_faces(DOM::Document const&);
-
-    // The custom-property environment each element holds is kept here; the element keeps none of its own.
-    void set_element_custom_property_data(Layout::BegunRead const& read, DOM::Element const&, CustomPropertyData const*, IsAnimationOverlay);
-    void note_element_custom_property_environments(Layout::BegunRead const& read, DOM::Element const&, CustomPropertyData const&, IsAnimationOverlay);
-    void republish_element_custom_property_environments(Layout::BegunRead const& read, DOM::Document&);
-
-    // Enumerates the engine's counters. Returns false once index is past the last counter.
-    bool counter(Layout::BegunRead const& read, size_t index, StringView& out_name, u64& out_value) const;
 
     // The render state that owns the engine, which the document's layout node arena shares.
     [[nodiscard]] Layout::RenderDocument& render_document() { return *m_render_document; }
@@ -344,33 +235,13 @@ public:
     [[nodiscard]] Layout::RustFFI::DocumentHost* host() const { return m_render_document->host(); }
 
 private:
-    struct LentComputationInputs;
-    void gather_computation_inputs(LentComputationInputs&);
-
     void submit_recorded_input();
-    void note_style_update_for_scratch_trim();
     void publish_attribute_value_texts_if_requirements_moved(Layout::BegunRead const& read);
 
-    Optional<StyleSheetResourceContexts> m_style_sheet_resource_contexts;
-    u64 m_style_sheet_resource_contexts_version { 0 };
-    Optional<u64> m_function_rules_checked_generation;
-    bool m_document_has_function_rules { false };
-    Optional<u64> m_starting_style_rules_checked_generation;
-    bool m_document_has_starting_style_rules { false };
-    bool m_document_has_size_dependent_starting_style { false };
+    void queue_changes_that_waited_for_flown_style_drain();
 
     NonnullRefPtr<Layout::RenderDocument> m_render_document;
-    u64 m_published_font_environment_generation { 0 };
     GC::Ptr<StyleComputer> m_style_computer;
-    GC::Ptr<Platform::Timer> m_scratch_trim_timer;
-    MonotonicTime m_last_style_update_time { MonotonicTime::now() };
-    HashTable<StyleNodeID> m_parents_whose_children_changed_beside_flown_transaction;
-    HashTable<StyleNodeID> m_nodes_with_deferred_validity_states;
-    bool m_local_link_state_is_withheld { false };
-    bool m_validity_state_is_withheld { false };
-    bool m_css_transitions_may_observe_style_changes { false };
-    void set_geometry_read_deferred_transaction(bool) const;
-    mutable bool m_geometry_read_deferred_transaction { false };
 };
 
 }

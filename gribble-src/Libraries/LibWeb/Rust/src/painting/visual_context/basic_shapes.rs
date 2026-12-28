@@ -13,9 +13,10 @@ use crate::css::style_value::{BorderRadiusRectPayload, PositionPayload, RadialSi
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::border_radii::{BorderRadii, normalize_border_radii_data};
 use crate::painting::paint_read::PaintRead;
+use crate::painting::space::{PageRect, Space};
 use crate::painting::{paintable_geometry, style_queries};
 use libgfx_rust::path::Path;
-use libgfx_rust::{FloatPoint, FloatSize, WindingRule};
+use libgfx_rust::{AffineTransform, FloatPoint, FloatSize, WindingRule};
 
 pub(crate) mod basic_shape_kind {
     pub const INSET: u8 = 0;
@@ -359,91 +360,18 @@ pub(crate) fn rounded_rect_path(
         return path_from_resolved_rect(top_edge, right_edge, bottom_edge, left_edge);
     }
 
-    let [tl_h, tl_v, tr_h, tr_v, br_h, br_v, bl_h, bl_v] = radii.values.map(CssPixels::to_float);
-
-    let mut path = Path::new();
-    path.move_to(FloatPoint {
-        x: left_edge + tl_h,
-        y: top_edge,
-    });
-    path.line_to(FloatPoint {
-        x: right_edge - tr_h,
-        y: top_edge,
-    });
-    if tr_h > 0.0 && tr_v > 0.0 {
-        path.elliptical_arc_to(
-            FloatPoint {
-                x: right_edge,
-                y: top_edge + tr_v,
-            },
-            FloatSize {
-                width: tr_h,
-                height: tr_v,
-            },
-            0.0,
-            false,
-            true,
-        );
-    }
-    path.line_to(FloatPoint {
-        x: right_edge,
-        y: bottom_edge - br_v,
-    });
-    if br_h > 0.0 && br_v > 0.0 {
-        path.elliptical_arc_to(
-            FloatPoint {
-                x: right_edge - br_h,
-                y: bottom_edge,
-            },
-            FloatSize {
-                width: br_h,
-                height: br_v,
-            },
-            0.0,
-            false,
-            true,
-        );
-    }
-    path.line_to(FloatPoint {
-        x: left_edge + bl_h,
-        y: bottom_edge,
-    });
-    if bl_h > 0.0 && bl_v > 0.0 {
-        path.elliptical_arc_to(
-            FloatPoint {
-                x: left_edge,
-                y: bottom_edge - bl_v,
-            },
-            FloatSize {
-                width: bl_h,
-                height: bl_v,
-            },
-            0.0,
-            false,
-            true,
-        );
-    }
-    path.line_to(FloatPoint {
-        x: left_edge,
-        y: top_edge + tl_v,
-    });
-    if tl_h > 0.0 && tl_v > 0.0 {
-        path.elliptical_arc_to(
-            FloatPoint {
-                x: left_edge + tl_h,
-                y: top_edge,
-            },
-            FloatSize {
-                width: tl_h,
-                height: tl_v,
-            },
-            0.0,
-            false,
-            true,
-        );
-    }
-    path.close();
-    path
+    let radii = radii.values.map(CssPixels::to_float);
+    let radius = |index| FloatSize {
+        width: radii[index],
+        height: radii[index + 1],
+    };
+    Path::rounded_rect(
+        f64::from(left_edge),
+        f64::from(top_edge),
+        f64::from(right_edge),
+        f64::from(bottom_edge),
+        [radius(0), radius(2), radius(4), radius(6)],
+    )
 }
 
 fn circle_to_path(
@@ -462,52 +390,16 @@ fn circle_to_path(
         .filter(|value| matches!(value, StyleValueData::Position { .. }));
     let center = position_resolved(position_value, translated_reference_box);
     let radius_px = resolve_circle_radius(radius.data(), center, translated_reference_box).to_float();
-    let center_x = center.x.to_float();
-    let center_y = center.y.to_float();
-    // NB: The circle is traced in quarter arcs from its rightmost point, as SVG traces a <circle>, so that both
-    //     rasterize alike.
-    let mut path = Path::new();
-    path.move_to(FloatPoint {
-        x: center_x + radius_px,
-        y: center_y,
-    });
-    path.arc_to(
+    Path::ellipse(
         FloatPoint {
-            x: center_x,
-            y: center_y + radius_px,
+            x: center.x.to_float(),
+            y: center.y.to_float(),
         },
-        radius_px,
-        false,
-        true,
-    );
-    path.arc_to(
-        FloatPoint {
-            x: center_x - radius_px,
-            y: center_y,
+        FloatSize {
+            width: radius_px,
+            height: radius_px,
         },
-        radius_px,
-        false,
-        true,
-    );
-    path.arc_to(
-        FloatPoint {
-            x: center_x,
-            y: center_y - radius_px,
-        },
-        radius_px,
-        false,
-        true,
-    );
-    path.arc_to(
-        FloatPoint {
-            x: center_x + radius_px,
-            y: center_y,
-        },
-        radius_px,
-        false,
-        true,
-    );
-    path
+    )
 }
 
 fn ellipse_to_path(
@@ -526,62 +418,16 @@ fn ellipse_to_path(
         .filter(|value| matches!(value, StyleValueData::Position { .. }));
     let center = position_resolved(position_value, translated_reference_box);
     let size = resolve_ellipse_radii(radius.data(), center, translated_reference_box);
-    let center_x = center.x.to_float();
-    let center_y = center.y.to_float();
-    let radius_x = size.width.to_float();
-    let radius_y = size.height.to_float();
-    let radii = FloatSize {
-        width: radius_x,
-        height: radius_y,
-    };
-    // NB: The ellipse is traced in quarter arcs from its rightmost point, as SVG traces an <ellipse>, so that both
-    //     rasterize alike.
-    let mut path = Path::new();
-    path.move_to(FloatPoint {
-        x: center_x + radius_x,
-        y: center_y,
-    });
-    path.elliptical_arc_to(
+    Path::ellipse(
         FloatPoint {
-            x: center_x,
-            y: center_y + radius_y,
+            x: center.x.to_float(),
+            y: center.y.to_float(),
         },
-        radii,
-        0.0,
-        false,
-        true,
-    );
-    path.elliptical_arc_to(
-        FloatPoint {
-            x: center_x - radius_x,
-            y: center_y,
+        FloatSize {
+            width: size.width.to_float(),
+            height: size.height.to_float(),
         },
-        radii,
-        0.0,
-        false,
-        true,
-    );
-    path.elliptical_arc_to(
-        FloatPoint {
-            x: center_x,
-            y: center_y - radius_y,
-        },
-        radii,
-        0.0,
-        false,
-        true,
-    );
-    path.elliptical_arc_to(
-        FloatPoint {
-            x: center_x + radius_x,
-            y: center_y,
-        },
-        radii,
-        0.0,
-        false,
-        true,
-    );
-    path
+    )
 }
 
 fn polygon_to_path(
@@ -604,79 +450,13 @@ fn polygon_to_path(
             }
         })
         .collect::<Vec<_>>();
-    let mut path = Path::new();
-    let Some(&first) = vertices.first() else {
-        return path;
-    };
     let requested_radius = match radius.optional_data() {
         Some(radius) => LengthPercentageRef::over(radius)
             .to_px(CssPixels::from_raw(0))
             .to_float(),
         None => 0.0,
     };
-    if requested_radius <= 0.0 || vertices.len() < 3 {
-        path.move_to(first);
-        for &vertex in &vertices[1..] {
-            path.line_to(vertex);
-        }
-        path.close();
-        return path;
-    }
-
-    // https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-polygon
-    // The length is the radius of a circle whose center lies on the bisector of the smaller angle of the vertex, and
-    // that is tangential to both sides of the vertex. To avoid rounding more than half of any line segment, the
-    // rounding of each vertex must be clamped separately such that the radius is never more than the smaller of
-    // tan(angle/2) segment / 2 evaluated against both vertex line segments.
-    let edge = |from: FloatPoint, to: FloatPoint| {
-        let (dx, dy) = (f64::from(to.x - from.x), f64::from(to.y - from.y));
-        let length = ak::math::hypot(dx, dy);
-        (dx / length, dy / length, length)
-    };
-    // The rounding of the vertex at `index`: the points where its arc starts and ends, its radius, and whether it turns
-    // clockwise. None for a straight or reversing vertex, or one with an empty side, which has no rounding.
-    let corner = |index: usize| -> Option<(FloatPoint, FloatPoint, f32, bool)> {
-        let vertex = vertices[index];
-        let previous = vertices[(index + vertices.len() - 1) % vertices.len()];
-        let next = vertices[(index + 1) % vertices.len()];
-        let (incoming_x, incoming_y, incoming_length) = edge(previous, vertex);
-        let (outgoing_x, outgoing_y, outgoing_length) = edge(vertex, next);
-        let interior_angle = ak::math::acos((-(incoming_x * outgoing_x + incoming_y * outgoing_y)).clamp(-1.0, 1.0));
-        let tan_half_angle = ak::math::tan(interior_angle / 2.0);
-        if !(incoming_length > 0.0 && outgoing_length > 0.0 && tan_half_angle.is_finite() && tan_half_angle > 1e-9) {
-            return None;
-        }
-        let radius = f64::from(requested_radius)
-            .min(tan_half_angle * incoming_length / 2.0)
-            .min(tan_half_angle * outgoing_length / 2.0);
-        let tangent_distance = radius / tan_half_angle;
-        let along = |x: f64, y: f64, distance: f64| FloatPoint {
-            x: (f64::from(vertex.x) + x * distance) as f32,
-            y: (f64::from(vertex.y) + y * distance) as f32,
-        };
-        // NB: The arc turns the way the outline does, clockwise on screen where the cross product is positive.
-        Some((
-            along(incoming_x, incoming_y, -tangent_distance),
-            along(outgoing_x, outgoing_y, tangent_distance),
-            radius as f32,
-            incoming_x * outgoing_y - incoming_y * outgoing_x > 0.0,
-        ))
-    };
-    // NB: The outline starts where the rounding of the first vertex ends, which is the first vertex where that isn't
-    //     rounded, so an offset-path starts at its initial position, and ends with the rest of that rounding.
-    let first_corner = corner(0);
-    path.move_to(first_corner.map_or(vertices[0], |(_, end, _, _)| end));
-    for index in (1..vertices.len()).chain([0]) {
-        match if index == 0 { first_corner } else { corner(index) } {
-            Some((start, end, radius, turns_clockwise)) => {
-                path.line_to(start);
-                path.arc_to(end, radius, false, turns_clockwise);
-            }
-            None => path.line_to(vertices[index]),
-        }
-    }
-    path.close();
-    path
+    Path::polygon(&vertices, requested_radius)
 }
 
 /// One coordinate of a shape() point: a length-percentage, or a position edge holding one.
@@ -880,17 +660,18 @@ pub(crate) fn basic_shape_device_path(
 }
 
 /// The device-space path of a path whose coordinates are relative to the origin of `reference_box`.
-fn device_path_from_local_path(path: Path, reference_box: CssPixelRect, pixel_ratio: f64) -> Path {
-    let translated_path = path.copy_transformed([
+fn device_path_from_local_path(mut path: Path, reference_box: CssPixelRect, pixel_ratio: f64) -> Path {
+    path.transform(AffineTransform::new(
         1.0,
         0.0,
         0.0,
         1.0,
         reference_box.x.to_float(),
         reference_box.y.to_float(),
-    ]);
+    ));
     let scale = pixel_ratio as f32;
-    translated_path.copy_transformed([scale, 0.0, 0.0, scale, 0.0, 0.0])
+    path.transform(AffineTransform::new(scale, 0.0, 0.0, scale, 0.0, 0.0));
+    path
 }
 
 // https://drafts.fxtf.org/css-masking-1/#typedef-geometry-box
@@ -901,13 +682,8 @@ fn device_path_from_local_path(path: Path, reference_box: CssPixelRect, pixel_ra
 // https://drafts.csswg.org/css-masking-1/#the-clip-path
 // For SVG elements without associated CSS layout box, the used value for content-box and padding-box is fill-box and
 // for border-box and margin-box is stroke-box.
-/// The reference box `geometry_box` names for an SVG element laid out by SVG, in absolute coordinates, or `None` for
-/// any other box.
-fn svg_element_reference_box(
-    layout_arena: &impl PaintRead,
-    slot: NodeSlotId,
-    geometry_box: u16,
-) -> Option<CssPixelRect> {
+/// The reference box `geometry_box` names for an SVG element laid out by SVG, or `None` for any other box.
+fn svg_element_reference_box(layout_arena: &impl PaintRead, slot: NodeSlotId, geometry_box: u16) -> Option<PageRect> {
     use crate::css::css_enums::transform_box;
     if !layout_arena
         .node_kind_if_live(slot)
@@ -922,14 +698,14 @@ fn svg_element_reference_box(
         _ => transform_box::STROKE_BOX,
     };
     // NB: The content box of an SVG element's box is its stroke bounding box, so that maps the element's user units
-    //     into absolute coordinates.
-    let content_box = paintable_geometry::absolute_rect(layout_arena, slot);
+    //     into the coordinates it is laid out in.
+    let content_box = paintable_geometry::page_rect(layout_arena, slot).on_page();
     let stroke_bounding_box =
         crate::layout::svg_formatting_context::css_pixel_rect_of(svg_geometry.stroke_bounding_box);
-    Some(svg_geometry.transform_reference_box(svg_box).translated(
+    Some(PageRect::new(svg_geometry.transform_reference_box(svg_box).translated(
         content_box.x - stroke_bounding_box.x,
         content_box.y - stroke_bounding_box.y,
-    ))
+    )))
 }
 
 fn used_geometry_box(geometry_box: u16) -> u16 {
@@ -946,7 +722,7 @@ fn used_geometry_box(geometry_box: u16) -> u16 {
 // max(border-radius + margin, 0). The margin box's corners are outset-adjusted given the element's border box,
 // border-radius, and the margin.
 pub(crate) fn margin_box_border_radii(
-    border_box: CssPixelRect,
+    border_box: CssPixelSize,
     radii: BorderRadii,
     [top, right, bottom, left]: [CssPixels; 4],
 ) -> BorderRadii {
@@ -998,6 +774,24 @@ pub(crate) fn margin_box_border_radii(
     }
 }
 
+// https://github.com/w3c/csswg-drafts/issues/6383
+// AD-HOC: The CSSWG resolved that clip-path follows box-decoration-break like backgrounds. Engines don't implement
+// that rule, so use the first fragment for both slice and clone.
+fn first_inline_border_box(arena: &impl PaintRead, slot: NodeSlotId) -> Option<PageRect> {
+    if !crate::painting::node_painting::is_fragmented_inline(arena, slot) {
+        return None;
+    }
+    let root = arena.inline_pieces_root(slot)?;
+    let side = arena.committed_side_data(root);
+    let piece = side
+        .inline_box_piece_indices(slot)
+        .iter()
+        .map(|&index| &side.inline_box_pieces()[index as usize])
+        .find(|piece| !piece.is_geometry_only_placeholder)?;
+    let origin = paintable_geometry::page_line_root_position(arena, root, piece.line_index as usize);
+    Some(origin.place(piece.border_box_rect.into()))
+}
+
 // https://drafts.fxtf.org/css-masking-1/#the-clip-path
 // If specified by itself, uses the edges of the specified box, including any corner shaping (e.g. defined by
 // border-radius), as clipping path.
@@ -1007,6 +801,7 @@ fn geometry_box_path(
     style: crate::css::computed_value_views::ComputedValuesView<'_>,
     geometry_box: u16,
     reference_box: CssPixelRect,
+    inline_border_box: Option<PageRect>,
 ) -> Path {
     let border = [
         style.border_top_width(),
@@ -1014,7 +809,15 @@ fn geometry_box_path(
         style.border_bottom_width(),
         style.border_left_width(),
     ];
-    let radii = super::node_values::border_radii_data(style, layout_arena, slot);
+    let radii = match inline_border_box {
+        Some(rect) => super::node_values::piece_border_radii_data(
+            style,
+            rect.width(),
+            rect.height(),
+            crate::painting::record::paint::border::ALL_PIECE_EDGES,
+        ),
+        None => super::node_values::border_radii_data(style, layout_arena, slot),
+    };
     let radii = match geometry_box {
         keyword::PADDING_BOX => radii.shrunken(border[0], border[1], border[2], border[3]),
         keyword::CONTENT_BOX => {
@@ -1027,9 +830,10 @@ fn geometry_box_path(
             )
         }
         keyword::MARGIN_BOX => {
-            let border_box = paintable_geometry::absolute_border_box_rect(layout_arena, slot);
+            let border_box =
+                inline_border_box.unwrap_or_else(|| paintable_geometry::page_border_box_rect(layout_arena, slot));
             margin_box_border_radii(
-                border_box,
+                border_box.size(),
                 radii,
                 crate::painting::border_shape::margin_box_outsets(layout_arena, slot, style),
             )
@@ -1045,9 +849,11 @@ fn geometry_box_path(
     )
 }
 
+/// The basic shape or the lone SVG shape that the box in `slot` is clipped to, in `space`.
 pub(crate) fn compute_basic_shape_clip_path_data(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
+    space: Space,
     pixel_ratio: f64,
 ) -> Option<(Path, libgfx_rust::IntRect, WindingRule)> {
     let node = slot;
@@ -1055,13 +861,7 @@ pub(crate) fn compute_basic_shape_clip_path_data(
     let clip_path = style_queries::handle_value(&style.mask().clip_path)?;
     if let StyleValueData::Url { .. } = clip_path {
         let (path, winding_rule) = crate::painting::svg_masking::css_box_clip_path_of_lone_shape(layout_arena, slot)?;
-        let border_box = crate::painting::border_shape::reference_box(
-            layout_arena,
-            slot,
-            style,
-            Some(keyword::BORDER_BOX),
-            keyword::BORDER_BOX,
-        );
+        let border_box = paintable_geometry::page_border_box_rect(layout_arena, slot).in_space(space);
         let device_path = device_path_from_local_path(path, border_box, pixel_ratio);
         let device_bounding_rect =
             libgfx_rust::enclosing_int_rect(libgfx_rust::FloatRect::from_array(device_path.bounding_box()));
@@ -1083,14 +883,17 @@ pub(crate) fn compute_basic_shape_clip_path_data(
     // If no reference box is specified, the border-box will be used as reference box.
     let specified_geometry_box = geometry_box.unwrap_or(keyword::BORDER_BOX);
     let geometry_box = used_geometry_box(specified_geometry_box);
-    let masking_area = svg_element_reference_box(layout_arena, slot, specified_geometry_box).unwrap_or_else(|| {
-        crate::painting::border_shape::reference_box(layout_arena, slot, style, Some(geometry_box), keyword::BORDER_BOX)
-    });
+    let inline_border_box = first_inline_border_box(layout_arena, slot);
+    let masking_area = svg_element_reference_box(layout_arena, slot, specified_geometry_box)
+        .unwrap_or_else(|| {
+            crate::painting::border_shape::reference_box(layout_arena, slot, style, geometry_box, inline_border_box)
+        })
+        .in_space(space);
     let (device_path, resolved_fill_rule) = match shape {
         Some(shape) => basic_shape_device_path(shape, masking_area, pixel_ratio),
         None => (
             device_path_from_local_path(
-                geometry_box_path(layout_arena, slot, style, geometry_box, masking_area),
+                geometry_box_path(layout_arena, slot, style, geometry_box, masking_area, inline_border_box),
                 masking_area,
                 pixel_ratio,
             ),

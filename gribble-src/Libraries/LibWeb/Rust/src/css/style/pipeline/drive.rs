@@ -26,6 +26,17 @@ pub(in crate::css::style) trait DriveRecords:
         node: StyleNodeID,
         target: super::records::PseudoElementTarget,
     ) -> Option<computed::StyleRecordView<'_>>;
+
+    /// The values the animations of `target` give its font, where its style is computed against them.
+    fn animated_font_of(&self, _target: computed::ComputedStyleTarget) -> Option<&AnimatedFontValues> {
+        None
+    }
+}
+
+/// The computed values of the font longhands of an element or pseudo-element that its animations set.
+pub(in crate::css::style) struct AnimatedFontValues {
+    pub(in crate::css::style) target: computed::ComputedStyleTarget,
+    pub(in crate::css::style) values: SmallVec<[(u16, RetainedStyleValueData); 2]>,
 }
 
 impl DriveRecords for RetainedState {
@@ -88,18 +99,32 @@ impl RetainedState {
             ancestor = self.projection.inheritance_parent(node);
         }
         views.reverse();
+        // NB: An outermost <svg> element computes the font-size its content inherits at an effective zoom of 1, as the
+        //     content is zoomed as a whole.
+        let is_outermost_svg_at = |index: usize| {
+            self.is_outermost_svg_element(
+                self.projection.adjustment_facts(views[index].0),
+                index.checked_sub(1).map(|parent| views[parent].0),
+            )
+        };
         let mut inherited_zoom = 1.0;
         let zooms: Vec<_> = views
             .iter()
-            .map(|(_, view)| {
+            .enumerate()
+            .map(|(index, (_, view))| {
                 if let Some(view) = view {
                     inherited_zoom = f64::from(view.longhands().effective_zoom());
                 }
-                inherited_zoom
+                if is_outermost_svg_at(index) {
+                    1.0
+                } else {
+                    inherited_zoom
+                }
             })
             .collect();
         let applies_zoom_at = |index: usize| {
             self.projection.adjustment_facts(views[index].0) & bridge::element_adjustment_fact::IS_SVG_ELEMENT == 0
+                || is_outermost_svg_at(index)
         };
         let value_at = |index: usize| {
             views[index]
@@ -271,6 +296,7 @@ impl RetainedState {
                             cap_height: root.cap_height * root_zoom,
                             zero_advance: root.zero_advance * root_zoom,
                             line_height: root.line_height * root_zoom,
+                            ideographic_advance: root.ideographic_advance * root_zoom,
                         },
                         root_font_metrics_depend_on_viewport_metrics,
                     ),
@@ -370,7 +396,21 @@ impl RetainedState {
             parent_writing_mode,
         );
         input.parent_inlinifies = parent_inlinifies;
+        input.is_outermost_svg_element = target == crate::css::style_compute::StyleAdjustmentTarget::Element
+            && self.is_outermost_svg_element(facts, parent);
         input
+    }
+
+    /// Whether an element with `facts`, the child of `parent`, is an <svg> element outside other SVG content, which is
+    /// laid out as a CSS box.
+    fn is_outermost_svg_element(&self, facts: u32, parent: Option<StyleNodeID>) -> bool {
+        facts & bridge::element_adjustment_fact::IS_SVG_ELEMENT != 0
+            && facts & bridge::element_adjustment_fact::REQUIRES_SVG_CONTAINER == 0
+            && parent.is_none_or(|parent| {
+                let parent_facts = self.projection.adjustment_facts(parent);
+                parent_facts & bridge::element_adjustment_fact::IS_SVG_ELEMENT == 0
+                    || parent_facts & bridge::element_adjustment_fact::IS_SVG_FOREIGN_OBJECT_ELEMENT != 0
+            })
     }
 
     /// The box-type transformation input of the composition the host samples over the record of
@@ -427,7 +467,7 @@ impl RetainedState {
         use crate::css::css_pixels::CssPixels;
         use crate::css::property_metadata::property_id as prop;
         use crate::css::style_compute::{
-            FfiEffectiveColorSchemeInput, FfiFontMetrics, FfiInputLineHeightMetrics, FfiLengthResolutionContext,
+            FfiEffectiveColorSchemeInput, FfiInputLineHeightMetrics, FfiLengthResolutionContext,
             FfiStyleComputationEnvironment, LONGHAND_DRIVE_PHASE_COLOR_SCHEME, LONGHAND_DRIVE_PHASE_FONT,
             LONGHAND_DRIVE_PHASE_LINE_HEIGHT, LONGHAND_DRIVE_PHASE_REMAINING, drive_property_computation,
             empty_longhand_driver_results, font_family_is_monospace, writing_mode_from_specified_keyword,
@@ -512,7 +552,7 @@ impl RetainedState {
                             .deref()
                     };
                     (
-                        FfiFontMetrics::of(parent_font),
+                        crate::css::style_compute::font_metrics_of(parent_font),
                         parent_view.dependency_flags & FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS != 0,
                         parent_font.line_height_used().to_double(),
                     )
@@ -669,6 +709,18 @@ impl RetainedState {
             Some(&font_length),
             None,
         );
+        // https://drafts.csswg.org/css-values-4/#font-relative-lengths
+        // NB: The animations of an element set its font over what its cascade decides, and its other values resolve
+        //     their lengths against the font they set.
+        let animated_font = records.animated_font_of(target);
+        let set_animated_font = |writer: &mut GroupValuesWriter<'_>, line_height: bool| {
+            for (property, value) in animated_font.into_iter().flat_map(|font| &font.values) {
+                if (*property == prop::LINE_HEIGHT) == line_height {
+                    writer.set(*property, value.clone());
+                }
+            }
+        };
+        set_animated_font(writer, false);
         // A recascaded size that read the viewport makes the element's style and font metrics
         // read it, as C++ marks them beside the size it writes.
         if recascaded_font_size_reads_viewport {
@@ -707,11 +759,15 @@ impl RetainedState {
         let parent_effective_zoom = parent_view
             .as_ref()
             .map_or(1.0, |parent_view| f64::from(parent_view.longhands().effective_zoom()));
-        // NB: Zoom does not apply to the lengths of SVG elements.
-        let applies_zoom =
-            self.projection.adjustment_facts(target.node()) & bridge::element_adjustment_fact::IS_SVG_ELEMENT == 0;
-        let own_zoom = if applies_zoom {
+        // NB: Zoom does not apply to the lengths of SVG elements. The line height of an outermost <svg> element is
+        //     unzoomed for its content, which is zoomed as a whole.
+        let target_facts = self.projection.adjustment_facts(target.node());
+        let own_zoom = if target_facts & bridge::element_adjustment_fact::IS_SVG_ELEMENT == 0 {
             f64::from(writer.effective_zoom()) / parent_effective_zoom
+        } else if !target.is_pseudo()
+            && self.is_outermost_svg_element(target_facts, self.projection.inheritance_parent(target.node()))
+        {
+            1.0 / parent_effective_zoom
         } else {
             1.0
         };
@@ -734,6 +790,7 @@ impl RetainedState {
             Some(&line_height_length),
             None,
         );
+        set_animated_font(writer, true);
 
         let line_height_before_adjustments =
             engine_sample::used_line_height(|property| Some(writer.effective_value(property)), &request, &resolved);

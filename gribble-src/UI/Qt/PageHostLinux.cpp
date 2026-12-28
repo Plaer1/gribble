@@ -1314,7 +1314,7 @@ void PageHost::present_frame_of_shown_view()
         // A hidden view keeps its backing stores, as switching costs the page all of them.
         if (m_covered_widget->isVisible())
             m_shown_view->set_presents_from_cpu_memory((m_shown_view->uses_window_backdrop() && m_page_surface_cannot_show_backdrop) || m_shown_view->presents_from_cpu_memory_while_covered());
-        update_page_surface(PageSurfaceContent::MayHaveChanged);
+        update_page_surface();
         return;
     }
 #endif
@@ -1376,7 +1376,7 @@ bool PageHost::eventFilter(QObject* watched, QEvent* event)
             // NB: The page surface would stick out of a browser window that shrinks, so it is cropped to the widget.
             auto device_pixel_ratio = m_shown_view ? m_shown_view->device_pixel_ratio() : m_covered_widget->devicePixelRatioF();
             if (m_page_surface && !QRect { QPoint { 0, 0 }, m_covered_widget->size() * device_pixel_ratio }.contains(m_page_surface_rect))
-                update_page_surface(PageSurfaceContent::Unchanged);
+                update_page_surface();
 #endif
             break;
         }
@@ -1411,7 +1411,7 @@ void PageHost::place_page_surface_again()
     // NB: Presenting the frame again places it, and crops it to what the widgets the covered widget is in still show of
     //     it.
     if (m_page_surface && m_page_surface->is_showing())
-        update_page_surface(PageSurfaceContent::Unchanged);
+        update_page_surface();
 #endif
 }
 
@@ -1595,7 +1595,7 @@ void PageHost::hide_page_surface()
     }
 }
 
-void PageHost::update_page_surface(PageSurfaceContent content)
+void PageHost::update_page_surface()
 {
     if (keeps_frame_of_view_shown_before())
         return;
@@ -1657,6 +1657,7 @@ void PageHost::update_page_surface(PageSurfaceContent content)
         target = source;
     }
 
+    auto const& damage = view.m_damage_since_page_surface_showed_a_frame;
     auto widget_position = position_in_surface_of(*parent, QPoint { 0, 0 });
     auto rect = m_page_surface->surface_rect(*parent, widget_position, logical_clip, target);
     if (!rect.has_value()) {
@@ -1673,7 +1674,7 @@ void PageHost::update_page_surface(PageSurfaceContent content)
         .source = source,
         .position = rect->topLeft(),
         .destination = rect->size(),
-        .has_new_content = content == PageSurfaceContent::MayHaveChanged,
+        .damage = { damage.x(), damage.y(), damage.width(), damage.height() },
     };
 
     // NB: The layout of the browser window changes on screen when it commits next, and so does the position of the page
@@ -1704,8 +1705,10 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     else if (result == WaylandPageSurface::PresentResult::Presented && m_page_surface->needs_parent_commit())
         view.update(QRect { rect_shown_in_window().topLeft(), QSize { 1, 1 } });
     m_page_surface_rect = covered_rect;
-    if (result == WaylandPageSurface::PresentResult::Presented)
+    if (result == WaylandPageSurface::PresentResult::Presented) {
         m_page_surface_position = frame.position;
+        view.m_damage_since_page_surface_showed_a_frame = {};
+    }
 }
 
 // The part of the covered widget that the widgets it is in do not clip away, in its coordinates.

@@ -14,7 +14,7 @@ use liballocator::BoxedSlice;
 use crate::geometry::{FloatPoint, FloatRect, FloatSize};
 use crate::matrix::AffineTransform;
 use crate::paint_enums::WindingRule;
-pub use arcs::elliptical_arc_tangent_angles;
+pub use arcs::{CornerRadius, EllipseRotation, TangentArc, elliptical_arc_tangent_angles};
 pub use geometry::PathVerb;
 use geometry::{PathElement, PathGeometry, Segment};
 pub use measure::PathVertex;
@@ -150,6 +150,43 @@ impl std::fmt::Debug for Path {
     }
 }
 
+/// The tangent points and control of each quarter ellipse, clockwise from the top right.
+/// Keep the edge positions in double precision until the points are stored, as for SVG.
+fn rounded_rect_corners(
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    [tl, tr, br, bl]: [FloatSize; 4],
+) -> [(FloatPoint, FloatPoint, FloatPoint); 4] {
+    let point = |x: f64, y: f64| FloatPoint {
+        x: x as f32,
+        y: y as f32,
+    };
+    [
+        (
+            point(right - f64::from(tr.width), top),
+            point(right, top),
+            point(right, top + f64::from(tr.height)),
+        ),
+        (
+            point(right, bottom - f64::from(br.height)),
+            point(right, bottom),
+            point(right - f64::from(br.width), bottom),
+        ),
+        (
+            point(left + f64::from(bl.width), bottom),
+            point(left, bottom),
+            point(left, bottom - f64::from(bl.height)),
+        ),
+        (
+            point(left, top + f64::from(tl.height)),
+            point(left, top),
+            point(left + f64::from(tl.width), top),
+        ),
+    ]
+}
+
 impl Path {
     pub fn new() -> Self {
         Self::from_geometry(PathGeometry::new())
@@ -162,6 +199,7 @@ impl Path {
         }
     }
 
+    #[inline]
     fn geometry_mut(&mut self) -> &mut PathGeometry {
         self.identity.take();
         &mut self.geometry
@@ -194,45 +232,55 @@ impl Path {
         self.geometry_mut().quadratic_bezier_curve_to(through, point);
     }
 
+    pub fn conic_to(&mut self, control: FloatPoint, point: FloatPoint, weight: f32) {
+        self.geometry_mut().conic_to(control, point, weight);
+    }
+
     pub fn cubic_bezier_curve_to(&mut self, c1: FloatPoint, c2: FloatPoint, point: FloatPoint) {
         self.geometry_mut().cubic_bezier_curve_to(c1, c2, point);
     }
 
-    /// An arc of an ellipse, with the parameters of the SVG path command. The rotation is in radians.
+    /// The four quarters of an axis-aligned ellipse with non-negative radii, starting at its rightmost point.
+    pub fn ellipse(center: FloatPoint, radii: FloatSize) -> Self {
+        // One move followed by four conics.
+        let mut geometry = PathGeometry::with_capacity(5, 9, 4);
+        geometry.add_ellipse(
+            curves::Point::from_float(center),
+            f64::from(radii.width),
+            f64::from(radii.height),
+        );
+        Self::from_geometry(geometry)
+    }
+
+    /// An arc of an ellipse, with the parameters of the SVG path command.
+    /// The rotation can be given in radians or as a precomputed ellipse rotation.
     pub fn elliptical_arc_to(
         &mut self,
         point: FloatPoint,
         radii: FloatSize,
-        x_axis_rotation: f32,
+        rotation: impl Into<EllipseRotation>,
         large_arc: bool,
         sweep: bool,
     ) {
         self.geometry_mut()
-            .elliptical_arc_to(point, (radii.width, radii.height), x_axis_rotation, large_arc, sweep);
+            .elliptical_arc_to(point, (radii.width, radii.height), rotation.into(), large_arc, sweep);
     }
 
     pub fn arc_to(&mut self, point: FloatPoint, radius: f32, large_arc: bool, sweep: bool) {
         self.geometry_mut().arc_to(point, radius, large_arc, sweep);
     }
 
-    /// An arc of an ellipse, from the current point on it to the given point, with the center of the ellipse and the
-    /// angle that the arc turns by on the unit circle that the ellipse is a mapping of, as a caller that knows them
-    /// gives them. A positive angle turns from the x axis to the y axis. The rotation is in radians.
-    pub fn elliptical_arc_around_center_to(
+    /// Trace a full ellipse from the current point, through its opposite and back.
+    pub fn ellipse_through(
         &mut self,
-        point: FloatPoint,
+        opposite: FloatPoint,
         center: FloatPoint,
         radii: FloatSize,
-        x_axis_rotation: f32,
-        sweep_angle: f64,
+        rotation: EllipseRotation,
+        sweep: bool,
     ) {
-        self.geometry_mut().elliptical_arc_around_center_to(
-            point,
-            center,
-            (radii.width, radii.height),
-            x_axis_rotation,
-            sweep_angle,
-        );
+        self.geometry_mut()
+            .ellipse_through(opposite, center, (radii.width, radii.height), rotation, sweep);
     }
 
     pub fn close(&mut self) {
@@ -241,7 +289,15 @@ impl Path {
 
     /// Adds all the subpaths of the other path to this one.
     pub fn append_path(&mut self, other: &Path) {
-        self.geometry_mut().append_path(&other.geometry);
+        self.geometry_mut().append_path(&other.geometry, None);
+    }
+
+    pub fn append_transformed_path(&mut self, other: &Path, transform: AffineTransform) {
+        self.geometry_mut().append_path(&other.geometry, Some(transform));
+    }
+
+    pub fn transform(&mut self, transform: AffineTransform) {
+        self.geometry_mut().transform(transform);
     }
 
     pub fn set_fill_rule(&mut self, fill_rule: WindingRule) {
@@ -285,61 +341,182 @@ impl Path {
         hit_test::surely_covers_rect(&self.geometry, rect, winding_rule)
     }
 
+    /// A closed polygon with a corner radius clamped to half of each edge.
+    pub fn polygon(vertices: &[FloatPoint], requested_radius: f32) -> Self {
+        let Some(&first) = vertices.first() else {
+            return Self::new();
+        };
+        let count = vertices.len();
+        if requested_radius <= 0.0 || count < 3 {
+            let mut path = PathGeometry::with_capacity(count + 2, count + 1, 0);
+            path.move_to(first);
+            for &vertex in &vertices[1..] {
+                path.line_to(vertex);
+            }
+            path.close();
+            return Self::from_geometry(path);
+        }
+
+        // https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-polygon
+        // The length is the radius of a circle whose center lies on the bisector of the smaller angle of the vertex, and
+        // that is tangential to both sides of the vertex. To avoid rounding more than half of any line segment, the
+        // rounding of each vertex must be clamped separately such that the radius is never more than the smaller of
+        // tan(angle/2) segment / 2 evaluated against both vertex line segments.
+
+        // Each vertex contributes one line and at most two conics.
+        let mut path = PathGeometry::with_capacity(3 * count + 3, 5 * count + 2, 2 * count);
+        let corner = |index: usize| {
+            let previous = if index == 0 { count - 1 } else { index - 1 };
+            let next = if index + 1 == count { 0 } else { index + 1 };
+            TangentArc::new(
+                vertices[previous],
+                vertices[index],
+                vertices[next],
+                CornerRadius::ClampedToHalfEdges(requested_radius),
+            )
+        };
+        // NB: The outline starts where the rounding of the first vertex ends, which is the first vertex where that isn't
+        //     rounded, so an offset-path starts at its initial position, and ends with the rest of that rounding.
+        let first_corner = corner(0);
+        path.move_to(first_corner.map_or(first, TangentArc::end));
+        for index in (1..count).chain([0]) {
+            let arc = if index == 0 { first_corner } else { corner(index) };
+            if let Some(arc) = arc {
+                path.line_to(arc.start());
+                if arc.start() != arc.end() {
+                    arc.for_each_conic(|control, end, weight| path.conic_to(control, end, weight));
+                }
+            } else {
+                path.line_to(vertices[index]);
+            }
+        }
+        path.close();
+        Self::from_geometry(path)
+    }
+
+    /// Trace a rectangle clockwise from the top left. Supply the resolved radii in that
+    /// order, using two zero radii for a square corner.
+    pub fn rounded_rect(left: f64, top: f64, right: f64, bottom: f64, radii: [FloatSize; 4]) -> Self {
+        let corners = rounded_rect_corners(left, top, right, bottom, radii);
+        // The four edges, up to four conics and the moves before and after the closed contour.
+        let conics = radii.iter().filter(|radius| !radius.is_empty()).count();
+        let mut geometry = PathGeometry::with_capacity(7 + conics, 6 + 2 * conics, conics);
+        geometry.move_to(corners[3].2);
+        for (from, corner, to) in corners {
+            geometry.line_to(from);
+            if from != to {
+                geometry.conic_to(corner, to, std::f32::consts::FRAC_1_SQRT_2);
+            }
+        }
+        geometry.close();
+        Self::from_geometry(geometry)
+    }
+
+    pub fn matches_rounded_rect(&self, rect: FloatRect, radii: [FloatSize; 4]) -> bool {
+        let [tl, tr, br, bl] = radii.map(|radius| {
+            if radius.is_empty() {
+                FloatSize::default()
+            } else {
+                radius
+            }
+        });
+        if tl.width + tr.width > rect.width
+            || bl.width + br.width > rect.width
+            || tl.height + bl.height > rect.height
+            || tr.height + br.height > rect.height
+        {
+            return false;
+        }
+        let corners = rounded_rect_corners(
+            f64::from(rect.x),
+            f64::from(rect.y),
+            f64::from(rect.right()),
+            f64::from(rect.bottom()),
+            [tl, tr, br, bl],
+        );
+        let start = corners[3].2;
+        let mut elements = self.geometry.elements();
+        if elements.next() != Some(PathElement::MoveTo(start)) {
+            return false;
+        }
+        let mut current = start;
+        for (from, corner, to) in corners {
+            if elements.next() != Some(PathElement::Segment(Segment::Line([current, from]))) {
+                return false;
+            }
+            if from != to {
+                let arc = Segment::Conic([from, corner, to], std::f32::consts::FRAC_1_SQRT_2);
+                if elements.next() != Some(PathElement::Segment(arc)) {
+                    return false;
+                }
+            }
+            current = to;
+        }
+        elements.next() == Some(PathElement::Close([start, start])) && elements.next().is_none()
+    }
+
     /// The outline of the area that stroking this path with the given style covers, as a path to fill with the
     /// nonzero winding rule.
     pub fn stroke_to_fill(&self, style: &StrokeStyle) -> Path {
-        Self::from_geometry(stroke::stroke_to_fill(
-            &self.geometry,
-            &stroke::StrokeStyle {
-                thickness: style.thickness,
-                cap_style: style.cap_style,
-                join_style: style.join_style,
-                miter_limit: style.miter_limit,
-                dash_array: &style.dash_array,
-                dash_offset: style.dash_offset,
-            },
-        ))
+        Self::from_geometry(stroke::stroke_to_fill(&self.geometry, style))
+    }
+
+    /// Whether a nonzero fill of the stroke outline covers the point.
+    pub fn stroke_contains(&self, style: &StrokeStyle, x: f32, y: f32) -> bool {
+        stroke::contains(&self.geometry, style, x, y)
     }
 
     /// Appends the path as a canvas stroke traces it, without zero-length segments or empty subpaths.
     pub fn serialize_for_canvas_stroke_into(&self, bytes: &mut Vec<u8>) {
         // OPTIMIZATION: Most strokes can use the existing contours. Like elements(), leave out the final move
         //               that close() adds for subsequent path operations.
-        if !self.can_stroke_without_pruning() {
+        let verbs = self.geometry.verbs();
+        let points = self.geometry.points();
+        let trailing_move = usize::from(verbs.last() == Some(&PathVerb::Move));
+        let verbs = &verbs[..verbs.len() - trailing_move];
+        if !self.can_stroke_without_pruning(verbs) {
             self.without_zero_length_segments().serialize_into(bytes);
             return;
         }
 
-        let verbs = self.geometry.verbs();
-        let points = self.geometry.points();
-        let trailing_move = usize::from(verbs.last() == Some(&PathVerb::Move));
         encoding::encode_contours_into(
             self.geometry.fill_rule(),
-            &verbs[..verbs.len() - trailing_move],
+            verbs,
             &points[..points.len() - trailing_move],
             self.geometry.conic_weights(),
             bytes,
         );
     }
 
-    fn can_stroke_without_pruning(&self) -> bool {
-        if !self.geometry.has_geometry() || self.geometry.verbs().len() < 2 {
+    fn can_stroke_without_pruning(&self, verbs: &[PathVerb]) -> bool {
+        // A decoded conic with unit weight is rewritten as a quadratic by contour_conic_to().
+        if !self.geometry.has_geometry() || verbs.is_empty() || self.geometry.conic_weights().contains(&1.0) {
             return false;
         }
+        // Check the stored points in place instead of constructing a Segment for each verb.
+        // Each segment starts at the last point of the previous move or segment. A close
+        // stores no points, and the next contour starts with a move.
+        let mut points = self.geometry.points();
+        let mut previous = None;
         let mut empty_subpath = false;
-        for element in self.geometry.elements() {
-            match element {
-                PathElement::Segment(segment) => {
-                    // A decoded conic with unit weight is rewritten as a quadratic by contour_conic_to().
-                    if segment.is_degenerate() || matches!(segment, Segment::Conic(_, 1.0)) {
+        for verb in verbs {
+            let (stored, rest) = points.split_at(verb.stored_point_count());
+            points = rest;
+            match verb {
+                PathVerb::Move | PathVerb::Close if empty_subpath => return false,
+                PathVerb::Move => empty_subpath = true,
+                PathVerb::Close => {}
+                _ => {
+                    let Some(start) = previous else {
+                        return false;
+                    };
+                    if stored.iter().all(|point| point == start) {
                         return false;
                     }
                     empty_subpath = false;
                 }
-                _ if empty_subpath => return false,
-                PathElement::MoveTo(_) => empty_subpath = true,
-                PathElement::Close(_) => {}
             }
+            previous = stored.last();
         }
         !empty_subpath
     }
@@ -558,6 +735,212 @@ mod tests {
     }
 
     #[test]
+    fn path_elements_keep_endpoints_and_weights_across_closed_contours() {
+        let [a, b, c, d] = [point(1.0, 0.0), point(0.0, 1.0), point(-1.0, 0.0), point(0.0, -1.0)];
+        let mut path = Path::new();
+        path.move_to(a);
+        path.line_to(b);
+        path.quadratic_bezier_curve_to(a, c);
+        path.conic_to(b, d, 0.75);
+        path.close();
+        path.cubic_bezier_curve_to(b, c, d);
+        path.conic_to(a, c, 0.5);
+        path.close();
+
+        assert!(path.geometry.elements().eq([
+            PathElement::MoveTo(a),
+            PathElement::Segment(Segment::Line([a, b])),
+            PathElement::Segment(Segment::Quad([b, a, c])),
+            PathElement::Segment(Segment::Conic([c, b, d], 0.75)),
+            PathElement::Close([d, a]),
+            PathElement::MoveTo(a),
+            PathElement::Segment(Segment::Cubic([a, b, c, d])),
+            PathElement::Segment(Segment::Conic([d, a, c], 0.5)),
+            PathElement::Close([c, a]),
+        ]));
+    }
+
+    #[test]
+    fn transformed_paths_check_every_point_and_keep_conic_weights() {
+        let mut arc = Path::new();
+        arc.move_to(point(1.0, 0.0));
+        arc.conic_to(point(2.0, 1.0), point(0.0, 1.0), 0.75);
+        let transformed = arc.copy_transformed([2.0, 1.0, -1.0, 2.0, 3.0, 4.0]);
+        let mut path = Path::new();
+        path.move_to(point(f32::INFINITY, 0.0));
+        path.append_path(&transformed);
+        assert!(path.geometry.has_geometry());
+        assert_eq!(path.verbs(), &[PathVerb::Move, PathVerb::Conic]);
+        assert_eq!(path.points(), &[point(5.0, 5.0), point(6.0, 8.0), point(2.0, 6.0)]);
+        assert_eq!(path.conic_weights(), &[0.75]);
+
+        // Only the control point overflows. The endpoint must still be transformed.
+        let overflow = arc.copy_transformed([f32::MAX, 0.0, 0.0, 2.0, 0.0, 3.0]);
+        assert!(!overflow.geometry.has_geometry());
+        assert_eq!(overflow.last_point(), point(0.0, 5.0));
+        path.append_path(&overflow);
+        assert!(path.geometry.has_geometry());
+        assert_eq!(path.verbs(), &[PathVerb::Move, PathVerb::Conic]);
+    }
+
+    #[test]
+    fn mapping_into_a_path_matches_appending_a_transformed_copy() {
+        let mut source = Path::new();
+        source.move_to(point(1.0, -0.0));
+        source.conic_to(point(2.0, 1.0), point(0.0, 1.0), 0.75);
+        for transform in [
+            AffineTransform::identity(),
+            AffineTransform::new(1.0, 2.0, -3.0, 4.0, 5.0, -6.0),
+            // Only the control point overflows.
+            AffineTransform::new(f32::MAX, 0.0, 0.0, 1.0, 0.0, 0.0),
+        ] {
+            let copy = source.copy_transformed(transform.values);
+            let mut in_place = source.clone();
+            in_place.identity.set(1).unwrap();
+            in_place.transform(transform);
+            assert!(in_place.identity.get().is_none());
+            assert_eq!(in_place, copy);
+
+            for x in [7.0, f32::INFINITY] {
+                let mut actual = Path::new();
+                actual.move_to(point(0.0, 0.0));
+                actual.line_to(point(1.0, 1.0));
+                actual.move_to(point(x, 8.0));
+                let mut expected = actual.clone();
+                expected.append_path(&copy);
+                actual.append_transformed_path(&source, transform);
+                assert_eq!(actual, expected);
+                assert_eq!(actual.geometry.has_geometry(), expected.geometry.has_geometry());
+
+                // Closing also tests the stored opening point of the last subpath.
+                actual.close();
+                expected.close();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn ellipse_quarters_have_axis_aligned_tangents() {
+        let ellipse = Path::ellipse(
+            point(2.0, 3.0),
+            FloatSize {
+                width: 5.0,
+                height: 7.0,
+            },
+        );
+        assert_eq!(
+            ellipse.points(),
+            &[
+                point(7.0, 3.0),
+                point(7.0, 10.0),
+                point(2.0, 10.0),
+                point(-3.0, 10.0),
+                point(-3.0, 3.0),
+                point(-3.0, -4.0),
+                point(2.0, -4.0),
+                point(7.0, -4.0),
+                point(7.0, 3.0),
+            ]
+        );
+        assert_eq!(ellipse.conic_weights(), &[std::f32::consts::FRAC_1_SQRT_2; 4]);
+        let flat = Path::ellipse(
+            point(2.0, 3.0),
+            FloatSize {
+                width: 0.0,
+                height: 7.0,
+            },
+        );
+        assert_eq!(
+            flat.points(),
+            &[
+                point(2.0, 3.0),
+                point(2.0, 10.0),
+                point(2.0, 3.0),
+                point(2.0, -4.0),
+                point(2.0, 3.0)
+            ]
+        );
+        assert!(flat.conic_weights().is_empty());
+    }
+
+    #[test]
+    fn rounded_rect_preserves_the_edges_and_corners_before_rounding_to_floats() {
+        let zero = FloatSize::default();
+        let radii = [
+            FloatSize {
+                width: 1.3,
+                height: 2.7,
+            },
+            zero,
+            FloatSize {
+                width: 2.3,
+                height: 4.5,
+            },
+            zero,
+        ];
+        let rect = Path::rounded_rect(1.0, 2.0, 65.0, 34.0, radii);
+        assert!(rect.matches_rounded_rect(FloatRect::new(1.0, 2.0, 64.0, 32.0), radii));
+        assert_eq!(rect.conic_weights(), &[std::f32::consts::FRAC_1_SQRT_2; 2]);
+
+        // Rounding the edge to a float before subtracting the radius would lose a unit.
+        let radii = [FloatSize {
+            width: 1.0,
+            height: 2.0,
+        }; 4];
+        let rect = Path::rounded_rect(0.0, 0.0, 16_777_217.0, 32.0, radii);
+        assert_eq!(rect.points()[1], point(16_777_216.0, 0.0));
+    }
+
+    #[test]
+    fn polygon_rounding_clamps_each_corner_and_keeps_the_start_of_the_outline() {
+        let mut square = [
+            point(0.0, 0.0),
+            point(100.0, 0.0),
+            point(100.0, 100.0),
+            point(0.0, 100.0),
+        ];
+        for (requested, radius) in [(20.0, 20.0), (500.0, 50.0)] {
+            let path = Path::polygon(&square, requested);
+            assert_eq!(
+                path.points()[..4],
+                [
+                    point(radius, 0.0),
+                    point(100.0 - radius, 0.0),
+                    square[1],
+                    point(100.0, radius)
+                ]
+            );
+            assert_eq!(path.last_point(), point(radius, 0.0));
+            assert_eq!(path.conic_weights(), &[std::f32::consts::FRAC_1_SQRT_2; 4]);
+        }
+        let straight = [point(50.0, 0.0), square[1], square[2], square[3], square[0]];
+        let path = Path::polygon(&straight, 10.0);
+        assert_eq!(path.points()[0], straight[0]);
+        assert_eq!(path.last_point(), straight[0]);
+        assert_eq!(path.conic_weights().len(), 4);
+
+        square.reverse();
+        assert_eq!(Path::polygon(&square, 10.0).points()[0], point(10.0, 100.0));
+        square[1] = square[0];
+        let repeated = Path::polygon(&square, 10.0);
+        assert_eq!(repeated.points()[0], square[0]);
+        assert!(repeated.geometry.has_geometry());
+    }
+
+    #[test]
+    fn conic_to_starts_at_the_control_point_without_a_current_point() {
+        let mut path = Path::new();
+        let control = point(2.0, 3.0);
+        let end = point(4.0, 5.0);
+        path.conic_to(control, end, 0.75);
+        assert_eq!(path.verbs(), &[PathVerb::Move, PathVerb::Conic]);
+        assert_eq!(path.points(), &[control, control, end]);
+        assert_eq!(path.conic_weights(), &[0.75]);
+        assert_eq!(path.last_point(), end);
+    }
+
+    #[test]
     fn path_storage_stays_data_across_reuse_and_decoding() {
         use liballocator::{Element, Storage};
 
@@ -609,6 +992,23 @@ mod tests {
         path.move_to(point(1.0, 1.0));
         path.close();
         path.line_to(point(3.0, 4.0));
+        check(&path);
+
+        path.clear();
+        let start = point(2.0, 3.0);
+        let control = point(4.0, 5.0);
+        path.move_to(start);
+        path.quadratic_bezier_curve_to(control, start);
+        path.close();
+        path.cubic_bezier_curve_to(start, control, start);
+        check(&path);
+        path.cubic_bezier_curve_to(start, start, start);
+        check(&path);
+        path.clear();
+        path.move_to(start);
+        path.line_to(control);
+        path.close();
+        path.quadratic_bezier_curve_to(start, start);
         check(&path);
 
         let mut bytes = Vec::new();
@@ -795,23 +1195,31 @@ mod tests {
             width: 3.0,
             height: 3.0,
         };
-        around_center.elliptical_arc_around_center_to(
-            point(2.0, 7.0),
-            point(5.0, 7.0),
-            radii,
-            0.0,
-            std::f64::consts::PI,
-        );
-        around_center.elliptical_arc_around_center_to(
-            point(8.0, 7.0),
-            point(5.0, 7.0),
-            radii,
-            0.0,
-            std::f64::consts::PI,
-        );
+        around_center.ellipse_through(point(2.0, 7.0), point(5.0, 7.0), radii, 0.0.into(), true);
 
         assert_eq!(around_center.verbs().len(), 5);
         assert!(around_center == by_end_points);
+    }
+
+    #[test]
+    fn an_ellipse_with_one_endpoint_at_the_center_keeps_the_other_half() {
+        let center = point(16_777_216.0, 1.0);
+        let edge = point(16_777_215.0, 1.0);
+        let radii = FloatSize {
+            width: 1.0,
+            height: 1.0,
+        };
+        for (start, opposite) in [(center, edge), (edge, center)] {
+            let mut path = Path::new();
+            path.move_to(start);
+            path.ellipse_through(opposite, center, radii, 0.0.into(), true);
+            let mut expected = [PathVerb::Move, PathVerb::Line, PathVerb::Conic, PathVerb::Conic];
+            if start == edge {
+                expected[1..].reverse();
+            }
+            assert_eq!(path.verbs(), expected);
+            assert_eq!(path.last_point(), start);
+        }
     }
 
     #[test]

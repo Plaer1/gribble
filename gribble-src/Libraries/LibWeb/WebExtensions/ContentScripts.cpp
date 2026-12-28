@@ -13,23 +13,29 @@
 #include <AK/ScopeGuard.h>
 #include <LibGC/Weak.h>
 #include <LibURL/Parser.h>
+#include <LibURL/RustIntegration.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 
 extern "C" {
 bool rust_html_the_end_has_dispatched_dom_content_loaded(Web::DOM::Document const&);
 // Defined in Bindings/Rust/src/bindings/world_realms.rs.
-GC::Cell* web_bindings_realm_of_wrapper_world_for_window(Web::Bindings::Wrappable* window, Web::Bindings::WrapperWorld* wrapper_world);
+GC::Cell* web_bindings_realm_of_wrapper_world_for_window(Web::Bindings::Wrappable* window, GC::ForeignCell& wrapper_world);
+// Defined in Bindings/Rust/src/bindings/wrapper_world.rs.
+bool web_bindings_wrapper_world_origin_is_decided(GC::ForeignCell& wrapper_world);
+void web_bindings_decide_wrapper_world_origin(GC::ForeignCell& wrapper_world, URL::FFI::FfiOrigin const*);
+void web_bindings_restrict_compilation_in_wrapper_world(GC::ForeignCell& wrapper_world, bool allows_eval, bool allows_wasm);
 // Defined in Bindings/Rust/src/html/running_scripts.rs.
-void web_html_run_a_classic_script_for_settled_json_result(Web::HTML::ClassicScript&, bool wants_result, u64 context, void (*on_settled)(u64 context, bool threw, FlatPtr string));
+void web_html_run_a_classic_script_for_settled_json_result(Web::HTML::ClassicScript&, bool wants_result, bool clone_result, u64 context, void (*on_settled)(u64 context, bool threw, FlatPtr string));
 }
 
 namespace Web::WebExtensions {
@@ -50,6 +56,7 @@ struct DocumentContentScripts {
 };
 
 struct PendingInjection {
+    u64 id { 0 };
     ContentInjection injection;
     ContentInjectionCallback callback;
 };
@@ -71,9 +78,10 @@ struct DocumentStyleSheets {
     Vector<InsertedStyleSheet> sheets;
 };
 
-enum class WantsResult : u8 {
-    No,
-    Yes,
+enum class ScriptResult : u8 {
+    Ignore,
+    JSON,
+    StructuredClone,
 };
 
 struct AwaitedResult {
@@ -130,8 +138,8 @@ void document_has_content_scripts(DOM::Document& document, Vector<ContentScripts
 static GC::Cell& user_script_realm(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial, u64 user_script_number)
 {
     auto world_name = Utf16String::formatted("{}/{}/user/{}", extension_uuid, extension_load_serial, user_script_number);
-    auto& world = HTML::relevant_agent(document).extension_world(world_name);
-    return *web_bindings_realm_of_wrapper_world_for_window(document.window().ptr(), &world);
+    auto& world = Bindings::extension_world(world_name);
+    return *web_bindings_realm_of_wrapper_world_for_window(document.window().ptr(), world);
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts#xhr_and_fetch
@@ -151,6 +159,30 @@ static Optional<URL::Origin> origin_of_extension_world(String const& api_bootstr
     if (!base_url.has_value() || !base_url->has_value())
         return {};
     return (*base_url)->origin();
+}
+
+// https://w3c.github.io/webappsec-csp/#can-compile-strings
+// https://w3c.github.io/webappsec-csp/#can-compile-wasm-bytes
+static void apply_user_script_policy(GC::ForeignCell& world, String const& csp)
+{
+    using namespace ContentSecurityPolicy;
+    auto allows_eval = true;
+    auto allows_wasm = true;
+    for (auto text : csp.bytes_as_string_view().split_view(',')) {
+        auto policy = Policy::parse_a_serialized_csp(text.to_byte_string(), Policy::Source::Header, Policy::Disposition::Enforce);
+        auto* directive = policy->get_directive_by_name(Directives::Names::ScriptSrc.view());
+        if (!directive)
+            directive = policy->get_directive_by_name(Directives::Names::DefaultSrc.view());
+        if (!directive)
+            continue;
+        auto includes = [&](Utf16View source) {
+            return any_of(directive->value(), [&](auto const& value) { return value.equals_ignoring_ascii_case(source); });
+        };
+        auto eval = includes(u"'unsafe-eval'"sv);
+        allows_eval &= eval;
+        allows_wasm &= eval || includes(u"'wasm-unsafe-eval'"sv);
+    }
+    web_bindings_restrict_compilation_in_wrapper_world(world, allows_eval, allows_wasm);
 }
 
 // Makes the script of the extension with the file, to run in the extension's wrapper world of the document, in the
@@ -180,16 +212,35 @@ static GC::Ptr<HTML::ClassicScript> create_script(DOM::Document& document, Strin
     }
     // NB: Each load of the extension has a world of its own, so that the scripts of a load that was replaced share no
     //     object with those of the load that replaced it.
-    auto world_name = Utf16String::formatted("{}/{}", extension_uuid, extension_load_serial);
-    auto& world = HTML::relevant_agent(document).extension_world(world_name);
-    if (!world.origin_is_decided())
-        world.decide_origin(origin_of_extension_world(api_bootstrap_json));
-    auto* world_realm = web_bindings_realm_of_wrapper_world_for_window(window.ptr(), &world);
+    auto is_user_script_world = extension_uuid.bytes_as_string_view().starts_with("user-script:"sv);
+    auto world_name = is_user_script_world
+        ? Utf16String::formatted("{}/{}/{}", extension_uuid, extension_load_serial, api_bootstrap_json)
+        : Utf16String::formatted("{}/{}", extension_uuid, extension_load_serial);
+    auto& world = Bindings::extension_world(world_name);
+    if (!web_bindings_wrapper_world_origin_is_decided(world)) {
+        if (auto origin = origin_of_extension_world(api_bootstrap_json); origin.has_value()) {
+            URL::RustIntegration::lend_origin_to_ffi(*origin, [&](URL::FFI::FfiOrigin const& ffi_origin) {
+                web_bindings_decide_wrapper_world_origin(world, &ffi_origin);
+            });
+        } else {
+            web_bindings_decide_wrapper_world_origin(world, nullptr);
+        }
+        if (is_user_script_world) {
+            auto bootstrap = MUST(JsonValue::from_string(api_bootstrap_json));
+            auto config = bootstrap.as_object().get_object("userScriptWorld"sv);
+            apply_user_script_policy(world, config->get_string("csp"sv).value_or("script-src 'self'"_string));
+        }
+    }
+    auto* world_realm = web_bindings_realm_of_wrapper_world_for_window(window.ptr(), world);
     // NB: The scripts of the extension get their API before the first of them runs. Those of a load that was replaced
     //     in the document do not run.
     if (!create_content_script_context(document, extension_uuid, extension_load_serial, api_bootstrap_json, *world_realm))
         return {};
-    return HTML::ClassicScript::create(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm);
+    // NB: All code that is not of a file has the URL of the extension, so the cache could only keep one such script.
+    if (base_url.serialize_path() == "/"sv)
+        return HTML::ClassicScript::create(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm);
+    // OPTIMIZATION: The files of an extension run in every document that they match, so they are compiled once.
+    return HTML::ClassicScript::create_cached(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), Utf16String::formatted("extension {}", extension_uuid), *world_realm);
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/user_scripts
@@ -244,12 +295,12 @@ static CSS::CascadeOrigin cascade_origin_of(ContentInjection const& injection)
 
 // Runs the script of the document, and calls the callback once with the message of what it threw, or else with what its
 // result settled to as JSON if it wants the result, unless the document stops being active before.
-static void run_script_for_settled_result(DOM::Document& document, HTML::ClassicScript& script, WantsResult wants_result, ContentInjectionCallback callback)
+static void run_script_for_settled_result(DOM::Document& document, HTML::ClassicScript& script, ScriptResult format, ContentInjectionCallback callback)
 {
     static u64 next_serial = 1;
     auto serial = next_serial++;
     awaited_results().set(serial, { document.id(), move(callback) });
-    web_html_run_a_classic_script_for_settled_json_result(script, wants_result == WantsResult::Yes, serial, [](u64 serial, bool threw, FlatPtr string) {
+    web_html_run_a_classic_script_for_settled_json_result(script, format != ScriptResult::Ignore, format == ScriptResult::StructuredClone, serial, [](u64 serial, bool threw, FlatPtr string) {
         auto result = Utf16String::adopt_raw(string).to_utf8();
         if (auto awaited = awaited_results().take(serial); awaited.has_value())
             awaited->callback(threw ? ContentInjectionOutcome::Threw : ContentInjectionOutcome::Done, move(result));
@@ -260,19 +311,20 @@ static void inject_now(DOM::Document& document, ContentInjection const& injectio
 {
     switch (injection.kind) {
     case ContentInjectionKind::Script: {
-        // NB: The scripts run in order, and the result is that of the last one, as JSON. A result that has none, such
-        //     as undefined, is null. A script that throws keeps the others from running.
+        // The scripts run in order. Only the last result crosses back to the extension, either as JSON or as
+        // a JSON string containing a structured clone. A script that throws keeps the others from running.
         for (size_t index = 0; index < injection.files.size(); ++index) {
             auto script = create_script(document, injection.extension_uuid, injection.extension_load_serial, injection.api_bootstrap_json, injection.files[index]);
             if (!script)
                 break;
             if (index + 1 == injection.files.size()) {
-                run_script_for_settled_result(document, *script, WantsResult::Yes, move(callback));
+                auto format = injection.clone_result ? ScriptResult::StructuredClone : ScriptResult::JSON;
+                run_script_for_settled_result(document, *script, format, move(callback));
                 return;
             }
             auto outcome = ContentInjectionOutcome::Done;
             Optional<String> message;
-            run_script_for_settled_result(document, *script, WantsResult::No, [&](ContentInjectionOutcome script_outcome, Optional<String> script_message) {
+            run_script_for_settled_result(document, *script, ScriptResult::Ignore, [&](ContentInjectionOutcome script_outcome, Optional<String> script_message) {
                 outcome = script_outcome;
                 message = move(script_message);
             });
@@ -342,7 +394,7 @@ static bool time_came(DOM::Document const& document, ContentInjectionTime time, 
     VERIFY_NOT_REACHED();
 }
 
-void inject_content(DOM::Document& document, ContentInjection injection, ContentInjectionCallback callback)
+void inject_content(DOM::Document& document, u64 injection_id, ContentInjection injection, ContentInjectionCallback callback)
 {
     // NB: The injections of a document that went away or became inactive before their time came do nothing.
     Vector<PendingInjection> abandoned;
@@ -365,7 +417,7 @@ void inject_content(DOM::Document& document, ContentInjection injection, Content
         return;
     }
     auto& entry = pending_injections().ensure(document.id(), [&] { return DocumentInjections { document, {} }; });
-    entry.injections.append({ move(injection), move(callback) });
+    entry.injections.append({ injection_id, move(injection), move(callback) });
     if (entry.injections.size() == 1 && rust_html_the_end_has_dispatched_dom_content_loaded(document))
         queue_idle_content_scripts(document);
 }
@@ -380,12 +432,10 @@ void cancel_declared_content_scripts(u64 extension_load_serial)
     });
 }
 
-void cancel_injections(String const& extension_uuid, u64 extension_load_serial)
+void cancel_injection(u64 injection_id)
 {
     pending_injections().remove_all_matching([&](auto const&, auto& entry) {
-        entry.injections.remove_all_matching([&](auto const& pending) {
-            return pending.injection.extension_uuid == extension_uuid && pending.injection.extension_load_serial == extension_load_serial;
-        });
+        entry.injections.remove_all_matching([&](auto const& pending) { return pending.id == injection_id; });
         return entry.injections.is_empty();
     });
 }

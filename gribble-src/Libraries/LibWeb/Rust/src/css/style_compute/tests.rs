@@ -5,7 +5,7 @@
  */
 
 use super::*;
-use crate::css::style_value::StyleValueBox;
+use crate::css::style_value::{StyleValueBox, UrlPayload};
 
 #[test]
 fn all_transition_longhands_match_the_recursive_expansion_of_all() {
@@ -166,6 +166,7 @@ fn element_adjustment_input() -> FfiBoxTypeTransformationInput {
         writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
         parent_writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
         is_svg_element: false,
+        is_outermost_svg_element: false,
         parent_display: FfiDisplay::block(),
         is_wbr_element: false,
         disallow_display_contents: false,
@@ -244,6 +245,7 @@ fn test_context() -> FfiLengthResolutionContext {
             cap_height: 11.0,
             zero_advance: 7.5,
             line_height: 19.0,
+            ideographic_advance: 15.0,
         },
         root_font_metrics: FfiFontMetrics {
             font_size: 20.0,
@@ -251,6 +253,7 @@ fn test_context() -> FfiLengthResolutionContext {
             cap_height: 14.0,
             zero_advance: 9.0,
             line_height: 24.0,
+            ideographic_advance: 18.0,
         },
         font_metrics_depend_on_viewport_metrics: false,
         root_font_metrics_depend_on_viewport_metrics: true,
@@ -442,7 +445,7 @@ fn every_unit_but_container_relative_ones_resolves_against_its_basis() {
         ("px", 1.0, false),
         ("cm", 96.0 / 2.54, false),
         ("mm", 96.0 / 25.4, false),
-        ("Q", 96.0 / 101.6, false),
+        ("q", 96.0 / 101.6, false),
         ("in", 96.0, false),
         ("pt", 96.0 / 72.0, false),
         ("pc", 16.0, false),
@@ -454,8 +457,8 @@ fn every_unit_but_container_relative_ones_resolves_against_its_basis() {
         ("rcap", 14.0, true),
         ("ch", 7.5, false),
         ("rch", 9.0, true),
-        ("ic", 16.0, false),
-        ("ric", 20.0, true),
+        ("ic", 15.0, false),
+        ("ric", 18.0, true),
         ("lh", 19.0, false),
         ("rlh", 24.0, true),
         ("vw", 8.0, true),

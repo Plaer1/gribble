@@ -20,12 +20,12 @@ ALL_WORKERS_EXPOSURE = {
     "DedicatedWorker",
     "SharedWorker",
     "ServiceWorker",
-    "AudioWorklet",
 }
 
 ALL_EXPOSURE = ALL_WORKERS_EXPOSURE | {
     "Window",
     "Worklet",
+    "AudioWorklet",
 }
 
 
@@ -137,15 +137,6 @@ def should_have_interface_object(interface: Interface) -> bool:
     if interface.is_callback_interface:
         return bool(interface.constants)
     return True
-
-
-def interface_prototype_has_immutable_prototype(interface: Interface) -> bool:
-    # NB: This currently assumes only Workers and Window can be globals.
-    return (
-        "Global" in interface.extended_attributes
-        or interface.name == "WorkerGlobalScope"
-        or interface.name == "EventTarget"
-    )
 
 
 def lookup_legacy_constructor(interface: Interface) -> Optional[LegacyConstructor]:

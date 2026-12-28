@@ -6,12 +6,16 @@
 
 #include <AK/Array.h>
 #include <AK/CharacterTypes.h>
+#include <LibURL/ExtensionScheme.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
+#include <LibWebCommon/RustFFI.h>
 
 namespace Web::ReferrerPolicy {
+
+static_assert(to_underlying(ReferrerPolicy::UnsafeURL) == to_underlying(FFI::ReferrerPolicy::UnsafeUrl));
 
 static bool equals_ignoring_ascii_case(Utf16View string, StringView ascii_string)
 {
@@ -105,7 +109,8 @@ Optional<ReferrerPolicy> from_string(Utf16View string)
 // https://w3c.github.io/webappsec-referrer-policy/#strip-url
 Optional<URL::URL> strip_url_for_use_as_referrer(Optional<URL::URL> url, OriginOnly origin_only)
 {
-    if (!url.has_value() || Fetch::Infrastructure::is_local_url(*url))
+    // Extension URLs include a profile-specific ID which must never leave the browser.
+    if (!url.has_value() || Fetch::Infrastructure::is_local_url(*url) || URL::is_extension_scheme(url->scheme()))
         return {};
 
     url->set_username(""sv);

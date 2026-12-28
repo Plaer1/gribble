@@ -13,7 +13,10 @@ use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
 use ak::time::{Duration, MonotonicTime};
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Object, Realm, Trace, Value, Vm};
+use libgc_api::visitor::EdgeStores;
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Object, Realm, Trace, Utf16View, Value, Visitor, Vm,
+};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
@@ -25,7 +28,9 @@ use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::promise::{OnceSteps, pending_steps, run_pending_steps};
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::StoredValue;
-use crate::content_security_policy::blocking_algorithms::blocks_timer_string_compilation;
+use crate::content_security_policy::blocking_algorithms::{
+    policies_block_string_compilation, world_allows_compilation,
+};
 use crate::fetch::infrastructure::http::requests::ParserMetadata;
 use crate::fetch::request::RequestPriority;
 use crate::html::environments::with_settings_prepared_to_run_a_callback;
@@ -113,9 +118,20 @@ struct DocumentState {
 
 /// The arguments of a timer whose handler is a Function, which the timer initialization steps keep in the task that
 /// invokes the handler, and pass again when they run for a repeating timer.
-#[derive(Trace)]
 pub(crate) struct TimerArguments {
     values: Box<[StoredValue]>,
+}
+
+// SAFETY: Visits every argument.
+unsafe impl Trace for TimerArguments {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.values.trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The arguments are made before the cell, and nothing changes them.
+        unsafe { EdgeStores::assume_immutable() }
+    }
 }
 
 static TIMER_ARGUMENTS_CLASS: EmbedderClass<TimerArguments> = EmbedderClass::new("HTMLTimerArguments");
@@ -317,6 +333,9 @@ pub(crate) fn run_timer_initialization_steps(
     // FIXME: An extension world should get the content script policy of its extension.
     let handler = match handler {
         TimerHandler::Function(callback) => TaskHandler::Function(callback),
+        _ if world_realm.is_some_and(|realm| world_allows_compilation(vm, realm, false) == Some(false)) => {
+            return Ok(0);
+        }
         TimerHandler::DOMString(string) if world_realm.is_some() => TaskHandler::String(string),
         TimerHandler::TrustedScript(script) if world_realm.is_some() => TaskHandler::String(script.data().clone()),
         handler => {
@@ -352,7 +371,10 @@ pub(crate) fn run_timer_initialization_steps(
             //    « », handler). If this throws an exception, catch it and return 0.
             // NB: For a timer, EnsureCSPDoesNotBlockStringCompilation skips the steps that check Trusted Types, and
             //     throws if it returns "Blocked".
-            if blocks_timer_string_compilation(&relevant_settings_object(timers.realm.global_object()), &source) {
+            if policies_block_string_compilation(
+                &relevant_settings_object(timers.realm.global_object()),
+                Utf16View::of_string(&source),
+            ) {
                 return Ok(0);
             }
             TaskHandler::String(source)
@@ -810,8 +832,7 @@ impl GlobalTimers {
                 })
             });
             grace_timer.restart(Duration::from_milliseconds(i64::from(timer_delay_from(grace_period))));
-        } else if let Some(grace_timer) = this.intensive_timer_throttling_grace_timer.borrow_mut(vm).take() {
-            // NB: A stopped timer runs no steps any more, so the next time the document hides makes a new one.
+        } else if let Some(grace_timer) = this.intensive_timer_throttling_grace_timer.borrow().as_ref() {
             grace_timer.stop();
         }
         this.realign_timers();
@@ -1140,6 +1161,7 @@ pub extern "C" fn web_html_clear_timers_for_world(
                 };
                 task.belongs_to(|realm| {
                     crate::bindings::realm_data::wrapper_world_of(vm, realm)
+                        .cell()
                         .as_ptr()
                         .cast_const()
                         == world

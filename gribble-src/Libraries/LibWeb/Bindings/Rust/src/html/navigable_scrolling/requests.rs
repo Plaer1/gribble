@@ -8,7 +8,7 @@
 
 use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels};
 use libcompositing_rust::ipc_types::{Compositing_RequestedRelativeScroll, Compositing_RequestedSmoothScroll};
-use libcompositing_rust::scrolling::{ScrollAnimationKind, ScrollRequest};
+use libcompositing_rust::scrolling::{AppliedScrollRequest, ScrollAnimationKind, ScrollRequest};
 use libjs_rust::api::MarkedVec;
 
 use super::{
@@ -120,14 +120,11 @@ impl NavigableScrolling {
     // 7. If scrollPromise is still in the pending state:
     //     1. If the scroll position changed as a result of this call, emit the scrollend event.
     //     2. Resolve scrollPromise.
-    pub(super) fn finish_instant_scrolls_answered_by(
-        &self,
-        applied_scroll_request: &super::adopt::FfiAppliedScrollRequest,
-    ) {
+    pub(super) fn finish_instant_scrolls_answered_by(&self, applied_scroll_request: &AppliedScrollRequest) {
         // NB: The box's scroll sequence fires the scrollend event, if the compositor says the scroll moved the box,
         //     once nothing else keeps it going. The main thread's own write of the box, if it changed anything, said
         //     when.
-        let id = applied_scroll_request.stable_node_id;
+        let id = StableId::from(applied_scroll_request.stable_node_id);
         if applied_scroll_request.moved_the_box
             && let Some(index) = self.scroll_sequence_index(id)
         {
@@ -359,13 +356,10 @@ impl NavigableScrolling {
     //     request waiting for the next frame answers this too, and keeps its place among wheel steps. And a request
     //     would abort a smooth scroll of this thread's, so the request waits for the scroll's end instead.
     pub(super) fn request_offset_report(&self, id: StableId) {
-        if self
-            .state
-            .borrow()
-            .scroll_request_states
-            .get(&id)
-            .is_some_and(|request_state| request_state.unsent_request.is_some())
+        if let Some(request_state) = self.state.borrow_mut().scroll_request_states.get_mut(&id)
+            && request_state.unsent_request.is_some()
         {
+            request_state.awaits_offset_report = true;
             return;
         }
         let mut runs_a_smooth_scroll_of_this_thread = false;
@@ -379,7 +373,29 @@ impl NavigableScrolling {
         }
         if !runs_a_smooth_scroll_of_this_thread {
             self.unsent_scroll_request_for(id);
+            if let Some(request_state) = self.state.borrow_mut().scroll_request_states.get_mut(&id) {
+                request_state.awaits_offset_report = true;
+            }
         }
+    }
+
+    /// Whether the box can leave the offset this thread has for it without another scroll being asked for: a smooth
+    /// scroll of a script's is under way, or the compositor is to say where it keeps the box since a layout clamped it.
+    pub(super) fn box_may_leave_its_offset(&self, id: StableId) -> bool {
+        self.state
+            .borrow()
+            .scroll_request_states
+            .get(&id)
+            .is_some_and(|request_state| request_state.awaits_offset_report)
+            || self.pending_async_scroll_operations.borrow().iter().any(|pending| {
+                pending.stable_node_id == Some(id)
+                    && (pending.trigger == ScrollTrigger::Programmatic || pending.box_clamped_by_layout)
+            })
+            || self
+                .main_thread_smooth_scrolls
+                .borrow()
+                .iter()
+                .any(|scroll| scroll.stable_node_id == id && scroll.trigger == ScrollTrigger::Programmatic)
     }
 
     pub(super) fn request_scroll_jump(&self, id: StableId, trigger: ScrollTrigger) {
@@ -387,6 +403,9 @@ impl NavigableScrolling {
             return;
         };
         self.unsent_scroll_request_for(id);
+        if let Some(request_state) = self.state.borrow_mut().scroll_request_states.get_mut(&id) {
+            request_state.awaits_offset_report = false;
+        }
         self.drop_unsent_smooth_scroll(id);
         let jump_offset = self.device_scroll_offset(scroll_offset);
         // NB: The compositor zooms on its own, so the scale this thread knows may be old. Only a change made here goes

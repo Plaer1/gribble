@@ -12,22 +12,26 @@
 //! The members of the mixins that WorkerNavigator includes run the steps of crate::html::navigator_mixins, which
 //! Navigator shares.
 
-use core::cell::OnceCell;
+#[cfg(web_idl_bindings)]
 use core::ffi::c_void;
+#[cfg(web_idl_bindings)]
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::{RecordedOnceCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
+#[cfg(web_idl_bindings)]
 use crate::bindings::conversions::CppInterface;
+use crate::bindings::conversions::FrozenArray;
+#[cfg(web_idl_bindings)]
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::wrap_wrappable;
+
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
-use crate::bindings::global_object::CppWorkerGlobalScope;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::navigator_mixins;
+use crate::html::worker_global_scope::WorkerGlobalScopeRef;
 use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities};
 use crate::permissions_api::permissions::Permissions;
 use crate::service_worker::service_worker_container::ServiceWorkerContainer;
@@ -37,14 +41,16 @@ use crate::web_locks::lock_manager::LockManager;
 // https://html.spec.whatwg.org/multipage/workers.html#workernavigator
 #[derive(Trace)]
 pub(crate) struct WorkerNavigator {
-    global_scope: CppWorkerGlobalScope,
-    user_agent_data: OnceCell<CppCell>,
+    global_scope: WorkerGlobalScopeRef,
+    languages: navigator_mixins::Languages,
+    #[cfg(web_idl_bindings)]
+    user_agent_data: RecordedOnceCell<CppCell>,
 
     // https://w3c.github.io/media-capabilities/#dom-workernavigator-mediacapabilities
-    media_capabilities: OnceCell<Ref<MediaCapabilities>>,
+    media_capabilities: RecordedOnceCell<Ref<MediaCapabilities>>,
 
     // https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
-    permissions: OnceCell<Ref<Permissions>>,
+    permissions: RecordedOnceCell<Ref<Permissions>>,
 }
 
 impl Wrappable for WorkerNavigator {}
@@ -56,6 +62,7 @@ impl WorkerNavigator {
         relevant_settings_object(cx.realm().global_object())
     }
 
+    #[cfg(web_idl_bindings)]
     pub(crate) fn user_agent_data(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         unsafe extern "C" {
             fn web_html_create_navigator_ua_data(settings: *mut c_void) -> *mut c_void;
@@ -65,7 +72,10 @@ impl WorkerNavigator {
             unsafe { CppCell::from_raw(web_html_create_navigator_ua_data(Self::settings(cx).as_ptr())) }
         });
         // SAFETY: The traced cell keeps the NavigatorUAData wrappable alive.
-        Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, NonNull::new(data.as_ptr()).unwrap())) })
+        Ok(crate::html::navigator_ua_data::wrap(
+            cx,
+            NonNull::new(data.as_ptr()).unwrap(),
+        ))
     }
 
     pub(crate) fn media_capabilities(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MediaCapabilities>> {
@@ -133,8 +143,8 @@ impl WorkerNavigator {
         Ok(navigator_mixins::language())
     }
 
-    pub(crate) fn languages(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
-        Ok(navigator_mixins::languages())
+    pub(crate) fn languages(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.languages.get(cx)
     }
 
     pub(crate) fn on_line(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
@@ -164,12 +174,14 @@ impl WorkerNavigator {
 
 impl WorkerNavigator {
     /// A new WorkerNavigator of the WorkerGlobalScope.
-    pub(crate) fn create(vm: &Vm, global_scope: CppWorkerGlobalScope) -> Ref<Self> {
+    pub(crate) fn create(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Ref<Self> {
         allocate(vm, |_| WorkerNavigator {
             global_scope,
-            user_agent_data: OnceCell::new(),
-            media_capabilities: OnceCell::new(),
-            permissions: OnceCell::new(),
+            #[cfg(web_idl_bindings)]
+            user_agent_data: RecordedOnceCell::new(),
+            languages: navigator_mixins::Languages::default(),
+            media_capabilities: RecordedOnceCell::new(),
+            permissions: RecordedOnceCell::new(),
         })
     }
 }

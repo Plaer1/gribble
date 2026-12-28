@@ -8,6 +8,7 @@ use crate::css::css_pixels::CssPixels;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::display_list::commands::ContextRef;
+use crate::painting::display_list::device_pixels::rounded_device_position;
 use crate::painting::display_list::recorder::{FillPathParams, PaintStyleOrColor};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::fragment_ownership;
@@ -221,13 +222,9 @@ fn collect_svg_text_matches<O: Observer>(
             };
             let cell = character.cell;
             let rect = to_holes.map_rect(FloatRect::new(cell.x, cell.y, cell.width, cell.height));
-            let (left, top) = (rect.x.round(), rect.y.round());
-            let rect = IntRect::new(
-                left as i32,
-                top as i32,
-                (rect.right().round() - left) as i32,
-                (rect.bottom().round() - top) as i32,
-            );
+            let rounded = |position: f32| rounded_device_position(f64::from(position)) as i32;
+            let (left, top) = (rounded(rect.x), rounded(rect.y));
+            let rect = IntRect::new(left, top, rounded(rect.right()) - left, rounded(rect.bottom()) - top);
             let Some(text_box) = source.node_parent_if_live(character.text_node) else {
                 continue;
             };
@@ -340,7 +337,9 @@ pub(crate) fn record_find_in_page_overlay<O: Observer>(recorder: &mut PaintRecor
         if !has_dim_effect {
             return true;
         }
-        let rect = converter.enclosing_device_rect(text_fragment::absolute_rect(recorder.source, fragment));
+        let rect = converter.enclosing_device_rect(
+            text_fragment::page_rect(recorder.source, fragment).in_space(recorder.space_inside(block)),
+        );
         group_of(&mut groups, &mut index_of_group, context, None, rect)
             .fragments
             .push((block, index));

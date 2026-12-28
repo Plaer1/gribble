@@ -687,9 +687,13 @@ impl ChildImpact {
             }
             impact => impact,
         };
+        impact.including_custom_properties(new, old)
+    }
+
+    fn including_custom_properties(self, new: &Record, old: &Record) -> Self {
         let stores_moved = !same_arc(new.custom_properties(), old.custom_properties())
             || !same_arc(new.inheritable_custom_properties(), old.inheritable_custom_properties());
-        match (impact, stores_moved) {
+        match (self, stores_moved) {
             (ChildImpact::None, true) => ChildImpact::CustomProperties,
             (ChildImpact::ResetReaders, true) => ChildImpact::ResetReadersAndCustomProperties,
             (impact, _) => impact,
@@ -859,7 +863,12 @@ impl Record {
         self.header.installed_record()
     }
 
-    /// The pseudo-elements of the element that generate a box.
+    /// Whether the element holding the record matches rules for `::first-line`.
+    pub(crate) fn matches_first_line_rules(&self) -> bool {
+        self.pseudo_element_styles().bits() & (1 << super::super::publication::pseudo_kind::FIRST_LINE) != 0
+    }
+
+    /// The pseudo-elements of the element that rules style.
     pub(in super::super) fn pseudo_element_styles(&self) -> PseudoElementStyles {
         self.rare().pseudo_element_styles
     }
@@ -1211,7 +1220,7 @@ impl RetainedState {
 
     /// The custom properties the animations of `node` sampled, where the host sampled them over
     /// the environment of the record the element holds, borrowed.
-    fn sampled_custom_property_store(
+    pub(crate) fn sampled_custom_property_store(
         &self,
         node: StyleNodeID,
     ) -> Option<Option<&Arc<crate::css::custom_properties::CustomPropertyStore>>> {
@@ -1222,6 +1231,15 @@ impl RetainedState {
             return None;
         }
         Some(self.custom_property_environments.store(held.identity))
+    }
+
+    /// Whether the descendants of `node`, which holds `record`, have styles. See [`Records::displays_descendants`].
+    pub(super) fn displays_descendants(&self, node: StyleNodeID, record: &Arc<Record>) -> bool {
+        record.is_displayed()
+            || self
+                .computed_group_sets
+                .composition_over_record(node, record)
+                .is_some_and(|composition| are_displayed(composition.payloads))
     }
 
     /// Install the record of a style the host made holding `payloads`, whose computed values are
@@ -2043,6 +2061,15 @@ pub(super) struct Records<'a> {
     /// Whether children inherit the after-change styles of their parents, as a starting style does: the compositions
     /// that hold no values of transitions, and the records beneath the others.
     inherits_after_change_styles: bool,
+    /// The font the animations of an element or pseudo-element set, which its style computes against.
+    animated_font: Option<&'a super::drive::AnimatedFontValues>,
+}
+
+/// Whether the computed values `payloads` hold generate boxes, or have descendants that do.
+pub(in super::super) fn are_displayed(payloads: &crate::css::computed_values::StyleGroups) -> bool {
+    !crate::css::computed_value_views::ComputedValuesView::of(payloads)
+        .display()
+        .is_none()
 }
 
 impl<'a> Records<'a> {
@@ -2059,6 +2086,15 @@ impl<'a> Records<'a> {
             previous,
             composes_over_equal_records: None,
             inherits_after_change_styles: false,
+            animated_font: None,
+        }
+    }
+
+    /// These records, computing the style of the target `font` names against the font its animations set.
+    pub(super) fn with_animated_font(self, font: &'a super::drive::AnimatedFontValues) -> Self {
+        Self {
+            animated_font: Some(font),
+            ..self
         }
     }
 
@@ -2102,6 +2138,17 @@ impl<'a> Records<'a> {
             return None;
         }
         Some(composition)
+    }
+
+    /// Whether the descendants of `node` have styles: whether its record is displayed, or the animations the host
+    /// composes over that record display it, as a transition does while an element goes to `display: none`.
+    pub(super) fn displays_descendants(&self, node: StyleNodeID) -> bool {
+        self.get(node).is_some_and(|record| {
+            record.is_displayed()
+                || self
+                    .composition_with_transitions(node)
+                    .is_some_and(|composition| are_displayed(composition.payloads))
+        })
     }
 
     fn composition_with_transitions(&self, node: StyleNodeID) -> Option<computed::StyleRecordView<'a>> {
@@ -2256,6 +2303,27 @@ impl<'a> Records<'a> {
             return ChildImpact::All;
         }
         self.state.child_impact_of_records(node, &new.record, old)
+    }
+
+    /// Moving custom properties preserves the longhands and excludes pseudo-elements and sampled custom
+    /// properties. Children may still have inherited a composition over the previous record.
+    pub(super) fn child_impact_after_custom_property_move(&self, node: StyleNodeID) -> ChildImpact {
+        let old = self
+            .previous
+            .and_then(|previous| previous.get(node))
+            .expect("a move has a previous record");
+        if self
+            .state
+            .computed_group_sets
+            .composition_over_record(node, old)
+            .is_some()
+        {
+            return self.child_impact(node);
+        }
+        let new = self.get(node).expect("a move kept a record");
+        let impact = ChildImpact::None.including_custom_properties(new, old);
+        debug_assert!(impact == self.child_impact(node));
+        impact
     }
 
     /// Whether the records this pass computed for the highlight pseudo-elements of `node` hold
@@ -2802,5 +2870,9 @@ impl DriveRecords for Records<'_> {
             HighlightParent::Record(record) => Some(record.view()),
             HighlightParent::Installed(record) => self.state.computed_group_sets.style_record_view(record.raw()),
         }
+    }
+
+    fn animated_font_of(&self, target: computed::ComputedStyleTarget) -> Option<&super::drive::AnimatedFontValues> {
+        self.animated_font.filter(|font| font.target == target)
     }
 }

@@ -158,10 +158,6 @@ impl FfiRecordingInputs {
             device_pixels_per_css_pixel: 0.0,
             uncaptured: crate::painting::record::inputs::UncapturedContentInputs {
                 root_background_source: Default::default(),
-                device_viewport_size: libgfx_rust::IntSize {
-                    width: self.device_viewport_rect.width,
-                    height: self.device_viewport_rect.height,
-                },
                 has_blocking_wheel_event_region_covering_viewport: self
                     .has_blocking_wheel_event_region_covering_viewport,
                 has_navigable_container_with_composited_context: self.has_navigable_container_with_composited_context,
@@ -174,12 +170,17 @@ impl FfiRecordingInputs {
                 background_color: self.background_color,
             },
             wheel_event_listener_state_generation: self.wheel_event_listener_state_generation,
+            device_viewport_size: libgfx_rust::IntSize {
+                width: self.device_viewport_rect.width,
+                height: self.device_viewport_rect.height,
+            },
             css_viewport_rect: self.css_viewport_rect.into(),
             should_show_line_box_borders: self.should_show_line_box_borders,
             force_dark_enabled: self.force_dark_enabled,
             force_dark_settings: ForceDarkSettings {
                 foreground_brightness_threshold: self.force_dark_foreground_threshold,
-                background_brightness_threshold: self.force_dark_background_threshold,
+                background_brightness_threshold: (self.force_dark_background_threshold >= 0)
+                    .then_some(self.force_dark_background_threshold),
                 appearance_theme: self.appearance_theme_enabled.then_some(NativeAppearanceTheme {
                     mode: self.appearance_mode,
                     brightness_bits: self.appearance_brightness.to_bits(),
@@ -244,7 +245,7 @@ impl FfiRecordingInputs {
                 .then(|| self.caret_debug_rect.value.into()),
             caret: caret_target.map(|target| CaretPaint {
                 target,
-                rect: caret.rect.into(),
+                rect: crate::painting::space::PageRect::new(caret.rect.into()),
                 color: caret.color,
                 blink_cycle_start_time_ns: caret.blink_cycle_start_time_ns,
                 should_blink: caret.should_blink,
@@ -312,15 +313,6 @@ pub struct FfiFlexOverlayInput {
     pub color: Color,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiImageContentKind {
-    #[default]
-    None,
-    Raster,
-    Vector,
-}
-
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct FfiNaturalSize {
@@ -329,15 +321,6 @@ pub struct FfiNaturalSize {
     pub has_aspect_ratio: bool,
     pub aspect_ratio_numerator: crate::css::css_pixels::CssPixels,
     pub aspect_ratio_denominator: crate::css::css_pixels::CssPixels,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiImageContent {
-    pub kind: FfiImageContentKind,
-    pub vector_content_identity: u64,
-    pub vector_has_active_view_box: bool,
-    pub frame: *const c_void,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -354,7 +337,8 @@ pub enum FfiVideoRepresentation {
 #[repr(C)]
 pub struct FfiReplacedImagePaintFacts {
     pub natural: FfiNaturalSize,
-    pub content: FfiImageContent,
+    /// The `Gfx::DecodedImageFrame` the image is drawn with, or null.
+    pub frame: *const c_void,
     pub preserve_aspect_ratio_align: u8,
     pub preserve_aspect_ratio_meet_or_slice: u8,
 }

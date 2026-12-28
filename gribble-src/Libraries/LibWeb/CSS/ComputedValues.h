@@ -104,30 +104,30 @@ inline Gfx::ScalingMode to_gfx_scaling_mode(ImageRendering css_value, Gfx::IntSi
 }
 
 // Every ComputedValues style value group, in vtable registration order:
-// G(enumerator, member path, sharing-info name).
-#define LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(G)                          \
-    G(InheritedListTableValues, m_inherited.list_table, "inheritedListTable")    \
-    G(InheritedUIValues, m_inherited.ui, "inheritedUI")                          \
-    G(InheritedSVGValues, m_inherited.svg, "inheritedSVG")                       \
-    G(InheritedTextValues, m_inherited.text, "inheritedText")                    \
-    G(FontValues, m_inherited.font, "font")                                      \
-    G(AnimationValues, m_noninherited.animation, "animation")                    \
-    G(SVGResetValues, m_noninherited.svg_reset, "svgReset")                      \
-    G(GridValues, m_noninherited.grid, "grid")                                   \
-    G(AnchorValues, m_noninherited.anchor, "anchor")                             \
-    G(ContentValues, m_noninherited.content_data, "content")                     \
-    G(AlignmentValues, m_noninherited.alignment, "alignment")                    \
-    G(MiscLayoutValues, m_noninherited.misc_layout, "miscLayout")                \
-    G(MiscInteractionValues, m_noninherited.misc_interaction, "miscInteraction") \
-    G(EffectsValues, m_noninherited.effects, "effects")                          \
-    G(MaskValues, m_noninherited.mask_data, "mask")                              \
-    G(TextResetValues, m_noninherited.text_reset, "textReset")                   \
-    G(TransformValues, m_noninherited.transform, "transform")                    \
-    G(BackgroundValues, m_noninherited.background, "background")                 \
-    G(BorderValues, m_noninherited.border, "border")                             \
-    G(SizingValues, m_noninherited.sizing, "sizing")                             \
-    G(SurroundValues, m_noninherited.surround, "surround")                       \
-    G(BoxValues, m_noninherited.box, "box")
+// G(enumerator, member path).
+#define LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(G)       \
+    G(InheritedListTableValues, m_inherited.list_table)       \
+    G(InheritedUIValues, m_inherited.ui)                      \
+    G(InheritedSVGValues, m_inherited.svg)                    \
+    G(InheritedTextValues, m_inherited.text)                  \
+    G(FontValues, m_inherited.font)                           \
+    G(AnimationValues, m_noninherited.animation)              \
+    G(SVGResetValues, m_noninherited.svg_reset)               \
+    G(GridValues, m_noninherited.grid)                        \
+    G(AnchorValues, m_noninherited.anchor)                    \
+    G(ContentValues, m_noninherited.content_data)             \
+    G(AlignmentValues, m_noninherited.alignment)              \
+    G(MiscLayoutValues, m_noninherited.misc_layout)           \
+    G(MiscInteractionValues, m_noninherited.misc_interaction) \
+    G(EffectsValues, m_noninherited.effects)                  \
+    G(MaskValues, m_noninherited.mask_data)                   \
+    G(TextResetValues, m_noninherited.text_reset)             \
+    G(TransformValues, m_noninherited.transform)              \
+    G(BackgroundValues, m_noninherited.background)            \
+    G(BorderValues, m_noninherited.border)                    \
+    G(SizingValues, m_noninherited.sizing)                    \
+    G(SurroundValues, m_noninherited.surround)                \
+    G(BoxValues, m_noninherited.box)
 
 class StyleEngine;
 
@@ -289,17 +289,6 @@ public:
 
     static constexpr size_t inherited_style_group_count = 7;
 
-    // Calls back with (name, shared_with_parent, is_default) for every style value group,
-    // for introspecting how well group sharing is working (see internals.styleGroupSharingInfo()).
-    template<typename Callback>
-    void for_each_style_group_sharing_state(ComputedValues const* parent, Callback callback) const
-    {
-#define LIBWEB_VISIT_STYLE_GROUP(name, path, sharing_name) \
-    callback(sharing_name##sv, parent ? path.ptr_equals(parent->path) : false, path.is_default());
-        LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(LIBWEB_VISIT_STYLE_GROUP)
-#undef LIBWEB_VISIT_STYLE_GROUP
-    }
-
     bool is_property_important(PropertyID) const;
 
     bool depends_on_viewport_metrics() const { return m_depends_on_viewport_metrics; }
@@ -311,7 +300,6 @@ public:
     // A copy of this style that owns references to its groups, so that it outlives the record view it was read from.
     NonnullRefPtr<ComputedValues const> clone() const;
 
-    ReadonlySpan<Utf16FlyString> anchor_names() const { return m_noninherited.anchor->anchor_names_span(); }
     // The animation-name entries other than none.
 
     Float float_() const { return float_from_reset_bits(m_noninherited.reset_bits); }
@@ -354,11 +342,6 @@ public:
 
     Color color() const { return m_inherited.text->color_value(); }
     RefPtr<StyleValue const> background_color_style_value() const;
-
-    StyleValueFFI::StyleValueData const* list_style_type_data() const { return static_cast<StyleValueFFI::StyleValueData const*>(m_inherited.list_table->list_style_type.pointer); }
-    // Whether this style reads its tree scope's counter-style registry, which a pseudo-element's does for any named
-    // counter style.
-    bool reads_counter_style_environment(bool is_pseudo) const { return ComputedValuesFFI::rust_style_reads_counter_style_environment(static_cast<StyleValueFFI::StyleValueData const*>(m_noninherited.content_data->content.pointer), list_style_type_data(), is_pseudo); }
 
     Gfx::FontCascadeList const& font_list() const { return m_inherited.font->font_list_value(); }
     CSSPixels font_size() const { return m_inherited.font->font_size; }
@@ -482,16 +465,6 @@ public:
 
     struct AnchorValues : ComputedValuesFFI::AnchorValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::AnchorValues);
-
-        ReadonlySpan<Utf16FlyString> anchor_names_span() const { return fly_strings(anchor_names); }
-
-    private:
-        static ReadonlySpan<Utf16FlyString> fly_strings(ComputedValuesFFI::RetainedUtf16FlyStringList const& values)
-        {
-            static_assert(sizeof(Utf16FlyString) == sizeof(size_t));
-            static_assert(alignof(Utf16FlyString) == alignof(size_t));
-            return { reinterpret_cast<Utf16FlyString const*>(values.pointer), values.length };
-        }
     };
 
     struct EffectsValues : ComputedValuesFFI::EffectsValues {
@@ -502,11 +475,6 @@ public:
 
     struct MaskValues : ComputedValuesFFI::MaskValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MaskValues);
-
-        Optional<URL> mask_source_url() const;
-        // https://drafts.fxtf.org/css-masking/#the-clip-path
-        // TODO: Support basic shapes and geometry boxes.
-        Optional<URL> clip_path_value() const;
     };
 
     struct TextResetValues : ComputedValuesFFI::TextResetValues {

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/HashTable.h>
@@ -36,6 +37,7 @@
 #include <QSet>
 #include <QStringList>
 #include <QString>
+#include <QUrl>
 
 class QAction;
 class QActionGroup;
@@ -65,6 +67,7 @@ struct WindowConfiguration {
     Optional<Web::DevicePixels> width {};
     Optional<Web::DevicePixels> height {};
     Optional<bool> maximized {};
+    bool allow_scripts_to_close_initial_tabs { false };
 };
 
 enum class ShowWindow {
@@ -140,9 +143,10 @@ public:
     virtual ~Application() override;
 
     Function<void(URL::URL)> on_open_file;
+    Function<void(URL::URL const&, WebView::ExternalURLHandlerCallback)> external_url_handler_resolver_for_testing;
 
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
-    BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {});
+    BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<TabNavigation> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {});
     WindowConfiguration configuration_for_new_window() const;
     void apply_browser_ui_appearance();
     QFont browser_ui_font();
@@ -170,6 +174,10 @@ public:
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
     Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
+    static void choose_file_to_open(QWidget*, WebView::IsPrivate, Function<void(URL::URL)> on_chosen);
+    // A picker goes away with its parent, unanswered.
+    static void show_open_file_picker(QWidget* parent, QString const& title, QString const& name_filter, WebView::IsPrivate, Function<void(QUrl const&)> on_chosen);
+    static void remember_open_file(QString const& path, WebView::IsPrivate);
 
     void restart_private_browsing_session();
     void focus_location_editor();
@@ -195,7 +203,7 @@ public:
     void restart();
     Optional<RestartCommand> take_restart_command();
     bool is_finishing_quit() const { return m_quit_is_finishing; }
-    bool confirm_stop_active_downloads(QWidget* parent = nullptr);
+    Function<void()> prepare_to_stop_active_downloads(QWidget* parent);
 
     void update_feedback_buttons();
     void report_active_view() const;
@@ -352,7 +360,11 @@ private:
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const;
     void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
     void open_url_in_new_window(URL::URL const&, WebView::IsPrivate);
-    void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const;
+    void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate, Optional<u64> source_view_id, WebView::IsPrivate is_private) const
+    {
+        open_navigation_in_new_tab(TabNavigation { move(navigation), TabNavigation::Source::Hub }, activate, source_view_id, is_private);
+    }
+    void open_navigation_in_new_tab(TabNavigation, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const;
     void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate);
 
     virtual void resolve_external_url_handler(URL::URL const&, WebView::ExternalURLHandlerCallback) const override;
@@ -437,6 +449,14 @@ private:
     WebView::BrowserOptions m_browser_options;
     Optional<int> m_exit_status_if_done;
     Core::Platform::ProcessStatistics m_ui_process_statistics;
+    // What this process used when it was last measured off the main thread. Only the main thread reads or writes
+    // its members.
+    struct MemoryInUse : public AtomicRefCounted<MemoryInUse> {
+        Optional<u64> bytes;
+        Optional<MonotonicTime> measured_at;
+        bool is_pending { false };
+    };
+    NonnullRefPtr<MemoryInUse> m_ui_memory_in_use { make_ref_counted<MemoryInUse>() };
 #if defined(AK_OS_MACOS)
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
 #endif

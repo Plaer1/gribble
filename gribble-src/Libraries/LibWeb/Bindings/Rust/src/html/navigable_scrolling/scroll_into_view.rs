@@ -35,17 +35,12 @@ impl ScrollIntoViewSteps for Steps<'_> {
         let active_document = scrolling
             .active_document()
             .expect("the navigable of a document has it as its active document");
-        let visual_viewport = active_document.visual_viewport();
+        let mut visual_viewport = active_document.visual_viewport();
         (
             visual_viewport.offset(),
-            visual_viewport.width_value(),
-            visual_viewport.height_value(),
+            visual_viewport.width(),
+            visual_viewport.height(),
         )
-    }
-
-    fn is_same_origin(&self, document: &NodeCell, other: &NodeCell) -> bool {
-        // SAFETY: The documents are live.
-        unsafe { crate::dom::document::web_dom_document_is_same_origin(cell_pointer(document), cell_pointer(other)) }
     }
 
     fn perform_a_scroll(&mut self, document: &NodeCell, element: Option<&NodeCell>, position: CssPixelPoint) {

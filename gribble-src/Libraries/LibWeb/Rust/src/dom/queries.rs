@@ -20,12 +20,11 @@ use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::units_equal;
 use super::strings::units_equal_ascii;
+use crate::dom::entry_node::EntryNode;
 use crate::editing::algorithms::is_text;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 use smallvec::SmallVec;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://dom.spec.whatwg.org/#dom-node-document_position_disconnected
 pub const DOCUMENT_POSITION_DISCONNECTED: u16 = 0x01;
@@ -210,16 +209,10 @@ pub(crate) fn compare_document_position(this: NodeRef, other: NodeRef) -> u16 {
 
 /// The result of compareDocumentPosition(other) on `this`.
 /// https://dom.spec.whatwg.org/#dom-node-comparedocumentposition
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_compare_document_position(this: &NodeCell, other: &NodeCell) -> u16 {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let [this, other] = [this, other].map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
+pub extern "C" fn rust_dom_compare_document_position(this: EntryNode<'_>, other: &NodeCell) -> u16 {
+    let (main_thread, this) = this.enter();
+    let other = NodeRef::from_cell(other, &main_thread);
     compare_document_position(this, other)
 }
 
@@ -244,9 +237,8 @@ pub(super) fn shadow_including_root(node: NodeRef) -> NodeRef {
 ///
 /// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_shadow_including_root(node: &NodeCell) -> &NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
+pub unsafe extern "C" fn rust_dom_shadow_including_root(node: EntryNode<'_>) -> &NodeCell {
+    let (_, node) = node.enter();
     // SAFETY: The root is live as long as the node is.
     unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
 }
@@ -332,20 +324,14 @@ pub(crate) fn is_shadow_including_inclusive_descendant_of(node: NodeRef, other: 
 
 /// Whether `node` is a shadow-including descendant of `other`, or an inclusive one where `inclusive` says so.
 /// https://dom.spec.whatwg.org/#concept-shadow-including-descendant
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_shadow_including_descendant_of(
-    node: &NodeCell,
+pub extern "C" fn rust_dom_is_shadow_including_descendant_of(
+    node: EntryNode<'_>,
     other: &NodeCell,
     inclusive: bool,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let [node, other] = [node, other].map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
+    let (main_thread, node) = node.enter();
+    let other = NodeRef::from_cell(other, &main_thread);
     if node == other {
         return inclusive;
     }
@@ -382,22 +368,24 @@ pub(crate) fn is_closed_shadow_hidden_from(a: NodeRef, b: NodeRef) -> bool {
 
 /// Whether `a` is closed-shadow-hidden from `b`, for DOM::Node.
 /// https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_closed_shadow_hidden_from(a: &NodeCell, b: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let [a, b] = [a, b].map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
+pub extern "C" fn rust_dom_is_closed_shadow_hidden_from(a: EntryNode<'_>, b: &NodeCell) -> bool {
+    let (main_thread, a) = a.enter();
+    let b = NodeRef::from_cell(b, &main_thread);
     is_closed_shadow_hidden_from(a, b)
+}
+
+/// https://html.spec.whatwg.org/multipage/infrastructure.html#browsing-context-connected
+pub(crate) fn is_browsing_context_connected(node: NodeRef) -> bool {
+    // A node is browsing-context connected when it is connected and its shadow-including root's browsing context is
+    // non-null.
+    // NB: A connected node's shadow-including root is its node document.
+    node.is_connected() && node.document_core().has_browsing_context()
 }
 
 /// The shadow root whose tree holds the node, where it is no shadow root, or the one whose tree holds the host of the
 /// shadow root the node is, or none.
-fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
+pub(crate) fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
     let mut node = node;
     while node.is_shadow_root() {
         node = node.host()?;
@@ -411,9 +399,8 @@ fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
 ///
 /// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_containing_shadow_root(node: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
+pub unsafe extern "C" fn rust_dom_containing_shadow_root(node: EntryNode<'_>) -> Option<&NodeCell> {
+    let (_, node) = node.enter();
     // SAFETY: The shadow root is live as long as the node is.
     containing_shadow_root(node).map(|root| unsafe { &*core::ptr::from_ref(root.cell()) })
 }
@@ -510,27 +497,17 @@ pub(crate) fn descendant_text_content(main_thread: &MainThread<'_>, node: NodeRe
 
 /// The raw word of a reference to the descendant text content of the node, which passes to the caller.
 /// https://dom.spec.whatwg.org/#concept-descendant-text-content
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_descendant_text_content(node: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_descendant_text_content(node: EntryNode<'_>) -> usize {
+    let (main_thread, node) = node.enter();
     descendant_text_content(&main_thread, node).into_raw()
 }
 
 /// The raw word of a reference to the child text content of the node, which passes to the caller.
 /// https://dom.spec.whatwg.org/#concept-child-text-content
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_child_text_content(node: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_child_text_content(node: EntryNode<'_>) -> usize {
+    let (main_thread, node) = node.enter();
     child_text_content(&main_thread, node).into_raw()
 }
 
@@ -726,120 +703,6 @@ fn locate_a_namespace_prefix(mut element: NodeRef, namespace: BorrowedString) ->
     }
 }
 
-/// A namespace prefix that is in scope for a node.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InScopePrefixKind {
-    Xml,
-    Xmlns,
-    /// The empty string.
-    Empty,
-    /// The string whose raw word the prefix holds, which the node keeps.
-    String,
-}
-
-/// A namespace prefix get_in_scope_prefixes() has seen, and whether it is in scope.
-#[derive(Clone, Copy)]
-struct SeenPrefix {
-    kind: InScopePrefixKind,
-    string: usize,
-    in_scope: bool,
-}
-
-impl SeenPrefix {
-    fn literal(&self) -> Option<&'static str> {
-        match self.kind {
-            InScopePrefixKind::Xml => Some("xml"),
-            InScopePrefixKind::Xmlns => Some("xmlns"),
-            InScopePrefixKind::Empty => Some(""),
-            InScopePrefixKind::String => None,
-        }
-    }
-
-    fn borrowed(&self) -> BorrowedString<'_> {
-        // SAFETY: The prefix is the raw word of a string the node keeps, which lives for as long as the walk does.
-        unsafe { BorrowedString::from_raw(self.string) }
-    }
-
-    fn equals(&self, other: &SeenPrefix) -> bool {
-        match (self.literal(), other.literal()) {
-            (Some(literal), Some(other_literal)) => literal == other_literal,
-            (Some(literal), None) => units_equal_ascii(other.borrowed().units(), literal),
-            (None, Some(other_literal)) => units_equal_ascii(self.borrowed().units(), other_literal),
-            (None, None) => units_equal(self.borrowed().units(), other.borrowed().units()),
-        }
-    }
-}
-
-/// The namespace prefixes in scope for `node`, in the order they are first seen, walking up from the element a lookup
-/// on it looks at.
-/// https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-fragments
-fn get_in_scope_prefixes(node: NodeRef) -> SmallVec<[SeenPrefix; 8]> {
-    // "A namespace prefix is in scope if the DOM lookupNamespaceURI() method on the element would return a non-null
-    // value for that prefix."
-    let mut seen_prefixes: SmallVec<[SeenPrefix; 8]> = SmallVec::new();
-    let mut see_prefix = |kind: InScopePrefixKind, string: usize, in_scope: bool| {
-        let prefix = SeenPrefix { kind, string, in_scope };
-        if seen_prefixes.iter().any(|seen| seen.equals(&prefix)) {
-            return;
-        }
-        if in_scope
-            && kind == InScopePrefixKind::String
-            && !matches!(
-                prefix.borrowed().units(),
-                Utf16StringUnits::Ascii([]) | Utf16StringUnits::Latin1([]) | Utf16StringUnits::Utf16([])
-            )
-        {
-            assert!(
-                locate_a_namespace(node, Some(prefix.borrowed())).kind != LocatedNamespaceKind::Null,
-                "a prefix in scope has a namespace"
-            );
-        }
-        seen_prefixes.push(prefix);
-    };
-
-    see_prefix(InScopePrefixKind::Xml, 0, true);
-    see_prefix(InScopePrefixKind::Xmlns, 0, true);
-
-    let mut current = element_to_look_up_on(node);
-    while let Some(element) = current {
-        let core = element.element_core().expect("the node is an element");
-        let name = core.qualified_name().parts();
-        if name.namespace().is_some() {
-            match name.prefix() {
-                Some(prefix) => see_prefix(InScopePrefixKind::String, prefix.raw_identity(), true),
-                None => see_prefix(InScopePrefixKind::Empty, 0, true),
-            }
-        }
-
-        for attribute in core.attributes() {
-            let name = attribute.name().parts();
-            if !name
-                .namespace()
-                .is_some_and(|namespace| units_equal_ascii(namespace.units(), XMLNS_NAMESPACE))
-            {
-                continue;
-            }
-
-            let (kind, string) = match name.prefix() {
-                None if name.local_name().raw_identity() == ak::fly_string_raw!("xmlns") => {
-                    (InScopePrefixKind::Empty, 0)
-                }
-                Some(prefix) if prefix.raw_identity() == ak::fly_string_raw!("xmlns") => {
-                    (InScopePrefixKind::String, name.local_name().raw_identity())
-                }
-                _ => continue,
-            };
-
-            // NB: A declaration whose value is empty is seen, which keeps the prefix out of scope further up.
-            see_prefix(kind, string, !attribute.value().is_empty());
-        }
-
-        current = element.parent().filter(|parent| parent.is_element());
-    }
-
-    seen_prefixes
-}
-
 /// Hands `declare` the namespace prefix and the namespace of each namespace prefix in scope for `element` but the empty
 /// prefix and "xmlns", then none and the default namespace in scope for it, if it is not the empty string, as the XML
 /// fragment parsing algorithm declares them in the start tag of its context element.
@@ -849,29 +712,66 @@ pub(crate) fn for_each_namespace_declaration_in_scope(
     mut declare: impl FnMut(Option<Utf16StringUnits<'_>>, Utf16StringUnits<'_>),
 ) {
     // declaring all the namespace prefixes that are in scope on that element in the DOM,
-    for prefix in get_in_scope_prefixes(element) {
-        // NB: Skipping the empty prefix because it is handled specially and the "xmlns" prefix because it is illegal to
-        //     declare.
-        match prefix.kind {
-            _ if !prefix.in_scope => {}
-            InScopePrefixKind::Xml => declare(
-                Some(Utf16StringUnits::Ascii(b"xml")),
-                Utf16StringUnits::Ascii(XML_NAMESPACE.as_bytes()),
-            ),
-            InScopePrefixKind::Xmlns | InScopePrefixKind::Empty => {}
-            InScopePrefixKind::String if prefix.borrowed().units().is_empty() => {}
-            InScopePrefixKind::String => {
-                let namespace = locate_a_namespace(element, Some(prefix.borrowed()));
-                assert!(
-                    namespace.kind == LocatedNamespaceKind::String,
-                    "a prefix in scope has a namespace"
-                );
-                // SAFETY: The node keeps the namespace.
-                let namespace = unsafe { BorrowedString::from_raw(namespace.string) };
-                declare(Some(prefix.borrowed().units()), namespace.units());
+    declare(
+        Some(Utf16StringUnits::Ascii(b"xml")),
+        Utf16StringUnits::Ascii(XML_NAMESPACE.as_bytes()),
+    );
+    let mut seen = SmallVec::<[usize; 8]>::from_slice(&[ak::fly_string_raw!("xml"), ak::fly_string_raw!("xmlns")]);
+    let mut declare_prefix = |prefix: &FlyStringField, namespace: Utf16StringUnits<'_>| {
+        if prefix.is_empty() || seen.contains(&prefix.raw_identity()) {
+            return;
+        }
+        // NB: An empty declaration keeps the prefix out of scope further up.
+        seen.push(prefix.raw_identity());
+        if !namespace.is_empty() {
+            declare(Some(prefix.units()), namespace);
+        } else {
+            // NB: The fragment parser wraps the input in the context element's qualified name.
+            //     Even when its prefix was undeclared, that name still needs a binding.
+            let name = element
+                .element_core()
+                .expect("the node is an element")
+                .qualified_name()
+                .parts();
+            if name
+                .prefix()
+                .is_some_and(|own_prefix| own_prefix.raw_identity() == prefix.raw_identity())
+                && let Some(namespace) = name.namespace()
+            {
+                declare(Some(prefix.units()), namespace.units());
+            }
+        }
+    };
+
+    // INTEROP: Firefox and WebKit prefer explicit xmlns declarations to prefixes inferred from element names
+    //          when parsing XML fragments. The two can disagree for elements created with createElementNS().
+    let ancestors = || element.inclusive_ancestors().take_while(|node| node.is_element());
+    for ancestor in ancestors() {
+        let core = ancestor.element_core().expect("the node is an element");
+        for attribute in core.attributes() {
+            let name = attribute.name().parts();
+            if name
+                .prefix()
+                .is_some_and(|prefix| prefix.raw_identity() == ak::fly_string_raw!("xmlns"))
+                && name
+                    .namespace()
+                    .is_some_and(|namespace| units_equal_ascii(namespace.units(), XMLNS_NAMESPACE))
+            {
+                declare_prefix(name.local_name(), attribute.value().units());
             }
         }
     }
+    for ancestor in ancestors() {
+        let name = ancestor
+            .element_core()
+            .expect("the node is an element")
+            .qualified_name()
+            .parts();
+        if let (Some(prefix), Some(namespace)) = (name.prefix(), name.namespace()) {
+            declare_prefix(prefix, namespace.units());
+        }
+    }
+
     // as well as declaring the default namespace (if any) that is in scope on that element in the DOM.
     let default_namespace = locate_a_namespace(element, None);
     if default_namespace.kind == LocatedNamespaceKind::String {
@@ -892,12 +792,11 @@ pub(crate) fn for_each_namespace_declaration_in_scope(
 /// call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_locate_a_namespace(
-    node: &NodeCell,
+    node: EntryNode<'_>,
     prefix: usize,
     prefix_is_null: bool,
 ) -> LocatedNamespace {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
+    let (_, node) = node.enter();
     // SAFETY: The prefix is live for the call.
     let prefix = (!prefix_is_null).then(|| unsafe { BorrowedString::from_raw(prefix) });
     locate_a_namespace(node, prefix)
@@ -1032,16 +931,10 @@ pub(super) fn equals(main_thread: &mut MainThread<'_>, a: NodeRef, b: NodeRef) -
 
 /// Whether the node is before `other` in tree order: in the same tree, and preceding it.
 /// https://dom.spec.whatwg.org/#concept-tree-preceding
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_before(node: &NodeCell, other: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let [node, other] = [node, other].map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
+pub extern "C" fn rust_dom_is_before(node: EntryNode<'_>, other: &NodeCell) -> bool {
+    let (main_thread, node) = node.enter();
+    let other = NodeRef::from_cell(other, &main_thread);
     is_before(node, other)
 }
 

@@ -17,19 +17,23 @@
     }
     const lines = [];
     const setting = await browser.browserSettings.newTabPageOverride.get({});
+    lines.push(`new tab URL in manifest: ${browser.runtime.getManifest().chrome_url_overrides.newtab === expected}`);
     lines.push(`new tab setting: ${setting.value === expected}, ${setting.levelOfControl}`);
     for (let i = 0; i < 2; ++i) {
         const tab = await loaded(await browser.tabs.create({ active: i === 0 }));
         lines.push(`tab ${i + 1}: ${tab.url === expected ? tab.title : tab.url}`);
     }
     const explicit = await loaded(await browser.tabs.create({ url: "explicit.html" }));
-    lines.push(`explicit URL: ${explicit.url === browser.runtime.getURL("explicit.html")}`);
+    lines.push(`relative tab URL: ${explicit.url === browser.runtime.getURL("war/explicit.html")}`);
+    const blank = await browser.tabs.create({ url: "about:blank", active: false });
+    const updated = await loaded(await browser.tabs.update(blank.id, { url: "./explicit.html?update" }));
+    lines.push(`relative update URL: ${updated.url === browser.runtime.getURL("war/explicit.html?update")}`);
     const created = await browser.windows.create({});
     const first = await loaded(created.tabs[0]);
     lines.push(`new window: ${first.url === expected ? first.title : first.url}`);
     const withURL = await browser.windows.create({ url: "explicit.html" });
     const explicitTab = await loaded(withURL.tabs[0]);
-    lines.push(`explicit window URL: ${explicitTab.url === browser.runtime.getURL("explicit.html")}`);
+    lines.push(`relative window URL: ${explicitTab.url === browser.runtime.getURL("war/explicit.html")}`);
     const other = await new Promise(resolve => {
         addEventListener("message", event => {
             if (event.source === parent && event.data.tabId) resolve(event.data.tabId);

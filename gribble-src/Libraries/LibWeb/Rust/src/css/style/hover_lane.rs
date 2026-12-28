@@ -487,9 +487,9 @@ impl StyleEngine {
     /// `composed_beside` holds the elements of the hover's earlier waves whose transitions the render owner composes,
     /// each with the non-inherited style groups they animate, which the wave adds its own to. `scroll_snaps` says whether
     /// a scroll container of the document may snap, `at` is the time of the hover in the document timeline's
-    /// milliseconds, `reference_box` answers the transform reference box of an element's box, which the transitions
-    /// of a transform interpolate against, and `lane_transitions` the transitions a lane's hover started on an element,
-    /// which a step decides over in place of those the host runs on it.
+    /// milliseconds, `reference_box` answers the size of the transform reference box of an element's box, which the
+    /// transitions of a transform interpolate against, and `lane_transitions` the transitions a lane's hover started on
+    /// an element, which a step decides over in place of those the host runs on it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn take_hover_wave<'lane>(
         &mut self,
@@ -498,7 +498,7 @@ impl StyleEngine {
         composed_beside: &mut HashMap<StyleNodeID, u32>,
         scroll_snaps: bool,
         at: f64,
-        reference_box: impl Fn(StyleNodeID) -> Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: impl Fn(StyleNodeID) -> Option<crate::css::css_pixels::CssPixelSize>,
         lane_transitions: impl Fn(StyleNodeID) -> Option<crate::css::transition::LaneTransitions<'lane>>,
     ) -> HoverWave {
         self.defer_atom_sweep(true);
@@ -891,12 +891,10 @@ impl StyleEngine {
     }
 }
 
-/// Takes the element the style node `target` names, or none for 0, as the element the hover of `host`'s document
+/// Takes the element the style node `target` names, or none, as the element the hover of `host`'s document
 /// targets, as the events of a mouse move hover it, and moves the engine's hover to it behind what the host wrote
 /// before, where it moves. Answers whether it does.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_request_hover(host: &crate::render_state::DocumentHost, target: u32) -> bool {
-    let target = StyleNodeID::from_raw(target);
+pub(crate) fn request_hover(host: &crate::render_state::DocumentHost, target: Option<StyleNodeID>) -> bool {
     let moves = host.request_hover(target);
     if moves {
         // NB: The hover's chain reads the tree as the host wrote it.
@@ -906,46 +904,4 @@ pub extern "C" fn style_engine_request_hover(host: &crate::render_state::Documen
         ));
     }
     moves
-}
-
-/// Hands `adopt` the transitions the hover of the clock lane of `host`'s document that follows the presented frame
-/// leaves each element running that the host has yet to run as the lane does: the element's style node, the host's
-/// transitions the lane's steps ended as they ran, those the steps saw at all, and the transitions.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread. `adopt` must not keep the pointers it gets beyond
-/// the call, or the values they point at without retaining them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_adopt_lane_transitions(
-    host: &crate::render_state::DocumentHost,
-    context: *mut std::ffi::c_void,
-    adopt: unsafe extern "C" fn(
-        context: *mut std::ffi::c_void,
-        node: u32,
-        cancelled: *const crate::animations::effect::AnimationEffectId,
-        cancelled_count: usize,
-        seen: *const crate::animations::effect::AnimationEffectId,
-        seen_count: usize,
-        transitions: *const crate::css::transition::FfiLaneTransition,
-        transition_count: usize,
-    ),
-) {
-    host.adopt_lane_transitions(|transitions| {
-        let lane_transitions: Vec<_> = transitions.lane_transitions().collect();
-        let host_seen = &transitions.host_seen;
-        // SAFETY: Guaranteed by the caller; the element's transitions keep the values alive across the call.
-        unsafe {
-            adopt(
-                context,
-                transitions.node.raw(),
-                host_seen.cancelled.as_ptr(),
-                host_seen.cancelled.len(),
-                host_seen.seen.as_ptr(),
-                host_seen.seen.len(),
-                lane_transitions.as_ptr(),
-                lane_transitions.len(),
-            );
-        }
-    });
 }

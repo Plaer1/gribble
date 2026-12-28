@@ -7,13 +7,14 @@
 //! Whether a frame can skip the style update or the tick of an effect, from its record and what the host knows of its
 //! target.
 
-use super::animation::AnimationHandle;
+use super::animation::{AnimationCell, AnimationHandle};
 use super::compositor_update::is_transform_family;
 use super::effect::{AnimationEffectCell, EffectFlag, PerFrameStyleUpdateSkipDecision, PerFrameStyleUpdateSkipKey};
 use super::host_timing::FfiAnimationKind;
 use super::rendering_trace::note_rendering_trace_event;
 use super::timing::{self, AnimationEffectPhase, AnimationPlayState};
 use crate::css::property_metadata::property_id;
+use crate::css::selector::{PseudoElementType, pseudo_element_from_ffi};
 use crate::dom::event_listeners::has_event_listener_of_type_in;
 use crate::dom::node_ref::NodeRef;
 use ak::fly_string_raw;
@@ -47,6 +48,12 @@ pub const TARGET_FACT_UNSEEN_IN_TRANSPARENT_SUBTREE: u32 = 1 << 12;
 /// The same, and the scrollable overflow of the element's box reaches no scroll container outside that ancestor.
 pub const TARGET_FACT_UNSEEN_IN_TRANSPARENT_SUBTREE_WITH_CONTAINED_OVERFLOW: u32 = 1 << 13;
 
+/// The element is in contents that a box around it skips.
+/// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+pub const TARGET_FACT_IN_SKIPPED_CONTENTS: u32 = 1 << 14;
+/// The box of the element skips its contents.
+pub const TARGET_FACT_SKIPS_CONTENTS: u32 = 1 << 15;
+
 /// What the host answers of an element: the facts it was asked of that hold, and the skip key where it was asked for
 /// one.
 #[repr(C)]
@@ -70,6 +77,38 @@ pub(crate) fn target_facts(element: NonNull<c_void>, wanted: u32) -> FfiTargetFa
 /// Whether `fact` holds of `element`.
 pub(crate) fn target_fact_holds(element: NonNull<c_void>, fact: u32) -> bool {
     target_facts(element, fact).facts & fact != 0
+}
+
+/// Whether the rendering updates leave `animation` as it is, since its owning element is in skipped contents: its
+/// effect is not sampled, it sends no events, and it does not finish, until the contents are shown again.
+/// https://drafts.csswg.org/css-contain-2/#cv-notes
+pub(crate) fn is_held_in_skipped_contents(animation: &AnimationCell) -> bool {
+    let owner = {
+        let record = animation.borrow();
+        // NB: An animation without an owning element behaves like one script created, which runs on. A pending one
+        //     becomes ready, and one that was canceled still sends its events.
+        let Some(owner) = record.owning_element() else {
+            return false;
+        };
+        if record.is_dropped_by_style()
+            || record.playback().pending()
+            || record.play_state() == AnimationPlayState::Idle
+        {
+            return false;
+        }
+        owner
+    };
+    // NB: These pseudo-elements are part of the contents of their originating element.
+    let is_in_contents_of_element = matches!(
+        owner.pseudo_element.map(pseudo_element_from_ffi),
+        Some(PseudoElementType::Before | PseudoElementType::After)
+    );
+    let wanted = if is_in_contents_of_element {
+        TARGET_FACT_IN_SKIPPED_CONTENTS | TARGET_FACT_SKIPS_CONTENTS
+    } else {
+        TARGET_FACT_IN_SKIPPED_CONTENTS
+    };
+    target_facts(owner.element, wanted).facts != 0
 }
 
 /// Whether animating `property` changes only how a box paints, and not its layout, nor what loads.
@@ -120,11 +159,16 @@ pub(crate) fn can_skip_per_frame_style_update(effect: &AnimationEffectCell) -> b
     let animation = record.associated_animation();
     drop(record);
 
+    // Restrict throttling within a rendered document to infinite transform-only effects until animation overflow
+    // updates can also be throttled safely.
+    if !timing.iteration_count.is_infinite() {
+        return false;
+    }
+
     // An animation inside a box-less iframe can't affect its embedding document's rendering. Check the containers
     // before the target-local cache, since their layout can change without changing the target's style or layout box.
     // Reverse playback and effects with a finite end time need ticks to finish, even with an infinite iteration count.
     if let Some(animation) = &animation
-        && timing.iteration_count.is_infinite()
         && {
             let animation = animation.borrow();
             animation.playback().playback_rate > 0.0 && animation.associated_effect_end().value.is_infinite()
@@ -133,14 +177,15 @@ pub(crate) fn can_skip_per_frame_style_update(effect: &AnimationEffectCell) -> b
     {
         return true;
     }
+    if has_pseudo_element {
+        return false;
+    }
 
     // An animation that only moves or repaints content inside a zero-opacity subtree changes nothing that shows or
     // that hit testing finds. Check the ancestors before the target-local cache, since a change to their opacity
     // leaves the target's style and layout box alone. A transform also moves the scrollable overflow of the scroll
     // container that the target's overflow reaches, so that one has to be hidden with the target too.
-    if timing.iteration_count.is_infinite()
-        && !has_pseudo_element
-        && let Some(keyframes) = &keyframes
+    if let Some(keyframes) = &keyframes
         && keyframes.target_custom_properties().is_empty()
         && !keyframes.target_properties().is_empty()
         && keyframes
@@ -187,12 +232,6 @@ pub(crate) fn can_skip_per_frame_style_update(effect: &AnimationEffectCell) -> b
             }
             PerFrameStyleUpdateSkipDecision::Unknown => {}
         }
-    }
-
-    // Restrict throttling within a rendered document to infinite transform-only effects until animation overflow
-    // updates can also be throttled safely.
-    if !timing.iteration_count.is_infinite() || has_pseudo_element {
-        return cache_result(false);
     }
 
     if !is_connected {

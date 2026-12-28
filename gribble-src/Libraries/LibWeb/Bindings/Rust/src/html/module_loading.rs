@@ -7,20 +7,20 @@
 //! HostLoadImportedModule, https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule, which the VM
 //! of every agent calls, and fetching the descendants of and linking a module script, which calls it through LibJS.
 
-use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ForeignCellSlot, Gc, ImportedModulePayload,
-    ImportedModuleReferrer, Module, ModuleRequest, Object, OwnedExecutionContext, Realm, ScriptOrModule, Throw,
-    ThrowCompletionOr, Trace, Utf16View, Value, Vm, finish_loading_imported_module, utf16_formatted,
+    ImportedModuleReferrer, Module, ModuleRequest, Object, OwnedExecutionContext, Realm, RecordedCell, ScriptOrModule,
+    Throw, ThrowCompletionOr, Trace, Utf16View, Value, Vm, finish_loading_imported_module, utf16_formatted,
 };
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, current_settings_object};
+use crate::bindings::global_object::{is_service_worker_global_scope, is_worklet_global_scope};
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::promise::{ReactionSteps, react_to_promise};
 use crate::bindings::realm_data::wrapper_world_if_set_up;
@@ -36,11 +36,6 @@ use crate::html::fetching::{
 };
 use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::scripts::javascript_state_of;
-
-unsafe extern "C" {
-    /// Whether the global object of the settings object implements WorkletGlobalScope or ServiceWorkerGlobalScope.
-    fn web_html_global_object_is_worklet_or_service_worker_global_scope(settings_object: *mut c_void) -> bool;
-}
 
 /// The TypeError that resolving a module specifier threw, with the message.
 fn resolution_error(vm: &Vm, world_realm: Option<Gc<Realm>>, message: Utf16String) -> Value {
@@ -95,7 +90,7 @@ fn world_realm_of_module_load(
 #[derive(Trace)]
 struct LoadState {
     /// [[ErrorToRethrow]]
-    error_to_rethrow: Cell<Value>,
+    error_to_rethrow: RecordedCell<Value>,
     /// [[Destination]]
     #[gc(untraced)]
     destination: Destination,
@@ -145,7 +140,7 @@ pub(crate) fn module_type_from_module_request(module_request: &ModuleRequest) ->
     let mut module_type = Utf16String::from_utf8("javascript-or-wasm");
 
     // 2. If moduleRequest.[[Attributes]] has a Record entry such that entry.[[Key]] is "type", then:
-    for entry in module_request.attributes.iter().filter(|entry| entry.key == "type") {
+    for entry in module_request.attributes().iter().filter(|entry| entry.key == "type") {
         // 1. If entry.[[Value]] is "javascript-or-wasm", then set moduleType to null.
         if entry.value == "javascript-or-wasm" {
             // FIXME: This should be null!
@@ -187,9 +182,8 @@ pub(crate) fn host_load_imported_module(
 
     // 2. If settingsObject's global object implements WorkletGlobalScope or ServiceWorkerGlobalScope and loadState is
     //    undefined, then:
-    // SAFETY: The settings object is live.
-    if load_state.is_none()
-        && unsafe { web_html_global_object_is_worklet_or_service_worker_global_scope(settings_object.as_ptr()) }
+    let global_object = settings_object.global_object();
+    if (is_worklet_global_scope(global_object) || is_service_worker_global_scope(global_object)) && load_state.is_none()
     {
         // 1. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(a new TypeError)).
         let error = ErrorKind::TypeError.create(
@@ -260,7 +254,7 @@ pub(crate) fn host_load_imported_module(
         // 1. For each ModuleRequest record requested of referrer.[[RequestedModules]]:
         for requested in module.requested_modules() {
             // 1. If moduleRequest.[[Attributes]] contains a Record entry such that entry.[[Key]] is not "type", then:
-            if requested.attributes.iter().any(|attribute| attribute.key != "type") {
+            if requested.attributes().iter().any(|attribute| attribute.key != "type") {
                 // 1. Let error be a new SyntaxError exception.
                 let error = ErrorKind::SyntaxError.create(
                     vm,
@@ -563,7 +557,7 @@ pub(crate) fn fetch_the_descendants_of_and_link_a_module_script(
     //    [[FetchClient]]: fetchClient }.
     // 4. If performFetch was given, set state.[[PerformFetch]] to performFetch.
     let state = LOAD_STATE_CLASS.allocate(vm, |_| LoadState {
-        error_to_rethrow: Cell::new(Value::NULL),
+        error_to_rethrow: RecordedCell::new(Value::NULL),
         destination,
         perform_fetch: perform_fetch.cloned(),
         fetch_client: fetch_client.clone(),

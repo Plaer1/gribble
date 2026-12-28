@@ -246,23 +246,28 @@ public:
     void did_cancel_loading(Badge<CanonicalNavigable>, bool canceled_navigation);
     void did_stop_loading(Badge<CanonicalTraversable>, bool stopped_navigation);
     void did_change_ongoing_navigation(Badge<CanonicalNavigable>);
+    void did_change_which_server_navigation_waits_for(Badge<NavigationLoader, NavigationParamsCreation>);
     void did_change_active_document(Badge<CanonicalTraversable>);
+    void did_traverse_to_another_document(Badge<CanonicalTraversable>, Web::HTML::CrossProcessId previous_document_id);
 
     void set_text_fragment_indication_visibility(Badge<WebContentPage>, bool);
     // The URL of the tab's active document.
     URL::URL url() const;
     URL::URL const& displayed_url() const { return m_displayed_url; }
 
-    void set_title(Badge<WebContentPage>, Utf16String title) { set_title(move(title)); }
+    void set_document_title(Badge<WebContentPage>, Utf16String title) { set_document_title(move(title)); }
     Utf16String const& title() const { return m_title; }
 
     void set_favicon(Badge<WebContentPage>, Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&> icon_url, Web::HTML::FaviconChangeCause cause) { set_favicon(favicon, icon_url, cause); }
-    // The URL of the favicon, if the page has one that came from a URL.
-    Optional<URL::URL> const& favicon_url() const { return m_favicon_url; }
+    ByteString favicon_url_for_extensions() const;
 
     String const& handle() const { return m_window_handle; }
 
-    void server_did_paint(Badge<WebContentPage>, i32 bitmap_id, Gfx::IntSize size, Gfx::IntRect damage_rect, double device_pixel_ratio);
+    enum class DidShowFrame : u8 {
+        No,
+        Yes,
+    };
+    DidShowFrame server_did_paint(Badge<WebContentPage>, i32 bitmap_id, Gfx::IntSize size, Gfx::IntRect damage_rect, double device_pixel_ratio);
     // The Compositor showed the frame itself, in the remote layer of this view.
     void server_did_present_frame_in_remote_layer(Badge<WebContentPage>, Gfx::IntSize size, Gfx::IntRect damage_rect, double device_pixel_ratio);
 
@@ -278,6 +283,8 @@ public:
         MemoryPressure,
         // The tab was hidden for long, without doing anything the user could notice.
         Inactivity,
+        // An extension asked to unload a background tab, keeping its ID.
+        Extension,
         // The user asked to unload the tab.
         UserRequest,
     };
@@ -292,14 +299,20 @@ public:
     void unload_by_user();
     void set_pinned(bool pinned);
     bool is_pinned() const { return m_pinned; }
+    void set_auto_discardable(bool);
+    bool is_auto_discardable() const { return m_auto_discardable; }
     void set_current_tab_of_window(bool current_tab_of_window);
     bool is_current_tab_of_window() const { return m_current_tab_of_window; }
     // When the user last stopped seeing the view, if they don't see it now.
     Optional<MonotonicTime> hidden_since() const { return m_hidden_since; }
     bool discard_requested() const { return m_discard_requested; }
     void request_discard(DiscardReason);
+    void discard_for_extension(Function<void()> on_complete);
+    bool has_discarded_document() const { return m_document_discarded; }
+    bool is_discarded() const { return m_deferred_first_load.has_value() || has_discarded_document(); }
+    [[nodiscard]] bool ensure_page_for_discarded_tab();
     // The UI may keep a tab that the Hub asked it to discard, such as one with an unfinished edit of its address.
-    void did_decline_discard();
+    void did_decline_discard(u64 generation);
 
     void set_window_backdrop_supported(bool);
 
@@ -332,8 +345,16 @@ public:
     // The view's page host has another remote layer, or started or stopped to show the view.
     virtual void did_change_how_page_host_shows_view() { }
     void set_has_system_focus(bool);
+    void allow_scripts_to_close();
+
+    // A background tab created with tabs.create({ discarded: true }) has an ID and a place in
+    // the strip from the start, but the browser does not request its page until it is selected.
+    void defer_first_load(URL::URL const&, String const& title);
+    Optional<URL::URL> const& deferred_first_load() const { return m_deferred_first_load; }
+    void load_if_deferred();
 
     void load_from_browser_ui(URL::URL const&, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
+    void load_for_extension(URL::URL const&, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
 
     // Shown by about:certificate so only the user, never a web page, can answer it.
     struct CertificateWarning {
@@ -356,7 +377,7 @@ public:
     // Opens a blank tab that an extension asked for from this view: one of the application's, or a view of this view's
     // own if the application has none, as in a headless browser.
     Optional<ViewImplementation&> open_blank_new_tab_for_extension(Web::HTML::ActivateTab, IsPrivate);
-    void load(Web::HTML::PreparedNavigationDescriptor);
+    void load(Web::HTML::PreparedNavigationDescriptor, WebContentPage::NavigationInitiator);
     void load(WebContentPage::NavigationFromPage);
     void open_navigation_in_new_tab(WebContentPage::NavigationFromPage, Web::HTML::ActivateTab);
     void open_navigation_in_new_window(WebContentPage::NavigationFromPage, IsPrivate);
@@ -392,7 +413,7 @@ public:
 
     // The UI keeps the session history of a discarded tab. The Hub keeps what else the tab should have once it is
     // loaded again, until the UI restores or forgets it. The UI asks the Hub to keep it as it discards the tab.
-    Optional<u64> keep_state_for_discarding();
+    Optional<u64> keep_state_for_discarding(u64 generation);
     void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
     static void clear_discarded_session_storage_accessed_since(UnixDateTime);
     static void forget_state_of_discarded_tab(u64 discarded_tab_state_id);
@@ -409,11 +430,15 @@ public:
     void zoom_in();
     void zoom_out();
     void set_zoom(double zoom_level);
+    void set_zoom_and_update_settings(double zoom_level);
+    void set_zoom_is_per_tab(bool);
+    bool zoom_is_per_tab() const { return m_zoom_is_per_tab; }
     void reset_zoom();
     double zoom_level() const { return m_zoom_level; }
 
     void set_device_pixel_ratio_for_testing(WebContentPage&, double device_pixel_ratio);
     double device_pixel_ratio() const { return m_device_pixel_ratio; }
+    u64 viewport_generation() const { return m_viewport_generation; }
 
     Optional<u64> display_id() const { return m_display_id; }
     double maximum_frames_per_second() const { return m_maximum_frames_per_second; }
@@ -526,7 +551,6 @@ public:
     void delete_indexed_database_record(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
 
     NonnullRefPtr<Core::Promise<ByteString>> selected_text();
-    NonnullRefPtr<Core::Promise<Optional<String>>> selected_text_with_whitespace_collapsed();
     bool look_up_selected_text_at(Gfx::IntPoint widget_position);
     void select_all();
     void undo();
@@ -657,10 +681,10 @@ public:
     void authentication_closed(AuthenticationRequestId, Optional<AuthenticationStore::Credentials>);
     // Nothing unless the page is covered, which it stays for as long as anything keeps this.
     RefPtr<PageCoverHold> page_cover_hold() const { return m_page_cover_hold.strong_ref(); }
-    void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state);
+    void color_picker_update(u64 picker_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state);
     void date_picker_closed(Optional<Utf16String> picked_value);
     void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files);
-    void select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id);
+    void select_dropdown_closed(Optional<u32> const& selected_item_id);
 
     void copy_selection();
     void cut_selection();
@@ -669,6 +693,9 @@ public:
     // Used by platform input methods to drive marked/preedit-text composition, and to query the on-screen caret
     // position for placing IME overlays.
     struct InputMethodState {
+        // The most code units that a renderer reports on each side of the cursor.
+        static constexpr size_t MAX_SURROUNDING_TEXT_LENGTH = 1024;
+
         bool is_enabled { false };
         // The focused field holds sensitive data, such as a password.
         bool is_sensitive { false };
@@ -688,13 +715,15 @@ public:
     void set_input_method_state(Badge<WebContentPage>, InputMethodState);
 
     Web::HTML::MuteState page_mute_state() const { return m_mute_state; }
+    // Absent if the mute state never changed, and empty if the user last changed it.
+    Optional<String> const& last_mute_extension_id() const { return m_last_mute_extension_id; }
     void toggle_page_mute_state();
     bool audio_policy_suppressed() const { return m_audio_policy_suppressed; }
     void set_audio_policy_suppressed(bool);
     // Shows the content blocker's element picker, or with `zapper` its temporary element remover, on the page.
     void start_content_blocker_element_picker(u8 picker_mode);
     void send_site_element_styles_to_pages() const;
-    void set_page_mute_state(Web::HTML::MuteState);
+    void set_page_mute_state(Web::HTML::MuteState, String const& extension_id = {});
 
     // The tab plays audio while the AudioServer has recently heard any page of it.
     void update_audibility(Badge<WebContentPage>) { update_audibility(); }
@@ -727,6 +756,8 @@ public:
     // What the tab does that the user would notice stopping, which keeps it from being discarded unless the user unloads
     // it.
     DiscardBlockers discard_blockers_of_activity(MonotonicTime now) const;
+    // Whether the tab was asked to close since it was last shown.
+    bool was_asked_to_close() const { return m_was_asked_to_close; }
 
     bool tab_indicator_visible(TabIndicator indicator) const { return m_tab_indicators.is_visible(indicator); }
     Vector<TabIndicator> visible_tab_indicators() const { return m_tab_indicators.visible_indicators(); }
@@ -757,6 +788,7 @@ public:
     Optional<Web::HTML::CrossProcessId> const& webdriver_current_navigable_id() const { return m_webdriver_current_navigable_id; }
     void switch_webdriver_to_parent_frame(Function<void(Web::WebDriver::Response)> on_complete);
     void did_close_browsing_context(Badge<WebContentPage>);
+    void close_discarded_tab_for_webdriver(Function<void(Web::WebDriver::Response)>);
     void run_webdriver_user_prompt_handling(Function<void(Web::WebDriver::Response)> on_complete);
     void did_open_user_prompt(Badge<WebContentPage>);
 
@@ -823,7 +855,8 @@ public:
     // The size in CSS pixels that the content of an extension's popup asks for, which nothing has checked.
     Function<void(Gfx::IntSize, Web::DevicePixelSize viewport_size)> on_preferred_size_change;
     // A document in an extension's popup paints something, or content, for the first time.
-    Function<void(Web::HTML::CrossProcessId document_id, bool is_contentful)> on_first_paint;
+    Function<void(Web::HTML::CrossProcessId document_id, bool is_contentful, u64 frame_generation)> on_first_paint;
+    Function<void()> on_frame_presented;
     Function<void(URL::URL const&)> on_link_hover;
     Function<void()> on_link_unhover;
     Function<void(Utf16String const&)> on_title_change;
@@ -834,6 +867,7 @@ public:
     Function<void()> on_top_level_navigation_commit;
     Function<void()> on_browser_history_traversal_complete;
     Function<void()> on_request_browser_import;
+    Function<void(u64 request_id, ExtensionMenu const&)> on_refresh_extension_menu;
     Function<void(DictionaryLookup const&, Gfx::IntPoint)> on_request_dictionary_lookup;
     Function<void(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url)> on_favicon_change;
     Function<void(Gfx::Cursor const&)> on_cursor_change;
@@ -847,15 +881,21 @@ public:
     Function<void(u64 revision, URL::URL const&, u32 executed_script_count, u32 active_style_count, bool complete)> on_site_customizations_activity_changed;
     void publish_site_customization_activity(u32 executed_script_count, u32 active_style_count, bool complete);
     u64 site_customization_activity_revision() const { return m_site_customization_activity_revision; }
-    Function<void(Utf16String const& message)> on_request_alert;
+    Function<void(URL::Origin const& origin, Utf16String const& message)> on_request_alert;
+    // The page whose dialog or picker is open is gone, so nothing waits for an answer.
+    Function<void()> on_withdraw_dialog;
+    Function<void()> on_withdraw_color_picker;
+    Function<void()> on_withdraw_date_picker;
+    Function<void()> on_withdraw_file_picker;
     Function<void(String const& source, Function<void(bool)> on_complete)> on_request_before_unload;
-    Function<void(Utf16String const& message)> on_request_confirm;
-    Function<void(Utf16String const& message, Utf16String const& default_)> on_request_prompt;
+    Function<void(URL::Origin const& origin, Utf16String const& message)> on_request_confirm;
+    Function<void(URL::Origin const& origin, Utf16String const& message, Utf16String const& default_)> on_request_prompt;
     Function<void(Utf16String const& message)> on_request_set_prompt_text;
     Function<void(AuthenticationRequestId, URL::URL const&, NavigatesTopLevelTraversable)> on_request_authentication;
     Function<void(AuthenticationRequestId)> on_cancel_authentication_request;
     Function<void(bool is_covered)> on_page_cover_change;
     Function<void()> on_before_browser_initiated_navigation;
+    Function<void(Web::InputEvent const&)> on_history_traversal_from_input;
     Function<void(URL::URL const&, URL::Origin const&, ExternalURLHandler const&, Function<void(bool)>)> on_request_external_url_confirmation;
     Function<void()> on_request_accept_dialog;
     Function<void()> on_request_website_issue_report;
@@ -875,7 +915,6 @@ public:
     Function<void(u64 request_id, u32 status_code, Optional<String> const&, Vector<HTTP::Header> const&, Requests::CacheState)> on_network_response_headers_received;
     Function<void(u64 request_id, ByteBuffer)> on_network_response_body_received;
     Function<void(u64 request_id, u64 body_size, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&)> on_network_request_finished;
-    Function<void(i32 count_waiting)> on_resource_status_change;
     Function<void()> on_restore_window;
     Function<void(Gfx::IntPoint)> on_reposition_window;
     Function<void(Gfx::IntSize)> on_resize_window;
@@ -887,14 +926,13 @@ public:
     // go of the pointer as the lock ends. The host of the document that locks the pointer, which the UI names to the
     // user, is empty for an opaque origin.
     Function<void(bool locked, String const& host)> on_pointer_lock_change;
-    Function<void(Color current_color)> on_request_color_picker;
+    Function<void(u64 picker_id, Color current_color)> on_request_color_picker;
     Function<void(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum)> on_request_date_picker;
     Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id, IPC::Reply<WebView::GeolocationPositionData, Optional<u16>>)> on_request_geolocation_position;
-    Function<void(WebContentPage& requesting_page, u64 request_id)> on_cancel_geolocation_position_request;
     Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id)> on_start_geolocation_position_watch;
     Function<void(WebContentPage& requesting_page, u64 request_id)> on_stop_geolocation_position_watch;
     Function<void(PermissionPromptRequest const&, PermissionPromptCallback)> on_request_permission;
-    Function<void(ReadonlySpan<PermissionPromptRequest>)> on_cancel_permission_prompts;
+    Function<void()> on_cancel_permission_prompts;
     Function<void(Function<void(bool)>)> on_request_paste_confirmation;
     Function<void()> on_cancel_paste_confirmation;
     // See request_display_capture_choice() and withdraw_display_capture_choice().
@@ -922,7 +960,8 @@ public:
     Function<void()> on_audio_activity_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;
-    Function<void(u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    Function<void(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    Function<void(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)> on_update_select_dropdown;
     Function<void()> on_close_select_dropdown;
     Function<void(Web::KeyEvent const&)> on_finish_handling_key_event;
     Function<void(Web::MouseEvent const&, Web::EventResult)> on_finish_handling_mouse_event;
@@ -952,15 +991,16 @@ public:
     void did_request_writing_suggestion(Badge<WebContentPage>, Utf16String text, u32 caret_offset, IPC::Reply<Optional<Web::WritingSuggestion>>);
     void did_request_text_replacement(Badge<WebContentPage>, Utf16String text, IPC::Reply<Optional<Web::TextReplacement>>);
     void reset_spell_checking();
-    void did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, Optional<ByteString> download_filename, Optional<u64> text_fragment_generation_id);
+    void did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, Optional<ByteString> download_filename, Utf16String const& selected_text, Optional<u64> text_fragment_generation_id);
     void did_request_image_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, bool image_can_be_copied, Optional<WebContentPage::NavigationFromPage> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings const&);
     void did_request_media_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::MediaContextMenu, Optional<WebContentPage::NavigationFromPage>, Web::HTML::ResourceRequestSettings const&);
 
-    void did_request_color_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Color current_color);
+    void did_request_color_picker(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Color current_color);
+    void did_withdraw_color_picker(Badge<WebContentPage>, WebContentPage&);
     void did_request_date_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>>);
     void did_request_file_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>);
-    void did_close_select_dropdown(Badge<WebContentPage>, WebContentPage&);
-    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, Optional<IPC::Reply<Optional<u32>>>);
+    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>>);
+    void did_update_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items);
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
@@ -970,7 +1010,7 @@ public:
 
     // Whether the UI can discard the view, and how it is asked to.
     virtual bool supports_discarding() const { return false; }
-    virtual void did_request_discard() { }
+    virtual void did_request_discard(u64) { }
 
     virtual void did_change_session_history(SessionHistorySnapshot const&, URL::URL const&) { }
 
@@ -1010,8 +1050,8 @@ protected:
     // A native UI host may need to attach browser-owned tab identity before a prepared navigation
     // can begin. Returning false consumes the descriptor without starting it; the subclass must
     // retain or reject it explicitly.
-    virtual bool should_begin_navigation(Web::HTML::PreparedNavigationDescriptor&, Optional<WebContentPage::SourceOfNavigation>&, bool is_native_url_navigation) { (void)is_native_url_navigation; return true; }
-    void resume_navigation_after_admission(Web::HTML::PreparedNavigationDescriptor navigation, Optional<WebContentPage::SourceOfNavigation> source, bool is_native_url_navigation) { load(move(navigation), move(source), is_native_url_navigation ? StartedInBrowserUI::Yes : StartedInBrowserUI::No); }
+    virtual bool should_begin_navigation(Web::HTML::PreparedNavigationDescriptor&, WebContentPage::NavigationInitiator&, ShowPendingURL) { return true; }
+    void resume_navigation_after_admission(Web::HTML::PreparedNavigationDescriptor navigation, WebContentPage::NavigationInitiator initiator, ShowPendingURL show_pending_url) { load(move(navigation), move(initiator), show_pending_url); }
 
     virtual void did_request_context_menu(ContextMenuRequest) { }
     virtual void did_make_link_to_highlight(Optional<URL::URL>) { }
@@ -1021,6 +1061,7 @@ protected:
     void did_apply_top_level_history_traversal_step(Web::HTML::CrossProcessId operation_id);
     void did_finish_history_traversal(Web::HTML::CrossProcessId operation_id);
     void did_commit_history_step();
+    void did_resume_history_traversal(size_t previous_step_index);
 
     virtual Web::Clipboard::SystemClipboardItem clipboard_item() const;
     virtual void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)>) const;
@@ -1051,15 +1092,25 @@ protected:
     void settle_paste_confirmation(u64 id, bool accepted);
     void cancel_paste_confirmation();
     void answer_paste_confirmation_if_ready_for_testing();
+    void set_document_title(Utf16String);
     void set_title(Utf16String);
     void set_favicon(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url = {}, Web::HTML::FaviconChangeCause = Web::HTML::FaviconChangeCause::Page);
     bool shows_background_activity() const;
+    void save_history_for_discard();
+    void did_save_history_for_discard();
     void finish_discard_request();
+    void end_discard_request();
+    Optional<u64> commit_discard();
+    void discard_document();
     void stop_counting_as_owned_view();
     void start_being_hidden();
     void for_each_process_that_discarding_ends(Function<void(WebContentClient&)> const&) const;
     Optional<URL::URL const&> browser_ui_load_url() const;
     void update_displayed_url();
+    // Nothing draws in a new tab, nor in a crashed one until another document is active in it.
+    bool page_can_draw() const;
+    void start_browser_ui_load_timer();
+    void stop_showing_overdue_load();
     void did_start_navigation();
     void did_finish_navigation();
     void did_end_uncommitted_navigation(StringView reason);
@@ -1101,6 +1152,7 @@ protected:
     void send_force_dark_to_embedded_pages() const;
 
     void handle_resize();
+    void send_viewport_to_page(WebContentPage&);
     void cancel_page_requests();
     void set_debugger_paused(bool);
     bool handle_picture_in_picture_controls_mouse_event(Web::MouseEvent const&);
@@ -1131,21 +1183,14 @@ protected:
     void send_geolocation_emulated_position(WebContentPage&);
     WebContentPage& focused_navigable_host() const;
     void reset_page_media_state();
+    void apply_page_mute_state();
     void update_audibility();
     Web::HTML::MuteState effective_audio_mute_state() const;
-    void update_audio_mute_state_for_hosted_pages();
     void update_capture(CaptureDevice);
 
-    // A navigation to make again on reload: one the user stopped before its document was activated, or one a crash cut
-    // short. It's made again from the source it was first made from, when it has one (a javascript: URL has none).
-    struct NavigationToRetry {
-        URL::URL url;
-        Optional<Web::HTML::PreparedNavigationDescriptor> navigation;
-        // Whether the user started the navigation to retry in the browser's UI, which the retry is then too.
-        StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
-    };
-    void load(Web::HTML::PreparedNavigationDescriptor, Optional<WebContentPage::SourceOfNavigation>, StartedInBrowserUI);
-    Optional<NavigationToRetry> navigation_to_retry_for_ongoing_navigation() const;
+    void load(Web::HTML::PreparedNavigationDescriptor, WebContentPage::NavigationInitiator, ShowPendingURL);
+    void clear_deferred_first_load();
+    Optional<NavigationToRetry> navigation_to_retry_for(CanonicalNavigation const&) const;
     void retry_navigation(NavigationToRetry, Web::Bindings::NavigationHistoryBehavior);
 
     struct CrashState;
@@ -1154,7 +1199,9 @@ protected:
     void handle_web_content_process_crash(WebContentCrashReason, CrashState);
     void did_save_crash_report(ByteString report_name);
     [[nodiscard]] bool respawn_web_content_process_after_crash();
-    void prepare_for_navigation_after_crash(Optional<NavigationToRetry> navigation_to_retry = {});
+    [[nodiscard]] bool create_page_for_lost_document();
+    [[nodiscard]] bool prepare_for_navigation();
+    void prepare_for_navigation_after_crash(Web::HTML::PreparedNavigationDescriptor const&, WebContentPage::NavigationInitiator const&, ShowPendingURL);
     void set_crash_state(Optional<CrashState>);
 
     virtual void languages_changed() override;
@@ -1192,12 +1239,20 @@ protected:
     bool m_is_tearing_down { false };
     NonnullRefPtr<BrowsingSession> m_session;
 
-    // A load the browser's UI started, whose URL the address bar shows while it is the ongoing navigation.
+    // A load the browser's UI carries out, for the user or for a page. While it is the ongoing navigation, a crash of the
+    // tab's process is taken for a failure to load its URL. The page in the tab can keep the load from completing, so if
+    // that takes longer than the timer allows, not counting the time spent waiting for a server of the site that the address
+    // bar shows, the address bar shows the page's own URL again.
     struct BrowserUILoad {
         Utf16String navigation_id;
         URL::URL url;
+        ShowPendingURL show_pending_url;
+        bool has_begun { false };
+        bool is_overdue { false };
     };
     Optional<BrowserUILoad> m_browser_ui_load;
+    RefPtr<Core::Timer> m_browser_ui_load_timer;
+    Optional<URL::URL> m_deferred_first_load;
     URL::URL m_displayed_url { URL::about_blank() };
     bool m_text_fragment_indication_is_visible { false };
     String m_echo_server_hostname;
@@ -1207,6 +1262,7 @@ protected:
     static constexpr u64 s_first_ui_process_network_request_id = Web::HTML::first_ui_process_network_request_id;
     u64 m_next_ui_process_network_request_id { s_first_ui_process_network_request_id };
     Utf16String m_title;
+    bool m_has_document_title { false };
 
     struct CrashState {
         URL::URL failed_url;
@@ -1218,10 +1274,15 @@ protected:
     Optional<CrashState> m_crash_state;
 
     double m_zoom_level { 1.0 };
+    // An extension can keep the document's zoom independent of other tabs on its host.
+    bool m_zoom_is_per_tab { false };
     // The zoom of the host of the view when the view last took it. The view takes it again only once it changes, so that
     // a change to the settings of another host does not undo a zoom that the host does not keep, as for a file page.
     Optional<double> m_zoom_level_of_host;
     double m_device_pixel_ratio { 1.0 };
+    Web::DevicePixelSize m_last_sent_viewport_size;
+    double m_last_sent_device_pixel_ratio { 1.0 };
+    u64 m_viewport_generation { 0 };
     Optional<u64> m_display_id;
     double m_maximum_frames_per_second { 60.0 };
     Optional<float> m_high_dynamic_range_headroom;
@@ -1268,6 +1329,9 @@ protected:
         // The page handling the event, which is not the view's own page when another process hosts the focused
         // navigable. A lost page never finishes the events it held.
         NonnullRefPtr<WebContentPage> endpoint;
+
+        // The view's own page when the event was delivered.
+        NonnullRefPtr<WebContentPage> tab_page;
 
         // Set once a page forwarded the event to a child frame another process hosts.
         bool forwarded_to_child_frame { false };
@@ -1316,6 +1380,11 @@ protected:
     Optional<ClipboardWrite> m_last_clipboard_write_by_a_page;
     void finish_input_event(PendingInputEvent const&, Web::EventResult);
     void send_queued_input_events();
+    enum class FinishDroppedInput : bool {
+        No,
+        Yes,
+    };
+    void drop_input_events_if(Function<bool(PendingInputEvent const&)> const& should_drop, FinishDroppedInput);
     void send_input_event(size_t index);
     bool may_scroll_for_key_event_in_compositor(size_t index) const;
     Optional<size_t> index_of_input_in_flight_giving_user_activation_to(WebContentPage const&) const;
@@ -1328,6 +1397,7 @@ protected:
     Vector<InputToOpenLinkInNewTab> m_inputs_to_open_links_in_new_tabs;
     u64 m_next_input_event_id { 1 };
     u64 m_first_history_input_id { 1 };
+    Optional<Web::HTML::CrossProcessId> m_history_input_document_id;
     size_t m_history_input_step_index { 0 };
     bool m_debugger_is_attached { false };
     bool m_debugger_paused { false };
@@ -1383,6 +1453,10 @@ protected:
 
     bool m_can_undo { false };
     bool m_can_redo { false };
+    // Tells the processes that host pages of the tab.
+    void did_change_activity();
+    bool m_was_asked_to_close { false };
+
     bool m_is_loading { false };
     // WebDriver's observation of the top-level navigation completion state. The navigation itself is the
     // canonical traversable's ongoing navigation record.
@@ -1520,6 +1594,7 @@ protected:
 
     Web::HTML::MuteState m_mute_state { Web::HTML::MuteState::Unmuted };
     bool m_audio_policy_suppressed { false };
+    Optional<String> m_last_mute_extension_id;
 
     CanonicalTraversable* m_top_level_traversable { nullptr };
     Optional<SessionTabId> m_session_tab_id;
@@ -1572,13 +1647,19 @@ protected:
     Web::ViewportIsFullscreen m_is_fullscreen { Web::ViewportIsFullscreen::No };
 
     RefPtr<WebContentPage> m_color_picker_page;
+    // The ID that the page gave its request, and the one that the UI answers with, which no two pickers of the view share.
+    u64 m_color_picker_request_id { 0 };
+    u64 m_color_picker_id { 0 };
     RefPtr<WebContentPage> m_date_picker_page;
     Optional<IPC::Reply<Optional<Utf16String>>> m_date_picker_reply;
     RefPtr<WebContentPage> m_file_picker_page;
     Optional<IPC::Reply<Vector<Web::HTML::SelectedFile>>> m_file_picker_reply;
     RefPtr<WebContentPage> m_select_dropdown_page;
     Optional<IPC::Reply<Optional<u32>>> m_select_dropdown_reply;
-    u64 m_select_dropdown_request_id { 0 };
+    void withdraw_color_picker();
+    void withdraw_date_picker();
+    void withdraw_file_picker();
+    void close_select_dropdown();
 
     static constexpr size_t MAX_SPELLING_GUESSES = 5;
     void update_context_menu_misspelling(Optional<Utf16String> misspelled_word, Function<void()> on_complete);
@@ -1642,6 +1723,7 @@ protected:
     u64 m_next_storage_change_listener_id { 1 };
 
     IPC::ReplyScope m_page_requests;
+    IPC::ReplyScope m_accessibility_press_requests;
     IPC::ReplyScope m_debugger_requests;
 
     // FIXME: Reconcile this ID with `page_id`. The latter is only unique per WebContent connection, whereas the view ID
@@ -1694,16 +1776,23 @@ protected:
     bool m_changed_favicon_while_hidden { false };
     RefPtr<Gfx::Bitmap const> m_favicon;
     Optional<URL::URL> m_favicon_url;
+    mutable Optional<ByteString> m_encoded_resource_favicon;
     bool m_pinned { false };
+    bool m_auto_discardable { true };
     // NB: The current tab of a minimized window is hidden, but the user sees it again as soon as they bring the window
     //     back.
     bool m_current_tab_of_window { false };
     // The UI was asked to discard the view, so it isn't asked again until the user has seen it.
     bool m_discard_requested { false };
+    Function<void()> m_on_extension_discard_complete;
+    bool m_document_discarded { false };
+    bool m_waiting_to_restore_discarded_document { false };
     DiscardReason m_discard_reason { DiscardReason::Inactivity };
-    Optional<u64> m_discarded_tab_state_id;
     u64 m_discard_generation { 0 };
+    Vector<Web::HTML::CrossProcessId> m_documents_to_discard;
+    MonotonicTime m_history_save_deadline;
     size_t m_pending_history_saves { 0 };
+    bool m_history_save_failed { false };
     RefPtr<Core::Timer> m_save_session_history_entry_states_timer;
 };
 

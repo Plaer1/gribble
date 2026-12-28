@@ -6,6 +6,7 @@
 
 //! The map element, https://html.spec.whatwg.org/multipage/image-maps.html#the-map-element
 
+use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -53,4 +54,9 @@ pub(crate) fn attribute_change_steps(
             .document_core()
             .set_image_map_areas_need_publication();
     }
+}
+
+pub(crate) fn area_focus_change_steps(main_thread: &mut MainThread<'_>, area: NodeRef, _has_focus: bool) {
+    // NB: The images that use the image map of a focused area element paint its focus outline.
+    hooks::repaint_images_associated_with_area(main_thread, area);
 }

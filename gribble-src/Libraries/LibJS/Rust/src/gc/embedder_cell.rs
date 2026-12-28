@@ -21,7 +21,7 @@ use libgc_api::layout::MIN_CELL_SIZE;
 use super::class::{Class, ExternalMemorySize, GcCell, class_of};
 use super::class_id::ClassId;
 use super::defer_gc::DeferGc;
-use super::visitor::{Trace, Visitor};
+use super::visitor::{EdgeStores, Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, CellKind, Gc};
 
@@ -57,6 +57,10 @@ unsafe impl<T: Trace> Trace for EmbedderCell<T> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         (**self).trace(visitor);
     }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores()
+    }
 }
 
 /// The class of the cells that hold values of one of the embedder's types, which the embedder defines once per type
@@ -72,7 +76,7 @@ unsafe impl<T: Trace> Trace for EmbedderCell<T> {
 ///
 /// LibGC traces the cells of the class, and destroys those whose value has a destructor. It finalizes them only for a
 /// class that with_finalize() gives a finalize entry, and counts memory they own outside the heap only for a class that
-/// new_with_external_memory_size() creates.
+/// new_with_external_memory_size() or new_with_recorded_external_memory_size() creates.
 pub struct EmbedderClass<T: 'static> {
     class: Class,
     _value: PhantomData<fn() -> T>,
@@ -112,15 +116,31 @@ impl<T: Trace + 'static> EmbedderClass<T> {
 
 impl<T: Trace + ExternalMemorySize + 'static> EmbedderClass<T> {
     /// A class whose cells LibGC asks how much memory their values own outside the heap, which it counts towards the
-    /// bytes that make it collect, as it asks a C++ cell that overrides Cell::external_memory_size().
+    /// bytes that make it collect, as it asks a C++ cell that overrides Cell::external_memory_size(). Minor collections
+    /// visit all the cells of the class, as nothing says whether the values dirty them when that amount changes.
     pub const fn new_with_external_memory_size(name: &'static str) -> Self {
+        let mut class = Self::new(name);
+        class.class.type_info.external_memory_size = Some(external_memory_size_of_value::<T>);
+        class.class = class.class.with_unrecorded_stores();
+        class
+    }
+
+    /// A class as new_with_external_memory_size() creates, but whose old cells minor collections can skip, and count
+    /// with the amount they had when last visited, if the types of the fields say that every store of an edge is
+    /// recorded.
+    ///
+    /// # Safety
+    ///
+    /// Every change to the result of ExternalMemorySize::external_memory_size() must dirty a card of the cell.
+    pub const unsafe fn new_with_recorded_external_memory_size(name: &'static str) -> Self {
         let mut class = Self::new(name);
         class.class.type_info.external_memory_size = Some(external_memory_size_of_value::<T>);
         class
     }
 }
 
-/// The external_memory_size entry of a class that new_with_external_memory_size() creates.
+/// The external_memory_size entry of a class that new_with_external_memory_size() or
+/// new_with_recorded_external_memory_size() creates.
 ///
 /// # Safety
 ///

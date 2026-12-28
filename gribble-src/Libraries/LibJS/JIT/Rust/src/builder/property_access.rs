@@ -35,6 +35,7 @@ use super::caches::CacheEntry;
 use super::caches::Holder;
 use super::inlining::InlineValue;
 use crate::CompileFailure;
+use crate::bytecode::ACCUMULATOR_REGISTER;
 use crate::bytecode::Instruction;
 use crate::bytecode::Operand;
 use crate::code::Dependency;
@@ -50,6 +51,7 @@ use crate::ir::Op;
 use crate::ir::ShapeCheck;
 use crate::ir::value;
 use crate::snapshot::CellId;
+use crate::snapshot::DirectCallTarget;
 use crate::snapshot::DirectGetter;
 use crate::snapshot::HelperOperand;
 use crate::snapshot::HelperResult;
@@ -159,6 +161,26 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
     }
 
+    /// Whether arrays whose prototype is the realm's `%Array.prototype%`
+    /// inherited no indexed properties when the snapshot was taken, so that
+    /// code may depend on that.
+    pub(super) fn arrays_inherit_no_elements(&self) -> bool {
+        self.runtime.default_array_prototype_chain_watchpoint_set.is_some()
+    }
+
+    /// Makes the code depend on `arrays_inherit_no_elements()`, which must be
+    /// true, for `Op::CheckAppendableArray` and
+    /// `BranchCondition::HoleFillableArray`.
+    pub(super) fn assume_arrays_inherit_no_elements(&mut self) {
+        let watchpoint_set = self
+            .runtime
+            .default_array_prototype_chain_watchpoint_set
+            .expect("arrays inherited no elements when the snapshot was taken");
+        self.embed(self.runtime.array_prototype);
+        self.embed(watchpoint_set);
+        self.assume(Dependency::WatchpointSetValid(watchpoint_set));
+    }
+
     /// Makes the code depend on `dependency` (see `Op::AssumeValid`) from
     /// the current instruction on.
     pub(super) fn assume(&mut self, dependency: Dependency) {
@@ -210,13 +232,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Action::Get { holder, offset } = entry.action else {
             unreachable!("only gets load");
         };
-        let Holder::Prototype {
-            prototype,
-            validity,
-            valid,
-        } = holder
-        else {
-            return self.load_named_holding(object, offset, entry.property_holds_data);
+        let (prototype, validity, valid) = match holder {
+            Holder::Receiver => return self.load_named_holding(object, offset, entry.property_holds_data),
+            Holder::ReceiverValue { validity, valid } => {
+                self.check_prototype_chain(validity, valid);
+                return self.load_named_holding(object, offset, entry.property_holds_data);
+            }
+            Holder::Prototype {
+                prototype,
+                validity,
+                valid,
+            } => (prototype, validity, valid),
         };
         self.check_prototype_chain(validity, valid);
         self.embed(prototype);
@@ -231,7 +257,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if let Some(index) = entry.prototype_property_inline_executable {
                     self.inlinable_functions.insert(bits, index);
                 }
-                if let Some(target) = entry.prototype_property_direct_call {
+                if let Some(target) = self.snapshot.optional(entry.prototype_property_direct_call) {
                     self.direct_call_functions.insert(bits, target);
                 }
                 // NB: While the watchpoint set is valid, the prototype holds
@@ -335,46 +361,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         self.build_get(dst, base, entries, None)
     }
 
-    /// Loads a cached getter value from the receiver, after checking the
-    /// accessor's identity and the prototype chain that found it.
-    pub(super) fn try_build_cached_getter(
-        &mut self,
-        dst: Operand,
-        base: Operand,
-        cache: u32,
-    ) -> Result<bool, CompileFailure> {
-        let Some(entries) = self.cache_entries(cache) else {
-            return Ok(false);
-        };
-        let first = entries[0];
-        let Some(accessor) = first.accessor_function else {
-            return Ok(false);
-        };
-        let Some(offset) = accessor.cached_value_offset else {
-            return Ok(false);
-        };
-        let location @ Some((Some(_), _)) = first.accessor_location(AccessorPart::Getter) else {
-            return Ok(false);
-        };
-        let same_cached_getter = entries.iter().all(|entry| {
-            entry.holds_accessor
-                && entry.accessor_location(AccessorPart::Getter) == location
-                && entry.accessor_function.is_some_and(|entry_accessor| {
-                    entry_accessor.function == accessor.function
-                        && entry_accessor.cached_value_offset == accessor.cached_value_offset
-                })
-        });
-        let gates = [ExitKind::NotObject, ExitKind::BadShape, ExitKind::UnexpectedValue];
-        if !same_cached_getter || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
-            return Ok(false);
-        }
-        let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
-        debug_assert!(getter.is_none(), "all entries have the same checked getter");
-        let value = self.load_named(object, offset);
-        self.write(dst, value)?;
-        Ok(true)
-    }
-
     /// Arrays whose magical length property was the only receiver kind seen
     /// need no property lookup or fallback call. Lengths above i32::MAX exit
     /// before boxing, so the interpreter can produce their double value.
@@ -396,7 +382,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     pub(super) fn build_checked_array_length(&mut self, dst: Operand, base: Operand) -> Result<(), CompileFailure> {
         let object = self.read(base)?;
-        let array = self.emit_checked(Op::CheckArray, &[object], Some(Repr::Tagged));
+        let address = self.cell_address(object);
+        let array = self.emit_checked(Op::CheckArray, &[object, address], Some(Repr::Tagged));
         let address = self.cell_address(array);
         let length = self.emit(Op::LoadElementsLength, &[address], Some(Repr::Int32));
         let length = self.emit_checked(Op::CheckNonNegativeInt32, &[length], Some(Repr::Int32));
@@ -521,23 +508,131 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         entries: &'a [CacheEntry],
         part: AccessorPart,
     ) -> Option<(&'a [CacheEntry], NativeCallTarget)> {
+        let target = entries[0].accessor_function?.native?;
+        self.call_one_checked_accessor(entries, part)
+            .then_some((entries, target))
+    }
+
+    /// Whether `entries` all call the `part` of the same accessor property (at one offset of the receiver, or of one
+    /// prototype) with the same function, which code may check for.
+    fn call_one_checked_accessor(&self, entries: &[CacheEntry], part: AccessorPart) -> bool {
         let first = entries[0];
-        let accessor = first.accessor_function?;
-        let target = accessor.native?;
-        let location = first.accessor_location(part)?;
+        let (Some(accessor), Some(location)) = (first.accessor_function, first.accessor_location(part)) else {
+            return false;
+        };
         let same_accessor = entries.iter().all(|entry| {
             entry.holds_accessor
                 && entry.accessor_location(part) == Some(location)
                 && entry.accessor_function.map(|accessor| accessor.function) == Some(accessor.function)
         });
         let gates = [ExitKind::NotObject, ExitKind::BadShape, ExitKind::UnexpectedValue];
-        if !same_accessor || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
-            return None;
-        }
-        Some((entries, target))
+        same_accessor && gates.into_iter().all(|kind| self.may_speculate(kind))
     }
 
-    /// For a native accessor call of the instruction being built, whose
+    /// The ECMAScript function `entries` all call as an accessor, if code may check for it and call it directly.
+    fn directly_callable_accessor(&self, entries: &[CacheEntry]) -> Option<DirectCallTarget> {
+        let target = self.snapshot.optional(entries[0].accessor_function?.direct_call)?;
+        // NB: The runtime calls ECMAScript functions of another realm (see `RuntimeOffsets::vm_current_realm`).
+        (target.function.realm == self.runtime.realm && self.calls_known_accessor(entries)).then_some(target)
+    }
+
+    /// Builds `dst = base.property`, or `base.property = src` if there is a `src`, for a property that holds an
+    /// accessor whose function is an ECMAScript function that is not inlined, as a direct call of it, like
+    /// `try_build_native_getter()`.
+    pub(super) fn try_build_direct_accessor_call(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        src: Option<Operand>,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let part = match src {
+            None => AccessorPart::Getter,
+            Some(_) => AccessorPart::Setter,
+        };
+        let Some(entries) = self.cache_entries(cache) else {
+            return Ok(false);
+        };
+        let Some(target) = self.directly_callable_accessor(entries) else {
+            return Ok(false);
+        };
+        let inlined_frame_bytes = match src {
+            None => self.accessor_inlined_frame_bytes(&[base]),
+            Some(src) => self.accessor_inlined_frame_bytes(&[base, src]),
+        };
+        let Some(inlined_frame_bytes) = inlined_frame_bytes else {
+            return Ok(false);
+        };
+        if !self.call_one_checked_accessor(entries, part) {
+            return Ok(false);
+        }
+        let argument = src.map(|src| self.read(src)).transpose()?;
+        let (object, function) = self.check_accessor_call(base, entries, part)?;
+        assert!(function.is_none(), "all entries have the same checked function");
+        let result =
+            self.emit_direct_accessor_call(target, object, argument.as_slice(), dst, inlined_frame_bytes, false);
+        if part == AccessorPart::Getter {
+            self.write(dst, result)?;
+        }
+        Ok(true)
+    }
+
+    /// Builds `dst = base.property` for a cache that only saw proxies, as a direct call of the `get` trap that handlers
+    /// of one shape have or inherit: revoked proxies, those with other handlers and everything else exit. Returns
+    /// false, having built nothing, if it cannot speculate.
+    pub(super) fn try_build_proxy_get(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let get = self.snapshot[self.function.executable.property_caches]
+            .get(cache as usize)
+            .and_then(|cache| self.snapshot.optional(cache.proxy_get));
+        let Some(get) = get else {
+            return Ok(false);
+        };
+        let gates = [ExitKind::NotObject, ExitKind::BadShape, ExitKind::UnexpectedValue];
+        if get.trap.function.realm != self.runtime.realm || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
+            return Ok(false);
+        }
+        let Some(inlined_frame_bytes) = self.accessor_inlined_frame_bytes(&[base]) else {
+            return Ok(false);
+        };
+        let proxy = self.read(base)?;
+        let proxy = self.check_object(proxy);
+        let shape = ShapeCheck {
+            shape: get.shape,
+            dictionary_generation: None,
+        };
+        let proxy = self.check_shapes(proxy, &[shape]);
+        let address = self.cell_address(proxy);
+        let handler = self.emit_checked(Op::LoadProxyHandler, &[address], Some(Repr::Tagged));
+        let handler_shape = ShapeCheck {
+            shape: get.handler_shape,
+            dictionary_generation: get.handler_dictionary_generation,
+        };
+        let handler = self.check_shapes(handler, &[handler_shape]);
+        let trap_holder = match get.trap_holder {
+            None => handler,
+            Some((prototype, validity)) => {
+                self.check_prototype_chain(validity, true);
+                self.embed(prototype);
+                let prototype = self.boxed_object(prototype);
+                self.constant(prototype)
+            }
+        };
+        self.load_constant_named(trap_holder, get.trap_offset, get.trap.function.function);
+        let target = self.emit(Op::LoadProxyTarget, &[address], Some(Repr::Tagged));
+        self.embed(get.key_cell);
+        let key = self.constant(get.key);
+        let result =
+            self.emit_direct_accessor_call(get.trap, handler, &[target, key, proxy], dst, inlined_frame_bytes, true);
+        self.write(dst, result)?;
+        Ok(true)
+    }
+
+    /// For a direct or native accessor call of the instruction being built, whose
     /// operands `operands` are its `this` value and argument: 0 in the
     /// compiled function, and in an inlined callee, the bytes of the frames
     /// of the inlined calls it is in, which it runs without (see
@@ -547,16 +642,19 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// `inlined_frames_run_in_compiled_function_script()`). The legacy
     /// `arguments` of those that have them come from their frame states, so
     /// the operands must all be values.
-    fn native_accessor_inlined_frame_bytes(&self, operands: &[Operand]) -> Option<u32> {
+    pub(super) fn accessor_inlined_frame_bytes(&self, operands: &[Operand]) -> Option<u32> {
         let Some(call) = self.function.inline.as_ref() else {
             return Some(0);
         };
         // NB: The runtime links the frames of the inlined calls to the
-        //     accessor's frame at a `GetById`, `GetLength` or `PutById` only.
+        //     accessor's frame at a `GetById`, `GetLength`, `GetByValue` or `PutById` only.
         let instruction = &self.function.instructions[self.function.instruction_index].instruction;
         if !matches!(
             instruction,
-            Instruction::GetById { .. } | Instruction::GetLength { .. } | Instruction::PutById { .. }
+            Instruction::GetById { .. }
+                | Instruction::GetLength { .. }
+                | Instruction::GetByValue { .. }
+                | Instruction::PutById { .. }
         ) || operands.iter().any(|operand| self.holds_virtual_arguments(*operand))
             || !self.inlined_frames_run_in_compiled_function_script()
         {
@@ -569,7 +667,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// raw native function `target`, with `inputs`, whose frame state resumes
     /// after the instruction with its result in `dst`, without the frames of
     /// `inlined_frame_bytes` of the inlined calls it is in.
-    fn emit_native_accessor_call(
+    pub(super) fn emit_native_accessor_call(
         &mut self,
         part: AccessorPart,
         target: NativeCallTarget,
@@ -611,7 +709,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some((entries, target)) = self.native_accessor_entries(cache, AccessorPart::Getter) else {
             return Ok(false);
         };
-        let Some(inlined_frame_bytes) = self.native_accessor_inlined_frame_bytes(&[base]) else {
+        let Some(inlined_frame_bytes) = self.accessor_inlined_frame_bytes(&[base]) else {
             return Ok(false);
         };
         let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
@@ -677,11 +775,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some(intrinsic) = entries[0].accessor_function.and_then(|accessor| accessor.intrinsic) else {
             return Ok(false);
         };
-        let realm = self
-            .function
-            .executable
-            .function
-            .map_or(self.runtime.realm, |function| function.realm);
+        let realm = self.calling_realm();
         // NB: The getter takes the receiver as its `this` value, whatever it
         //     is, and nothing else.
         let Some(call) = intrinsic.helper_call() else {
@@ -738,7 +832,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some((entries, target)) = self.native_accessor_entries(cache, AccessorPart::Setter) else {
             return Ok(false);
         };
-        let Some(inlined_frame_bytes) = self.native_accessor_inlined_frame_bytes(&[base, src]) else {
+        let Some(inlined_frame_bytes) = self.accessor_inlined_frame_bytes(&[base, src]) else {
             return Ok(false);
         };
         let value = self.read(src)?;
@@ -814,11 +908,19 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.constant(prototype)
             }
             Holder::Receiver => object,
+            Holder::ReceiverValue { .. } => unreachable!("values on receivers are no accessors"),
         };
-        let address = self.cell_address(holder);
         if self.calls_known_accessor(entries) {
             let function = first.accessor_function.expect("the entries call a function").function;
             self.embed(function);
+            // NB: While the watchpoint set is valid, the accessor of the
+            //     prototype keeps the function, which needs no check.
+            if let Some(watchpoint) = first.prototype_property_watchpoint {
+                self.embed(watchpoint);
+                self.assume(Dependency::WatchpointSetValid(watchpoint));
+                return None;
+            }
+            let address = self.cell_address(holder);
             self.emit_checked(
                 Op::CheckAccessorFunction { offset, part, function },
                 &[holder, address],
@@ -826,6 +928,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             );
             return None;
         }
+        let address = self.cell_address(holder);
         Some(self.emit_checked(
             Op::LoadAccessorFunction { offset, part },
             &[holder, address],
@@ -848,17 +951,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some((entries, index)) = self.accessor_call_entries(cache, AccessorPart::Getter) else {
             return Ok(None);
         };
-        if !self.may_inline_callee_case(index) {
-            return Ok(None);
-        }
         let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
         self.try_inline_getter_call(index, getter, InlineValue::Node(object), dst)
     }
 
     /// Builds `dst = base.property`, or `base.property = src` if there is a
-    /// `src`, for a polymorphic cache whose entries are inlinable accessors
-    /// (with different executables or holders) or a mix of inlinable accessors
-    /// and data/missing properties, switching on the receiver's shape.
+    /// `src`, for a polymorphic cache whose entries are accessors that are
+    /// inlined or called directly (with different executables or holders) or a
+    /// mix of such accessors and data/missing properties, switching on the
+    /// receiver's shape.
     pub(super) fn try_inline_polymorphic_accessor(
         &mut self,
         instruction: &Instruction,
@@ -890,19 +991,20 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if !gates.into_iter().all(|kind| self.may_speculate(kind)) {
             return Ok(None);
         }
-        let mut has_inlinable_accessor = false;
+        let inlined_frame_bytes = self.accessor_inlined_frame_bytes(&[]);
+        let mut has_callable_accessor = false;
         for entry in entries {
             if entry.calls_accessor(part) {
-                if let Some(index) = self.inlinable_accessor(core::slice::from_ref(entry))
-                    && self.may_inline_callee_case(index)
-                {
-                    has_inlinable_accessor = true;
-                }
+                let entries = core::slice::from_ref(entry);
+                has_callable_accessor |= self
+                    .inlinable_accessor(entries)
+                    .is_some_and(|index| self.may_inline_callee_case(index))
+                    || (inlined_frame_bytes.is_some() && self.directly_callable_accessor(entries).is_some());
             } else if !entry.is_data_access() {
                 return Ok(None);
             }
         }
-        if !has_inlinable_accessor {
+        if !has_callable_accessor {
             return Ok(None);
         }
 
@@ -997,6 +1099,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 return Ok(flow);
             }
         }
+        if let Some(target) = self.directly_callable_accessor(entries)
+            && let Some(inlined_frame_bytes) = self.accessor_inlined_frame_bytes(&[])
+        {
+            self.check_accessor(object, entries, AccessorPart::Getter);
+            let value = self.emit_direct_accessor_call(target, object, &[], dst, inlined_frame_bytes, false);
+            self.write(dst, value)?;
+            return Ok(Flow::Continue);
+        }
         self.build_get_by_id(instruction)
     }
 
@@ -1019,6 +1129,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             if let Some(flow) = self.try_inline_setter_call(index, setter, InlineValue::Node(object), src)? {
                 return Ok(flow);
             }
+        }
+        if let Some(target) = self.directly_callable_accessor(entries)
+            && let Some(inlined_frame_bytes) = self.accessor_inlined_frame_bytes(&[])
+        {
+            let value = self.read(src)?;
+            self.check_accessor(object, entries, AccessorPart::Setter);
+            // NB: A setter's result goes where nothing reads it.
+            let dst = Operand::from_raw(ACCUMULATOR_REGISTER);
+            self.emit_direct_accessor_call(target, object, &[value], dst, inlined_frame_bytes, false);
+            return Ok(Flow::Continue);
         }
         self.build_put_by_id(instruction)
     }

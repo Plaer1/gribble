@@ -24,13 +24,14 @@
 //!
 //! The collections themselves are cells of the Rust bindings, which the caller keeps alive.
 
+use crate::dom::entry_node::EntryCollection;
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
 use core::mem::offset_of;
-use core::ops::ControlFlow;
+use core::ops::{ControlFlow, Range};
 use core::ptr::NonNull;
 
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ use libgc_api::Trace;
 use libgc_api::Visitor;
 use libgc_api::WeakImpl;
 use libgc_api::member::store_member;
+use libgc_api::visitor::EdgeStores;
 use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
 
 use super::child_index::element_children_stamp;
@@ -92,8 +94,8 @@ crate::stage::main_thread_ffi_entries!(without_host);
 pub const COLLECTION_OFFSET: usize = 24;
 
 /// Where Node::RareData caches the childNodes and children collections. Node.cpp verifies both offsets.
-pub const RARE_DATA_CHILD_NODES_OFFSET: usize = 40;
-pub const RARE_DATA_CHILDREN_OFFSET: usize = 44;
+pub const RARE_DATA_CHILD_NODES_OFFSET: usize = 32;
+pub const RARE_DATA_CHILDREN_OFFSET: usize = 36;
 
 /// The length of a collection that has not counted its nodes since they last changed.
 pub const COLLECTION_LENGTH_UNKNOWN: u32 = u32::MAX;
@@ -358,6 +360,13 @@ unsafe impl Trace for CollectionCore {
             }
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: new_static() fills the list of a static collection before it is in a cell. Other collections do not
+        //         keep the nodes of theirs alive.
+        let list = unsafe { EdgeStores::assume_immutable() };
+        EdgeStores::of_parts([EdgeStores::of_field(|core: &Self| &core.root), list])
+    }
 }
 
 impl Drop for CollectionCore {
@@ -443,8 +452,7 @@ impl Collection {
         );
         core.set_list(
             nodes
-                // SAFETY: Guaranteed by the caller.
-                .map(|node| NodeMember::new(unsafe { NodeRef::from_cell(node, &main_thread) }.pointer()))
+                .map(|node| NodeMember::new(NodeRef::from_cell(node, &main_thread).pointer()))
                 .collect(),
         );
         Self {
@@ -974,6 +982,29 @@ pub(crate) fn item(main_thread: &mut MainThread<'_>, collection: &Collection, in
     walk_to_item(main_thread, collection, index)
 }
 
+/// The first of the indices at which the collection has `node`, if there is one.
+pub(crate) fn index_of(
+    main_thread: &mut MainThread<'_>,
+    collection: &Collection,
+    node: NodeRef,
+    indices: Range<u32>,
+) -> Option<u32> {
+    let core = &collection.core;
+    if core.validate(main_thread)
+        && let Some(list) = core.list()
+    {
+        let (start, end) = (indices.start as usize, list.len().min(indices.end as usize));
+        let offset = list
+            .get(start..end)?
+            .iter()
+            .position(|member| member.get() == Some(node.pointer()))?;
+        return Some(indices.start + offset as u32);
+    }
+    indices
+        .into_iter()
+        .find(|index| item(main_thread, collection, *index) == Some(node))
+}
+
 /// The first node after `node` in the scope of `core` of the type of node the collection represents, or none.
 #[inline(always)]
 fn next_of_type(core: &CollectionCore, node: NodeRef) -> Option<NodeRef> {
@@ -1135,45 +1166,48 @@ fn remember_nodes_in_own_order(main_thread: &mut MainThread<'_>, collection: &Co
                 }
             }
         }
-        CollectionFilter::LabelsOfElement => {
-            let element = core.root();
-            let is_label_of_element = |main_thread: &MainThread<'_>, node: NodeRef| {
-                node.class_id() == NodeClassId::HTMLLabelElement && label::control(main_thread, node) == Some(element)
-            };
-            let tree_root = element.root();
-            if tree_root.is_document() {
-                // OPTIMIZATION: Every labelable element's labels list looks for the labels in its tree, and a document
-                //               can have thousands of labelable elements but only a handful of labels. So the document
-                //               finds its labels once per change to its tree, rather than each list walking the whole
-                //               tree for them.
-                let labels = cached_collection(main_thread, tree_root, CollectionFilter::LabelElements);
-                // SAFETY: The document keeps the collection.
-                let labels = unsafe { labels.as_ref() }.collection();
-                labels.core.validate(main_thread);
-                if labels.core.list().is_none() {
-                    remember_nodes(main_thread, labels);
-                }
-                for label in labels.core.list().expect("the document remembers its labels") {
-                    // SAFETY: The versions are current, and were so found since the last garbage collection, so
-                    //         the nodes of the list are alive, see the module.
-                    let label = unsafe { NodeRef::from_member(label) }.expect("a list holds no null");
-                    if is_label_of_element(main_thread, label) {
-                        push(label);
-                    }
-                }
-            } else {
-                let mut current = Some(tree_root);
-                while let Some(node) = current {
-                    if is_label_of_element(main_thread, node) {
-                        push(node);
-                    }
-                    current = node.next_in_subtree(tree_root);
-                }
-            }
-        }
+        CollectionFilter::LabelsOfElement => for_each_label(main_thread, core.root(), push),
         _ => unreachable!("the collection walks its scope"),
     }
     core.set_list(nodes);
+}
+
+/// Calls `push` with the labels of the labelable element `element`, in tree order.
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
+pub(crate) fn for_each_label(main_thread: &mut MainThread<'_>, element: NodeRef, mut push: impl FnMut(NodeRef)) {
+    let is_label_of_element = |main_thread: &MainThread<'_>, node: NodeRef| {
+        node.class_id() == NodeClassId::HTMLLabelElement && label::control(main_thread, node) == Some(element)
+    };
+    let tree_root = element.root();
+    if tree_root.is_document() {
+        // OPTIMIZATION: Every labelable element's labels list looks for the labels in its tree, and a document
+        //               can have thousands of labelable elements but only a handful of labels. So the document
+        //               finds its labels once per change to its tree, rather than each list walking the whole
+        //               tree for them.
+        let labels = cached_collection(main_thread, tree_root, CollectionFilter::LabelElements);
+        // SAFETY: The document keeps the collection.
+        let labels = unsafe { labels.as_ref() }.collection();
+        labels.core.validate(main_thread);
+        if labels.core.list().is_none() {
+            remember_nodes(main_thread, labels);
+        }
+        for label in labels.core.list().expect("the document remembers its labels") {
+            // SAFETY: The versions are current, and were so found since the last garbage collection, so
+            //         the nodes of the list are alive, see the module.
+            let label = unsafe { NodeRef::from_member(label) }.expect("a list holds no null");
+            if is_label_of_element(main_thread, label) {
+                push(label);
+            }
+        }
+    } else {
+        let mut current = Some(tree_root);
+        while let Some(node) = current {
+            if is_label_of_element(main_thread, node) {
+                push(node);
+            }
+            current = node.next_in_subtree(tree_root);
+        }
+    }
 }
 
 /// Make the list of nodes represented by a collection with no list.
@@ -1294,26 +1328,16 @@ pub(crate) fn named_item(
 }
 
 /// The number of nodes `collection` represents.
-///
-/// # Safety
-///
-/// The collection must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_collection_length(collection: &CollectionCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub extern "C" fn rust_dom_collection_length(collection: EntryCollection<'_>) -> u32 {
+    let (mut main_thread, collection) = collection.enter();
     length(&mut main_thread, collection.collection())
 }
 
 /// The node at `index` among the nodes `collection` represents, or null.
-///
-/// # Safety
-///
-/// The collection must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_collection_item(collection: &CollectionCell, index: u32) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub extern "C" fn rust_dom_collection_item(collection: EntryCollection<'_>, index: u32) -> *const NodeCell {
+    let (mut main_thread, collection) = collection.enter();
     item(&mut main_thread, collection.collection(), index)
         .map_or(core::ptr::null(), |node| node.cell() as *const NodeCell)
 }

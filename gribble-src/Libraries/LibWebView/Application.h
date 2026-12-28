@@ -34,9 +34,11 @@
 #include <LibGfx/Point.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/File.h>
 #include <LibIPC/Forward.h>
 #include <LibIPC/Reply.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibMain/Main.h>
 #include <LibRequests/Forward.h>
 #include <LibURL/URL.h>
@@ -73,6 +75,9 @@
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebDriverSessionConfig.h>
 #include <RequestServer/SiteBinding.h>
+
+class CompositorWebContentServerEndpoint;
+class VideoPresentationClientEndpoint;
 
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/TransportBootstrapMach.h>
@@ -160,6 +165,8 @@ public:
     // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
     // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
     ErrorOr<void, String> unload_extension(StringView id);
+    ErrorOr<void, String> disable_extension(StringView id);
+    ErrorOr<void, String> enable_extension_for_testing(StringView id);
     ErrorOr<NonnullRefPtr<Extension>, String> forget_extension_and_load_again_for_testing(StringView id);
     // Unloads the extension with the ID and loads it again from where it loaded, as runtime.reload() asks.
     ErrorOr<void, String> reload_extension(StringView id);
@@ -189,6 +196,7 @@ public:
     // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
     // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
     void set_installed_extension_enabled(StringView id, bool enabled);
+    void set_user_scripts_allowed(Badge<ExtensionsUI>, StringView id, bool from_folder, bool allowed);
     void allow_unsigned_extensions_setting_changed(Badge<ApplicationSettingsObserver>);
     // Lets the extension run in private windows or not, which takes effect as it loads again. The user is shown why it
     // could not be changed, which this returns too.
@@ -413,7 +421,7 @@ public:
     void did_disconnect_request_server_client(int client_id);
     // Installs what every RequestServer asks the UI process for: cookies, and where to put the HSTS policies and
     // cookies of responses.
-    void configure_request_server_control_client(Requests::RequestControlClient&);
+    void configure_request_server_control_client(Requests::RequestControlClient&, RequestServerInstance&);
     RefPtr<BrowsingSession> session_for_request_server_client(int client_id) const;
     Vector<int> request_server_client_ids_for_testing(BrowsingSession const&) const;
 
@@ -477,8 +485,8 @@ public:
     ErrorOr<void> connect_web_content_to_compositor(WebContentClient&);
     // Hands the Compositor its end of a video presentation channel for the renderer. False if the renderer has no
     // Compositor connection to pair it with.
-    bool connect_video_presentation_to_compositor(WebContentClient&, IPC::TransportHandle compositor_end);
-    void connect_worker_to_compositor(WebWorkerClient&, IPC::Reply<IPC::TransportHandle, u64> reply);
+    bool connect_video_presentation_to_compositor(WebContentClient&, IPC::ChannelEnd<VideoPresentationClientEndpoint> compositor_end);
+    void connect_worker_to_compositor(WebWorkerClient&, IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply);
     // Counts the Compositor processes that were launched, so that a client can tell which one it is connected to.
     u64 compositor_generation() const { return m_compositor_generation; }
     size_t compositor_restart_count() const { return m_compositor_restart_count; }
@@ -507,12 +515,11 @@ public:
     void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>, Compositing::RemoteLayerWaitForFrame);
     void set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within);
     void begin_synchronized_resize(u64 remote_layer_id, u64 token);
-    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, Function<void(IPC::ReplyOr<void>)> on_reply);
-    void commit_synchronized_resize(u64 remote_layer_id, u64 token, Function<void(IPC::ReplyOr<void>)> on_reply);
+    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, IPC::ReplyCallback<void> on_reply);
+    void commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC::ReplyCallback<void> on_reply);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
-    // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
-    // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
-    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    // A screenshot of an element can come from a subframe. A tab capture must use the context of the requested page.
+    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>, Optional<Web::CompositorContextId> required_context_id = {}, Optional<Gfx::IntSize> required_viewport_size = {});
     void cancel_screenshot(Compositing::ScreenshotRequestId);
     void web_content_did_cancel_screenshot(WebContentClient&, Compositing::ScreenshotRequestId);
     void take_svg_screenshot(Web::CompositorContextId, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page, Function<void(Optional<Core::AnonymousBuffer>)>);
@@ -553,7 +560,8 @@ public:
     virtual bool should_capture_web_content_output() const { return false; }
 
     virtual bool is_download_destination_reserved(StringView) const { return false; }
-    virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
+    virtual ErrorOr<ByteString> default_download_directory() const;
+    ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
     NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
 
     // Routes a user-initiated single-file download through the download manager pipeline when one is
@@ -654,6 +662,14 @@ public:
     // Wait for this launch's probe only until the startup deadline, then use the facts available.
     void when_platform_features_are_current(Function<void()>);
     PlatformFeatures::ProcessFeatures platform_features_for(FeatureProcess) const;
+
+    // What a VideoDecoderServer can decode with the current GPU and features, as one gave it, for a MediaServer to read.
+    // This is empty while it is not known.
+    Optional<ByteBuffer> video_decoder_capabilities() const;
+    // Answers a MediaServer once they are known for the current GPU and features, for which a VideoDecoderServer is asked
+    // if need be. The answer is empty if no server could be launched, or if it did not answer in time.
+    void request_video_decoder_capabilities(IPC::Reply<Optional<ByteBuffer>>);
+
     // Whether GPU painting is in the features the Compositor was last launched with. Until the Compositor first launches,
     // it counts as enabled.
     bool compositor_gpu_painting_enabled() const { return m_compositor_gpu_painting_enabled; }
@@ -750,6 +766,8 @@ private:
     bool is_window_of_compositor_process(u64 window_handle);
 #endif
     void compositor_reported_gpu_device(CompositorGpuDevice);
+    void update_video_decoder_capabilities();
+    void answer_video_decoder_capabilities_requests();
     void handle_compositor_process_death();
     void recover_compositor_process();
     void relaunch_compositor_process(bool counts_as_crash);
@@ -823,8 +841,13 @@ private:
 
     void initialize_page_options();
     void initialize_extensions(ProfileOwnership);
-    void did_load_extension(NonnullRefPtr<Extension> const&);
-    void load_installed_extension(StringView id, String const& error_title);
+    enum class ExtensionLoadEvent {
+        None,
+        Installed,
+        Enabled,
+    };
+    void did_load_extension(NonnullRefPtr<Extension> const&, ExtensionLoadEvent = ExtensionLoadEvent::None);
+    void load_installed_extension(StringView id, String const& error_title, ExtensionLoadEvent);
     ErrorOr<void, String> did_change_private_browsing_allowed(StringView id, ErrorOr<InstalledExtensionChange, String>);
     void clear_site_data_of_forgotten_extensions();
 
@@ -929,8 +952,10 @@ private:
 #endif
 
     Optional<Profile> m_profile;
-    OwnPtr<Settings> m_settings;
+    // Another browser may start on the profile as soon as this is destroyed, so everything that writes to the profile is
+    // declared after it.
     OwnPtr<BrowserProcess> m_browser_process;
+    OwnPtr<Settings> m_settings;
     bool m_should_exit_after_profile_coordination { false };
     bool m_browser_is_unresponsive { false };
     OwnPtr<ApplicationSettingsObserver> m_settings_observer;
@@ -1104,14 +1129,20 @@ private:
     RefPtr<CompositorClient> m_compositor_client;
     struct PendingWorkerConnection {
         WeakPtr<WebWorkerClient> worker;
-        IPC::Reply<IPC::TransportHandle, u64> reply;
+        IPC::ChannelEnd<CompositorWebContentServerEndpoint> client;
+        IPC::Reply<u64> reply;
     };
     Vector<PendingWorkerConnection> m_workers_awaiting_compositor;
+    i32 m_next_web_content_connection_id { 0 };
 
     struct PendingScreenshot {
         WeakPtr<WebContentClient> client;
         Web::PageId page_id;
+        Optional<Web::CompositorContextId> required_context_id;
+        Optional<Gfx::IntSize> required_viewport_size;
         Function<void(Optional<Gfx::ShareableBitmap>)> callback;
+        // The request to the Compositor, if it was asked already.
+        OwnPtr<IPC::ReplyScope> request {};
     };
     void ask_compositor_for_screenshot(Compositing::ScreenshotRequestId, i32 web_content_connection_id);
     void did_take_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
@@ -1136,6 +1167,27 @@ private:
     // The last GPU a Compositor reported, which outlives that Compositor until its replacement reports.
     Optional<CompositorGpuDevice> m_compositor_gpu_device;
     Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;
+
+    // What the decoders of a VideoDecoderServer depend on.
+    struct VideoDecoderEnvironment {
+        CompositorGpuDevice gpu_device;
+        ByteString platform_features;
+
+        bool operator==(VideoDecoderEnvironment const&) const = default;
+    };
+    VideoDecoderEnvironment video_decoder_environment() const;
+
+    struct VideoDecoderCapabilities {
+        VideoDecoderEnvironment environment;
+        ByteBuffer capabilities;
+    };
+    // Every MediaServer is told of each change.
+    void set_video_decoder_capabilities(Optional<VideoDecoderCapabilities>);
+    Optional<VideoDecoderCapabilities> m_video_decoder_capabilities;
+    Vector<IPC::Reply<Optional<ByteBuffer>>> m_video_decoder_capabilities_requests;
+    bool m_is_querying_video_decoder_capabilities { false };
+    RefPtr<Core::Timer> m_video_decoder_capabilities_startup_timer;
+
     size_t m_compositor_restart_count { 0 };
     MonotonicTime m_compositor_launch_time { MonotonicTime::now() };
     AK::Duration m_compositor_stable_uptime { AK::Duration::from_seconds(60) };
@@ -1180,14 +1232,8 @@ private:
     // The RequestServer clients of the UI process itself, which may use the cookies of any site.
     HashTable<int> m_unrestricted_request_server_clients;
 
-    struct PromptForCredentials {
-        WeakPtr<ViewImplementation> view;
-        Optional<u64> authentication_request;
-    };
-    void prompt_for_credentials(int client_id, u64 prompt_id, ViewImplementation&, NonnullRefPtr<BrowsingSession>, Utf16String top_level_site, URL::URL, ByteString realm, Function<void(Optional<u64> entry_id)> on_complete);
-    void close_prompt_for_credentials(int client_id, u64 prompt_id);
-    // The prompts of each RequestServer client, by the ID the client gave them.
-    HashMap<int, HashMap<u64, PromptForCredentials>> m_prompts_for_credentials;
+    // Has the user asked for the credentials that a RequestServer client requests.
+    static void prompt_for_credentials(ViewImplementation&, NonnullRefPtr<BrowsingSession>, Utf16String top_level_site, URL::URL, ByteString realm, IPC::Reply<Optional<u64>>);
 
     // Whether a RequestServer client may use cookies in the given context for a request for url.
     bool request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const&) const;

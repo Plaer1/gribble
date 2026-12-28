@@ -10,7 +10,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/History.h>
@@ -71,7 +70,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     // 4. Let documentState be a new document state, with
     auto document_state = DocumentState::create(initial_entry.document_state.id);
 
-    // document: document (now owned by LocalNavigable::m_active_document, not DocumentState)
+    // document: document (now owned by the LocalNavigable, not DocumentState)
 
     // initiator origin: null if opener is null; otherwise, document's origin
     document_state->set_initiator_origin(opener ? document->origin() : Optional<URL::Origin> {});
@@ -201,7 +200,6 @@ void LocalTraversableNavigable::reset_session_history_for_testing()
 
     active_entry->set_step(0);
     set_active_session_history_entry(active_entry);
-    set_current_session_history_entry(active_entry);
     m_session_history_entry_count = 1;
 
     auto document = active_document();

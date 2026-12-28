@@ -299,8 +299,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                           }
                           auto pending = background->pending_initial_get_for_hibernation();
                           auto snapshot = background->view().session_history_snapshot();
-                          outln("HIBERNATION_LOADING_HISTORY: pending={} entries={} first={}", pending.has_value(), snapshot.entries.size(),
-                              snapshot.entries.is_empty() ? String {} : snapshot.entries.first().url.serialize());
+                          if (!snapshot.has_value()) {
+                              harness->expect(false, "missing history snapshot for pending GET"sv);
+                              return;
+                          }
+                          outln("HIBERNATION_LOADING_HISTORY: pending={} entries={} first={}", pending.has_value(), snapshot->entries.size(),
+                              snapshot->entries.is_empty() ? String {} : snapshot->entries.first().url.serialize());
                           auto reason = window.hibernation_eligibility(id, BrowserWindow::HibernationRequest::Manual);
                           outln("HIBERNATION_LOADING_ADMISSION: {} foreground_pid={} background_pid={}",
                               WebView::TabHibernationPolicy::reason_description(reason), window.current_tab()->view().web_content_pid(), background->view().web_content_pid());

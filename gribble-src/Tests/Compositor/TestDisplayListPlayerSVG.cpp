@@ -8,7 +8,6 @@
 #include <AK/StringView.h>
 #include <AK/Vector.h>
 #include <Compositor/DisplayListPlayerSVG.h>
-#include <Compositor/DisplayListRasterCache.h>
 #include <Compositor/DrawnResources.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/PaintingSurface.h>
@@ -19,17 +18,24 @@
 #include <LibGfx/CornerRadii.h>
 #include <LibGfx/RustFFI.h>
 #include <LibTest/TestCase.h>
+#include <core/SkImage.h>
 #include <math.h>
 
 namespace {
 
 using namespace Compositing::RustFFI;
 
-struct TestResources {
-    Compositor::DrawnFonts fonts;
-    Compositor::DrawnImageFrames image_frames;
-    Compositor::DisplayListRasterCache cache;
-    Compositor::DisplayListPainterResources resources { nullptr, fonts, cache, &image_frames };
+class TestResources final : public Compositor::PainterResources {
+public:
+    RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const override { return m_context; }
+    Gfx::Font const* font(Compositing::FontResourceId) const override { return nullptr; }
+    Optional<Compositor::DrawnImageFrame> image_frame(Compositing::ImageFrameResourceId) const override { return {}; }
+    sk_sp<SkImage> image_of_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId) const override { return nullptr; }
+    sk_sp<SkImage> image_of_canvas(Gfx::PaintingSurface const&) const override { return nullptr; }
+    sk_sp<SkImage> image_of_video_frame(Media::VideoSinkHandle, LadybirdMediaRustVideoFrame const*, Gfx::IntSize&) const override { return nullptr; }
+
+private:
+    RefPtr<Gfx::SkiaBackendContext> m_context;
 };
 
 FfiPaint solid(Gfx::Color color)
@@ -101,7 +107,7 @@ TEST_CASE(basic_shapes_and_capture_rect_transform)
     Compositor::DisplayListPlayerSVG player({ 40, 20, 400, 200 }, 2.0);
     TestResources fixture;
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     fill_rect_primitive(painter, { 50, 30, 100, 60 }, Gfx::Color(0xef, 0x44, 0x44, 0xff));
 
     fill_rect_primitive(painter, { 160, 40, 80, 50 }, Gfx::Color(0x22, 0xc5, 0x5e, 0x80), 8);
@@ -139,7 +145,7 @@ TEST_CASE(defs_deduplication_and_user_space_filter_bounds)
         .anti_aliased = true,
     };
     auto filter_layer = make_filter_layer(blur_bytes.bytes());
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     auto rect = [&] { fill_rect_primitive(painter, { 10, 10, 100, 2 }, Gfx::Color(0x3b, 0x82, 0xf6, 0xff)); };
     for (int i = 0; i < 2; ++i) {
         painter.push_clip(painter.context, &clip);
@@ -193,7 +199,7 @@ TEST_CASE(filter_writer_compose_and_porter_duff_composite)
     append_value(xor_stream, Gfx::CompositingAndBlendingOperator::Xor);
     auto xor_bytes = take_bytes(xor_stream);
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     auto layer1 = make_filter_layer(filter_bytes.bytes());
     auto layer2 = make_filter_layer(xor_bytes.bytes());
     auto rect = [&] { fill_rect_primitive(painter, { 0, 0, 50, 50 }, Gfx::Color::NamedColor::Blue); };
@@ -247,7 +253,7 @@ TEST_CASE(security_filter_recursion_depth_and_invalid_merge_count)
     append_value(merge_stream, 0xFFFFFFFFu);
     auto merge_bytes = take_bytes(merge_stream);
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     auto deep_layer = make_filter_layer(deep_bytes.bytes());
     auto merge_layer = make_filter_layer(merge_bytes.bytes());
     auto rect = [&] { fill_rect_primitive(painter, { 0, 0, 20, 20 }, Gfx::Color::NamedColor::Green); };
@@ -300,7 +306,7 @@ TEST_CASE(security_invalid_resource_ids_do_not_crash)
     glyph_run.scale = glyph_run.horizontal_scale = 1.f;
     auto paint = solid(Gfx::Color::Black);
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     auto img_layer = make_filter_layer(img_filter_bytes.bytes());
     painter.push_layer(painter.context, &img_layer);
     painter.draw_glyph_run(painter.context, &glyph_run, &paint);
@@ -319,7 +325,7 @@ TEST_CASE(security_non_finite_dpr_is_sanitized)
     TestResources fixture;
     for (double dpr : bad_dprs) {
         Compositor::DisplayListPlayerSVG player({ 0, 0, 200, 100 }, dpr);
-        (void)player.begin_painting(fixture.resources);
+        (void)player.begin_painting(fixture);
         player.end_painting();
 
         auto bytes = MUST(player.finish_svg());
@@ -342,7 +348,7 @@ TEST_CASE(security_output_size_budget_fails_cleanly)
     for (size_t i = 0; i < 100000; ++i)
         vertices.unchecked_append({ 100.25f + static_cast<float>(i % 800), 100.75f + static_cast<float>((i / 800) % 800), 0.0f });
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     for (int i = 0; i < 60; ++i) {
         vertices[0].x = 0.25f + static_cast<float>(i);
         painter.push_device_space_plane_clip(painter.context, vertices.data(), vertices.size());
@@ -359,7 +365,7 @@ TEST_CASE(redundant_clip_and_empty_group_elision)
     Compositor::DisplayListPlayerSVG player({ 0, 0, 400, 300 }, 1.0);
     TestResources fixture;
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
 
     // Full-capture-rect clip should be elided completely (no <clipPath>, no <g>).
     Compositing::ReplayClip full_clip {
@@ -399,7 +405,7 @@ TEST_CASE(opaque_large_bitmap_uses_jpeg_and_transparent_or_small_uses_png)
         Compositor::DisplayListPlayerSVG player({ 0, 0, 400, 400 }, 1.0);
         TestResources fixture;
         auto surface = Gfx::PaintingSurface::wrap_bitmap(bitmap);
-        auto painter = player.begin_painting(fixture.resources);
+        auto painter = player.begin_painting(fixture);
         Compositing::RustFFI::SurfaceDraw draw {
             .surface = surface.ptr(),
             .source_rect = bitmap.rect(),
@@ -452,7 +458,7 @@ TEST_CASE(non_srgb_gradient_samples_intermediate_stops)
         .positions = { 0.0f, 1.0f },
     };
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     FfiShape shape {};
     shape.kind = ShapeKind::Rect;
     shape.rect = { 0, 0, 200, 100 };
@@ -493,7 +499,7 @@ TEST_CASE(perspective_3d_projects_rect_vector_and_rasterizes_rounded_rect)
     auto perspective = Gfx::FloatMatrix4x4::identity();
     perspective[3, 0] = 0.002f;
 
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     painter.set_matrix(painter.context, &perspective);
 
     fill_rect_primitive(painter, { 20, 20, 100, 80 }, Gfx::Color(0xef, 0x44, 0x44, 0xff));
@@ -517,7 +523,7 @@ TEST_CASE(masked_raster_reuses_vector_fragment)
 {
     TestResources fixture;
     Compositor::DisplayListPlayerSVG player({ 0, 0, 100, 100 }, 1.0);
-    auto painter = player.begin_painting(fixture.resources);
+    auto painter = player.begin_painting(fixture);
     CanvasAtStart start { Gfx::FloatMatrix4x4::identity(), { 0, 0, 10, 10 }, false };
     auto* raster = painter.make_raster(painter.context, { 10, 10 }, &start, [](void*, FfiRasterPainter* child) {
         fill_rect_primitive(*child, { 0, 0, 10, 10 }, Gfx::Color::Red);

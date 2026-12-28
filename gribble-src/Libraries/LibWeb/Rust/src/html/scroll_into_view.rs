@@ -15,9 +15,9 @@ use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixel
 use crate::dom::bindings::OnMainThreadByContract;
 use crate::dom::cssom_view::{
     ScrollBox, document_and_host, element_bounding_client_rect, forced_read, layout_node, navigable_container_of,
-    range_get_client_rects,
+    range_get_client_rects, viewport_and_page_facts, viewport_mapping_of, viewport_rect,
 };
-use crate::dom::hooks::{self, GeometryRead, GeometryReadFacts};
+use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::{flat_tree_parent, is_shadow_including_inclusive_descendant_of};
@@ -29,8 +29,9 @@ use crate::painting::ffi::{
     render_state_translations_snap_to_device_pixels,
 };
 use crate::painting::paint_read::PaintRead;
+use crate::painting::space::PageRect;
 use crate::painting::style_queries::is_fixed_position;
-use crate::painting::viewport_mapping::{ResolvedViewportMapping, ViewportSpace, resolved_viewport_mapping};
+use crate::painting::viewport_mapping::ViewportSpace;
 use crate::stage::MainThread;
 use libcompositing_rust::scrolling::scroll_snap_selection::SnapSelectionStrategy;
 
@@ -110,8 +111,6 @@ pub enum ScrollIntoViewTarget<'a> {
 pub trait ScrollIntoViewSteps {
     /// The offset of the visual viewport of `document`, its width and its height.
     fn visual_viewport(&self, document: &NodeCell) -> (CssPixelPoint, f64, f64);
-    /// Whether the origins of the documents are same origin.
-    fn is_same_origin(&self, document: &NodeCell, other: &NodeCell) -> bool;
     /// Performs a scroll of the box of `element`, or without one of the viewport of `document`, to `position`, and adds
     /// the Promise it returns to ancestorPromises.
     fn perform_a_scroll(&mut self, document: &NodeCell, element: Option<&NodeCell>, position: CssPixelPoint);
@@ -458,12 +457,8 @@ fn scroll_offset(scroll_box: ScrollBox<'_>) -> CssPixelPoint {
 
 /// The scroll offset `offset` of the box as it is presented: rounded to whole device pixels where the translations of
 /// the space it is painted in snap to them.
-fn presented_scroll_offset(
-    scroll_box: ScrollBox<'_>,
-    offset: CssPixelPoint,
-    facts: &GeometryReadFacts,
-) -> CssPixelPoint {
-    if !scroll_box.has_committed_box() || !facts.is_rendered {
+fn presented_scroll_offset(scroll_box: ScrollBox<'_>, offset: CssPixelPoint, document: NodeRef) -> CssPixelPoint {
+    if !scroll_box.has_committed_box() || !document.cpp_flags().is_rendered() {
         return offset;
     }
     let host = scroll_box.host();
@@ -472,7 +467,7 @@ fn presented_scroll_offset(
     if !unsafe { render_state_translations_snap_to_device_pixels(host, read, scroll_box.slot) } {
         return offset;
     }
-    let pixel_ratio = facts.device_pixels_per_css_pixel;
+    let pixel_ratio = viewport_and_page_facts(document).device_pixels_per_css_pixel;
     let snap = |value: CssPixels| CssPixels::nearest_value_for((value.to_double() * pixel_ratio).round() / pixel_ratio);
     CssPixelPoint::new(snap(offset.x), snap(offset.y))
 }
@@ -485,23 +480,18 @@ fn scroll_snapport_rect(scroll_box: ScrollBox<'_>, scrollport: CssPixelRect) -> 
     layout_row_scroll_snapport_rect(scroll_box.host(), scroll_box.slot, scrollport)
 }
 
-/// `rect`, in the space the box is painted in, in the coordinates of the layout viewport.
+/// `rect`, of what the box paints, in the coordinates of the layout viewport.
 fn rect_to_viewport(
     main_thread: &MainThread<'_>,
     scroll_box: ScrollBox<'_>,
-    rect: CssPixelRect,
-    facts: &GeometryReadFacts,
+    rect: PageRect,
+    document: NodeRef,
 ) -> CssPixelRect {
     if !scroll_box.has_committed_box() {
         return CssPixelRect::default();
     }
     let host = scroll_box.host();
-    let mapping = if facts.is_rendered {
-        let read = host.begun_read_of_script_call(forced_read());
-        resolved_viewport_mapping(main_thread, host, read, facts.device_pixels_per_css_pixel as f32)
-    } else {
-        ResolvedViewportMapping::unmapped()
-    };
+    let mapping = viewport_mapping_of(main_thread, host, document);
     host.read_rows(forced_read(), false, |rows| {
         mapping
             .mapping()
@@ -535,7 +525,6 @@ fn determine_the_scroll_into_view_position(
     // block flow direction position block, an inline base direction position inline, and a scrolling box scrolling box,
     // run the following steps:
 
-    let facts = hooks::prepare_geometry_read(main_thread, scrolling_box, GeometryRead::DocumentState);
     let document = scrolling_box.document();
     let document_cell = document.cell();
     let scrolling_box_layout_node = layout_box(cx, main_thread, document_cell, scrolling_box);
@@ -551,28 +540,24 @@ fn determine_the_scroll_into_view_position(
             CssPixels::nearest_value_for(height),
         );
         visible_scrollport_rect = scrolling_box_rect;
-        let mut current_scroll_position = viewport_scroll_offset(&facts);
+        let mut current_scroll_position = viewport_scroll_offset(document);
         if let Some(layout_node) = scrolling_box_layout_node {
             scrolling_box_rect = scroll_snapport_rect(layout_node, scrolling_box_rect);
-            current_scroll_position = presented_scroll_offset(layout_node, current_scroll_position, &facts);
+            current_scroll_position = presented_scroll_offset(layout_node, current_scroll_position, document);
         }
         (scrolling_box_rect, add(current_scroll_position, visual_viewport_offset))
     } else if let Some(layout_node) = scrolling_box_layout_node.filter(|layout_node| layout_node.has_committed_box()) {
-        let current_scroll_position = presented_scroll_offset(layout_node, scroll_offset(layout_node), &facts);
-        let padding_box = layout_node.absolute_padding_box_rect();
+        let current_scroll_position = presented_scroll_offset(layout_node, scroll_offset(layout_node), document);
+        let padding_box = layout_node.page_padding_box_rect();
         let scrolling_box_rect = rect_to_viewport(
             main_thread,
             layout_node,
-            scroll_snapport_rect(layout_node, padding_box),
-            &facts,
+            padding_box.map(|padding_box| scroll_snapport_rect(layout_node, padding_box)),
+            document,
         );
         if scroll_mode == ScrollIntoViewMode::IfNeeded {
-            visible_scrollport_rect = rect_to_viewport(
-                main_thread,
-                layout_node,
-                layout_node.absolute_padding_box_rect(),
-                &facts,
-            );
+            visible_scrollport_rect =
+                rect_to_viewport(main_thread, layout_node, layout_node.page_padding_box_rect(), document);
         }
         (scrolling_box_rect, current_scroll_position)
     } else {
@@ -630,12 +615,10 @@ fn determine_the_scroll_into_view_position(
     CssPixelPoint::new(CssPixels::from_raw(x), CssPixels::from_raw(y))
 }
 
-/// Where the viewport of the navigable of the document of a read is scrolled to.
-fn viewport_scroll_offset(facts: &GeometryReadFacts) -> CssPixelPoint {
-    CssPixelPoint::new(
-        CssPixels::from_raw(facts.viewport_x),
-        CssPixels::from_raw(facts.viewport_y),
-    )
+/// Where the viewport of the navigable of `document` is scrolled to.
+fn viewport_scroll_offset(document: NodeRef) -> CssPixelPoint {
+    let viewport = viewport_rect(document);
+    CssPixelPoint::new(viewport.x, viewport.y)
 }
 
 fn add(a: CssPixelPoint, b: CssPixelPoint) -> CssPixelPoint {
@@ -724,14 +707,13 @@ impl ScrollATargetIntoView<'_, '_> {
         if !scrolling_box.is_document()
             && let Some(layout_node) = layout_node.filter(|layout_node| layout_node.has_committed_box())
         {
-            let facts = hooks::prepare_geometry_read(&mut self.main_thread, scrolling_box, GeometryRead::DocumentState);
             // https://drafts.csswg.org/css-scroll-snap-1/#re-snap
             // NB: The scroll below selects a snap position from this same position, so the outer scrolling boxes
             //     bring the target into view where it ends up after snapping.
             let snapped_position = layout_node
                 .select_snap_destination(position, &SnapSelectionStrategy::default())
                 .position;
-            let presented_scroll_offset = presented_scroll_offset(layout_node, scroll_offset(layout_node), &facts);
+            let presented_scroll_offset = presented_scroll_offset(layout_node, scroll_offset(layout_node), document);
             let clamped_position = layout_node.clamp_scroll_offset(snapped_position);
             self.target_bounding_border_box = self.target_bounding_border_box.translated(
                 presented_scroll_offset.x - clamped_position.x,
@@ -740,8 +722,8 @@ impl ScrollATargetIntoView<'_, '_> {
             let scrollport_rect = rect_to_viewport(
                 &self.main_thread,
                 layout_node,
-                layout_node.absolute_padding_box_rect(),
-                &facts,
+                layout_node.page_padding_box_rect(),
+                document,
             );
             let visible_rect = self.target_bounding_border_box.intersected(scrollport_rect);
             if !visible_rect.is_empty() {
@@ -751,9 +733,8 @@ impl ScrollATargetIntoView<'_, '_> {
 
         // 3. If position is not the same as scrolling box's current scroll position, then:
         let current_scroll_position = if scrolling_box.is_document() {
-            let facts = hooks::prepare_geometry_read(&mut self.main_thread, scrolling_box, GeometryRead::DocumentState);
             add(
-                viewport_scroll_offset(&facts),
+                viewport_scroll_offset(document),
                 self.steps.visual_viewport(document.cell()).0,
             )
         } else {
@@ -803,8 +784,7 @@ pub fn scroll_a_target_into_view(
     steps: &mut dyn ScrollIntoViewSteps,
 ) {
     let main_thread = MainThread::of(cx);
-    // SAFETY: The caller holds the nodes.
-    let node = |cell: &NodeCell| unsafe { NodeRef::from_cell(cell, &main_thread) };
+    let node = |cell: &NodeCell| NodeRef::from_cell(cell, &main_thread);
     let target = match target {
         ScrollIntoViewTarget::Element(element) => Target::Element(node(element)),
         ScrollIntoViewTarget::Range(range) => Target::Range(range),
@@ -861,9 +841,12 @@ pub fn scroll_a_target_into_view(
         };
         // SAFETY: The container of a navigable is live.
         let container_element = unsafe { NodeRef::from_cell(container_element.as_ref(), &state.main_thread) };
-        if !state
-            .steps
-            .is_same_origin(document.cell(), container_element.document().cell())
+        let container_document = container_element.document();
+        if !document
+            .document_core()
+            .origin
+            .get()
+            .is_same_origin(&container_document.document_core().origin.get())
         {
             return;
         }

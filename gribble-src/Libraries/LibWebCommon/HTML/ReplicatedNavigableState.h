@@ -94,10 +94,6 @@ struct ReplicatedNavigableState {
     URL::URL active_document_url;
     URL::Origin active_document_origin;
     SandboxingFlagSet active_document_sandboxing_flag_set {};
-    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-iframe-element-referrer-policy
-    // The iframe referrer policy that the active document's internal ancestor origin objects list was created with. A
-    // process that hosts a descendant but not the active document rebuilds that list from it.
-    ReferrerPolicy::ReferrerPolicy active_document_iframe_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
     bool active_document_is_fully_active { false };
     bool active_window_has_sticky_activation { false };
     URL::URL top_level_creation_url;
@@ -150,9 +146,6 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::ReplicatedNavigableState
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::ReplicatedNavigableState> decode(Decoder&);
 
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::RemoteNavigableDescriptor const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::RemoteNavigableDescriptor> decode(Decoder&);
-
 }
+
+#include <LibWebCommon/HTML/ReplicatedNavigableStateCodecs.h>

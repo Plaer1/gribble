@@ -33,7 +33,6 @@ fn register_moves() {
         "mov rax, rbx" => |a| a.mov_rr(W64, RAX, RBX);
         "mov r8d, r15d" => |a| a.mov_rr(W32, R8, R15);
         "mov rsp, rbp" => |a| a.mov_rr(W64, RSP, RBP);
-        "xchg rcx, r9" => |a| a.xchg_rr(W64, RCX, R9);
         "movzx eax, sil" => |a| a.movzx8_rr(RAX, RSI);
         "movzx r10d, r11b" => |a| a.movzx8_rr(R10, R11);
         "movzx eax, cx" => |a| a.movzx16_rr(RAX, RCX);
@@ -104,6 +103,9 @@ fn memory_operands() {
         "movsxd rax, dword ptr [rcx]" => |a| a.movsxd_rm(RAX, &base(RCX, 0));
         "lea rax, [rbx+rcx*8+0x10]" => |a| a.lea(W64, RAX, &indexed(RBX, RCX, Scale::Eight, 0x10));
         "lea eax, [rbx+5]" => |a| a.lea(W32, RAX, &base(RBX, 5));
+        "lea eax, [rcx*4]" => |a| a.lea_scaled(W32, RAX, RCX, Scale::Four);
+        "lea r9d, [r13*8]" => |a| a.lea_scaled(W32, R9, R13, Scale::Eight);
+        "lea r9, [rbp*2]" => |a| a.lea_scaled(W64, R9, RBP, Scale::Two);
         "lea r12, [rsp-8]" => |a| a.lea(W64, R12, &base(RSP, -8));
     });
     // [rbp] and [r13] need an explicit zero displacement.
@@ -112,6 +114,14 @@ fn memory_operands() {
     // [rsp] and [r12] need a SIB byte.
     assert_eq!(bytes(|a| a.mov_rm(W64, RAX, &base(RSP, 0))), [0x48, 0x8b, 0x04, 0x24]);
     assert_eq!(bytes(|a| a.mov_rm(W64, RAX, &base(R12, 0))), [0x49, 0x8b, 0x04, 0x24]);
+}
+
+#[test]
+#[should_panic(expected = "addresses have no 32-bit index registers")]
+fn index_registers_are_not_32_bits_wide() {
+    let mut address = indexed(RAX, RCX, Scale::One, 0);
+    address.index.as_mut().unwrap().width = IndexWidth::Low32;
+    bytes(|a| a.mov_rm(W64, RAX, &address));
 }
 
 #[test]
@@ -136,20 +146,20 @@ fn arithmetic_and_logic() {
         "add rax, 0xffffffffffffffff" => |a| a.add_ri(W64, RAX, -1);
         "sub r15d, 0xffffff80" => |a| a.sub_ri(W32, R15, -128);
         "and eax, 0xff" => |a| a.and_ri(W32, RAX, 0xff);
-        "or r9, 0x7f" => |a| a.or_ri(W64, R9, 0x7f);
         "xor esp, 0x80000000" => |a| a.xor_ri(W32, RSP, i32::MIN);
         "cmp r12, 0xffffffffffff8000" => |a| a.cmp_ri(W64, R12, -0x8000);
         "add rax, qword ptr [rbx]" => |a| a.alu_rm(AluOp::Add, W64, RAX, &base(RBX, 0));
         "add qword ptr [rbx], rax" => |a| a.alu_mr(AluOp::Add, W64, &base(RBX, 0), RAX);
         "sub dword ptr [rbx+8], 1" => |a| a.alu_mi(AluOp::Sub, W32, &base(RBX, 8), 1);
         "cmp dword ptr [rax], 0x12345678" => |a| a.cmp_mi(W32, &base(RAX, 0), 0x1234_5678);
+        "cmp cx, 0xfff9" => |a| a.cmp16_ri8(RCX, -7);
+        "cmp r13w, 0xffff" => |a| a.cmp16_ri8(R13, -1);
         "cmp word ptr [r13+0xe], 0xfffc" => |a| a.cmp16_mi8(&base(R13, 14), -4);
         "cmp qword ptr [r12], r13" => |a| a.cmp_mr(W64, &base(R12, 0), R13);
         "test rax, rax" => |a| a.test_rr(W64, RAX, RAX);
         "test r8d, ecx" => |a| a.test_rr(W32, R8, RCX);
         "test eax, 0x100" => |a| a.test_ri(W32, RAX, 0x100);
         "test r14, 0x100" => |a| a.test_ri(W64, R14, 0x100);
-        "test qword ptr [rax], 1" => |a| a.test_mi(W64, &base(RAX, 0), 1);
         "test byte ptr [rax+1], 0x80" => |a| a.test8_mi(&base(RAX, 1), 0x80);
         "neg rax" => |a| a.neg(W64, RAX);
         "not r9d" => |a| a.not(W32, R9);
@@ -412,7 +422,6 @@ fn data_emission() {
 #[test]
 fn scalar_doubles() {
     assert_encodings!(Assembler, disassembler::x86_64, {
-        "movsd xmm0, xmm1" => |a| a.movsd_rr(XMM0, XMM1);
         "movapd xmm8, xmm15" => |a| a.movapd_rr(XMM8, XMM15);
         "movsd xmm0, qword ptr [rax+8]" => |a| a.movsd_rm(XMM0, &base(RAX, 8));
         "movsd xmm11, qword ptr [r12+r13*8]" => |a| a.movsd_rm(XMM11, &indexed(R12, R13, Scale::Eight, 0));
@@ -501,9 +510,33 @@ mod macro_assembler {
     }
 
     #[test]
+    fn high_bits_are_replaced_without_a_copy_on_cpus_with_bmi1() {
+        for (cpu_features, expected) in [
+            (
+                CpuFeatures::X86_64_V3,
+                "andn rax, rbx, qword ptr [0x10]; xor rax, qword ptr [0x18]",
+            ),
+            (
+                CpuFeatures::X86_64_V2,
+                "mov rax, rbx; and rax, qword ptr [0x18]; or rax, qword ptr [0x20]",
+            ),
+        ] {
+            let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
+            let mut masm = MacroAssembler::new(&mut code, &work);
+            masm.assembler.cpu_features = Some(cpu_features);
+            masm.replace_high_bits64(RAX, RBX, 0x7_ffff_ffff, 0x7f00_0000_0000);
+            let end = masm.finish().unwrap();
+            assert_eq!(disassembler::x86_64(&code[..end]).join("; "), expected);
+        }
+    }
+
+    #[test]
     fn operations_are_legalized() {
         assert_encodings!(MacroAssembler, disassembler::x86_64, {
             "add rax, rbx" => |m| m.add64(RAX, RBX, RAX);
+            "lea ecx, [rdx+rsi]" => |m| m.add32(RCX, RDX, RSI);
+            "lea rcx, [rsi+r13]" => |m| m.add64(RCX, R13, RSI);
+            "lea rcx, [rsp+rsi]" => |m| m.add64(RCX, RSI, RSP);
             "mov r11, rbx; sub r11, rax; mov rax, r11" => |m| m.sub64(RAX, RBX, RAX);
             "mov ecx, edx; sub ecx, esi" => |m| m.sub32(RCX, RDX, RSI);
             "lea rax, [rbx+8]" => |m| m.add64_imm(RAX, RBX, 8);

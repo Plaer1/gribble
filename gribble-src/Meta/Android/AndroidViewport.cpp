@@ -808,7 +808,7 @@ private:
         if (!body.is_error()) {
             auto navigation = prepare_search_form_navigation(url.release_value(), body.release_value());
             if (!navigation.is_error()) {
-                active_view().load(navigation.release_value());
+                active_view().load(navigation.release_value(), WebView::WebContentPage::BrowserUI {});
                 return;
             }
         }

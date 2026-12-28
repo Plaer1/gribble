@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::partial_relayout::PlannedBoundary;
 use super::*;
 use rayon::prelude::*;
 use std::sync::LazyLock;
@@ -43,13 +44,13 @@ static FORK_SETTINGS: LazyLock<ForkSettings> = LazyLock::new(|| {
 
 /// Whether layout forks its runs however few boxes they hold: where `LIBWEB_VERIFY_LAYOUT_FORKS` asks for it, or where the
 /// document forces parallel layout (see [`LayoutNodeArena::forces_parallel_layout`]).
-fn forces_forks(pass: &LayoutPass<'_>) -> bool {
+pub(super) fn forces_forks(pass: &LayoutPass<'_>) -> bool {
     FORK_SETTINGS.forces_forks || pass.arena().forces_parallel_layout()
 }
 
 const BOXES_COUNTED_PER_JOB: usize = 16;
 const MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD: usize = 64;
-const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize = 128;
+pub(super) const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize = 128;
 
 /// Whether the siblings starting at `first` could supply enough jobs for a fork.
 pub(super) fn may_fork_siblings(pass: &LayoutPass<'_>, first: Node) -> bool {
@@ -58,21 +59,26 @@ pub(super) fn may_fork_siblings(pass: &LayoutPass<'_>, first: Node) -> bool {
         && (!pass.next_sibling(first).is_invalid() || forces_forks(pass))
 }
 
+pub(super) fn can_fork_runs(pass: &LayoutPass<'_>) -> bool {
+    pass.forks_runs()
+        && match FORK_SETTINGS.mode {
+            ForkMode::Sequential => false,
+            ForkMode::ReversedOnCallingThread => true,
+            ForkMode::OnStyleLayoutThreads => {
+                rayon::current_thread_index().is_some() || style_layout_pool(pass).is_some()
+            }
+        }
+}
+
 pub(crate) fn fork_candidates<T: Copy>(
     pass: &LayoutPass<'_>,
     items: impl IntoIterator<Item = T>,
     root_of: impl Fn(T) -> Node,
 ) -> Vec<T> {
-    let settings = &*FORK_SETTINGS;
-    let on_style_layout_thread = rayon::current_thread_index().is_some();
-    if matches!(settings.mode, ForkMode::Sequential)
-        || !pass.forks_runs()
-        || (matches!(settings.mode, ForkMode::OnStyleLayoutThreads)
-            && !on_style_layout_thread
-            && style_layout_pool(pass).is_none())
-    {
+    if !can_fork_runs(pass) {
         return Vec::new();
     }
+    let on_style_layout_thread = rayon::current_thread_index().is_some();
     let arena = pass.arena();
     let candidates: Vec<_> = items
         .into_iter()
@@ -100,7 +106,7 @@ pub(crate) fn fork_candidates<T: Copy>(
     let mut boxes = 0;
     let mut sizeable_jobs = 0;
     for &item in &candidates {
-        let counted = boxes_in_subtree_up_to(arena, root_of(item), limit);
+        let counted = work_in_subtree_up_to(arena, root_of(item), limit);
         boxes += counted;
         sizeable_jobs += usize::from(counted >= BOXES_COUNTED_PER_JOB);
         if boxes >= threshold || (on_style_layout_thread && sizeable_jobs >= 2) {
@@ -108,6 +114,44 @@ pub(crate) fn fork_candidates<T: Copy>(
         }
     }
     Vec::new()
+}
+
+/// Whether the boundaries of a partial relayout have enough to lay out for a fork. Most boxes under a boundary are
+/// often clean, and layout reuses what it knows about them. Passing one by takes a small part of the time of laying one
+/// out.
+pub(super) fn boundaries_have_enough_work_to_fork(pass: &LayoutPass<'_>, boundaries: &[PlannedBoundary]) -> bool {
+    const CLEAN_BOXES_PER_DIRTY_BOX: usize = 16;
+    const ENOUGH_WORK: usize = MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS * CLEAN_BOXES_PER_DIRTY_BOX;
+
+    if !can_fork_runs(pass) {
+        return false;
+    }
+    if forces_forks(pass) {
+        return true;
+    }
+    if boundaries.len() < 2 {
+        return false;
+    }
+    let arena = pass.arena();
+    let mut work = 0;
+    for boundary in boundaries {
+        let root = boundary.root();
+        let mut current = Some(root);
+        while let Some(node) = current {
+            // NB: The ancestors of a dirty box are dirty up to the boundary, so there is none under a clean box.
+            current = if arena.node_needs_layout_update(node) {
+                work += CLEAN_BOXES_PER_DIRTY_BOX;
+                arena.next_node_in_layout_subtree_in_pre_order(root, node)
+            } else {
+                work += 1;
+                arena.next_node_after_layout_subtree_in_pre_order(root, node)
+            };
+            if work >= ENOUGH_WORK {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn lay_out_shapes_ahead(pass: &LayoutPass<'_>, shapes: Vec<formatting_context::ChildRunShape>) {
@@ -132,6 +176,49 @@ pub(super) fn lay_out_speculatively_in_parallel<J: Send, R: Send>(
     lay_out_in_parallel(pass, jobs, root_of, |pass, job| {
         let findings = run_state::HostFindingsSink::default();
         run(pass.noting_host_findings_in(&findings), job)
+    })
+}
+
+/// Only overlap placement with an independent run when the thread doing
+/// the placement is outside the pool. Leave nested forks to the jobs.
+pub(super) fn pool_for_sibling_during_placement(pass: &LayoutPass<'_>) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    if FORK_SETTINGS.mode != ForkMode::OnStyleLayoutThreads || rayon::current_thread_index().is_some() {
+        return None;
+    }
+    style_layout_pool(pass).filter(|pool| pool.current_num_threads() > 1)
+}
+
+/// The walk can write the subtrees of the siblings up to, but excluding,
+/// the independent run. Both sides can read the rows of common ancestors.
+/// Join before even probing the cache of the sibling laid out here.
+pub(super) fn while_laying_out_sibling<R>(
+    pool: &rayon::ThreadPool,
+    pass: LayoutPass<'_>,
+    first: Node,
+    later: formatting_context::ChildRunShape,
+    walk: impl FnOnce() -> R,
+) -> R {
+    let stop = later.node;
+    pool.in_place_scope(|scope| {
+        scope.spawn(move |_| {
+            with_subtree_lease(
+                || SubtreeLease::of(pass.arena(), stop),
+                || {
+                    let findings = run_state::HostFindingsSink::default();
+                    formatting_context::lay_out_shape_for_its_result(
+                        pass.on_this_thread().noting_host_findings_in(&findings),
+                        later,
+                    );
+                },
+            );
+        });
+        with_subtree_lease(
+            || SubtreeLease {
+                label_past_subtree: pass.arena().node_pre_order_label(stop),
+                ..SubtreeLease::of(pass.arena(), first)
+            },
+            walk,
+        )
     })
 }
 
@@ -316,13 +403,22 @@ fn style_layout_pool(pass: &LayoutPass<'_>) -> Option<std::sync::Arc<rayon::Thre
         .with_style_store(crate::css::style::RetainedState::started_style_layout_pool)
 }
 
-fn boxes_in_subtree_up_to(arena: &LayoutNodeArena, root: Node, limit: usize) -> usize {
+/// About how much work laying out the subtree of `root` is, in boxes, counting no further than `limit`. Long text takes
+/// as much time as many boxes.
+pub(super) fn work_in_subtree_up_to(arena: &LayoutNodeArena, root: Node, limit: usize) -> usize {
+    const CODE_UNITS_PER_BOX: usize = 64;
+
     let mut counted = 0;
     let mut current = Some(root);
     while let Some(node) = current {
         counted += 1;
+        if node_facts::kind_is_text(arena.data(node).kind.get())
+            && let Some(content) = arena.text_content(node)
+        {
+            counted += content.text.len() / CODE_UNITS_PER_BOX;
+        }
         if counted >= limit {
-            break;
+            return limit;
         }
         current = arena.next_node_in_layout_subtree_in_pre_order(root, node);
     }
@@ -345,6 +441,14 @@ struct SubtreeLease {
 
 thread_local! {
     static SUBTREE_LEASE_OF_THIS_THREAD: std::cell::Cell<Option<SubtreeLease>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_subtree_lease<R>(lease: impl FnOnce() -> SubtreeLease, run: impl FnOnce() -> R) -> R {
+    if FORK_SETTINGS.verifies_subtree_leases {
+        lease().while_held(run)
+    } else {
+        run()
+    }
 }
 
 impl SubtreeLease {

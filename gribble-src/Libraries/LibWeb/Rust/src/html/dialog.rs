@@ -21,6 +21,7 @@ use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_core::DIALOG_IS_MODAL;
 use crate::dom::element_objects::PayloadClass;
@@ -31,7 +32,6 @@ use crate::dom::hooks;
 use crate::dom::hooks::DialogStep;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::ToggleTaskTracker;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
@@ -58,10 +58,8 @@ use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The raw word of the interned string of the open attribute of dialog elements.
-const OPEN: usize = ak::fly_string_raw!("open");
+const OPEN: BorrowedString<'static> = BorrowedString::constant("open");
 
 /// The state of a dialog element, but for its is modal flag, which is in the class state of its core.
 #[derive(Trace)]
@@ -310,14 +308,12 @@ pub(crate) fn toggle_task_ran(dialog: NodeRef) {
 
 /// Adds an open attribute to `dialog`, whose value is the empty string.
 fn add_open_attribute(main_thread: &mut MainThread<'_>, dialog: NodeRef) {
-    set_an_attribute_value(main_thread, dialog, OPEN, ak::Utf16String::default(), 0, 0);
+    set_an_attribute_value(main_thread, dialog, OPEN, ak::Utf16String::default(), None, None);
 }
 
 /// Removes the open attribute of `dialog`.
 fn remove_open_attribute(main_thread: &mut MainThread<'_>, dialog: NodeRef) {
-    // SAFETY: The interned local name lives for as long as the program does.
-    let open = unsafe { BorrowedString::from_raw(OPEN) };
-    remove_an_attribute_by_name(main_thread, dialog, open);
+    remove_an_attribute_by_name(main_thread, dialog, OPEN);
 }
 
 /// The focused area of the node document of `dialog`, or null for the viewport.
@@ -395,7 +391,7 @@ fn show_a_modal_dialog(
     }
 
     // 3. If subject's node document is not fully active, then throw an "InvalidStateError" DOMException.
-    if !hooks::is_fully_active(main_thread, subject.document()) {
+    if !is_fully_active(subject.document()) {
         return Err(DialogException::DocumentNotFullyActive);
     }
 
@@ -503,7 +499,7 @@ fn request_to_close_the_dialog(
     }
 
     // 2. If subject is not connected or subject's node document is not fully active, then return.
-    if !subject.is_connected() || !hooks::is_fully_active(main_thread, subject.document()) {
+    if !subject.is_connected() || !is_fully_active(subject.document()) {
         return;
     }
 
@@ -565,7 +561,7 @@ pub(crate) fn closed_by(main_thread: &MainThread<'_>, this: NodeRef) -> ak::Utf1
 pub(crate) fn set_closed_by(main_thread: &mut MainThread<'_>, this: NodeRef, value: ak::Utf16String) {
     // NB: closedBy is [ReflectSetter], whose setter steps set the closedby content attribute to the given value.
     let local_name = ak::fly_string!("closedby");
-    set_an_attribute_value(main_thread, this, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(main_thread, this, BorrowedString::of(&local_name), value, None, None);
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#close-the-dialog
@@ -640,7 +636,7 @@ pub(crate) fn close_the_dialog(
                 main_thread,
                 Some(element),
                 None,
-                FocusTrigger::Other,
+                FocusTrigger::Script,
                 ScrollIntoViewOnFocus::No,
                 RequestedFocusVisibility::Unspecified,
             );
@@ -849,7 +845,7 @@ fn light_dismiss_open_dialogs(
 
     // 1. Assert: event's isTrusted attribute is true.
     // 2. Let document be event's target's node document.
-    // NB: C++ asserts that the event is trusted, and passes its target, which the event does not have yet.
+    // NB: Only the pointer events of the user agent get here, with their target, which they do not have yet.
     let document = target.document();
 
     // 3. If document's open dialogs list is empty, then return.
@@ -911,7 +907,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     // The dialog HTML element insertion steps, given insertedNode, are:
 
     // 1. If insertedNode's node document is not fully active, then return.
-    if !hooks::is_fully_active(main_thread, inserted_node.document()) {
+    if !is_fully_active(inserted_node.document()) {
         return;
     }
 
@@ -981,7 +977,7 @@ pub(crate) fn attribute_change_steps(
     }
 
     // 4. If element's node document is not fully active, then return.
-    if !hooks::is_fully_active(main_thread, element.document()) {
+    if !is_fully_active(element.document()) {
         return;
     }
 
@@ -1024,25 +1020,18 @@ pub(crate) fn close_watcher_is_enabled(main_thread: &MainThread<'_>, dialog: Nod
 /// Runs light dismiss activities for a trusted pointer event of `event_type` whose target is `target`, and whose
 /// clientX and clientY are `client_x` and `client_y`.
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#run-light-dismiss-activities
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_light_dismiss_activities(
-    target: &NodeCell,
+pub(super) fn run_light_dismiss_activities(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
     event_type: LightDismissEventType,
     client_x: f64,
     client_y: f64,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, target) = unsafe { main_thread_and_node(target) };
-
     // To run light dismiss activities, given a PointerEvent event:
 
     // 1. Run light dismiss open popovers with event.
-    popover::light_dismiss_open_popovers(&mut main_thread, target, event_type);
+    popover::light_dismiss_open_popovers(main_thread, target, event_type);
 
     // 2. Run light dismiss open dialogs with event.
-    light_dismiss_open_dialogs(&mut main_thread, target, event_type, client_x, client_y);
+    light_dismiss_open_dialogs(main_thread, target, event_type, client_x, client_y);
 }

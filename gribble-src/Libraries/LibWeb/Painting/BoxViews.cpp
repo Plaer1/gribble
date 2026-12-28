@@ -11,7 +11,7 @@
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Window.h>
@@ -45,14 +45,6 @@ Compositing::RustFFI::NodeSlotId viewport_row_slot(Layout::BegunRead const& read
     return Layout::Node::slot_id(document.unsafe_layout_node(read));
 }
 
-static Optional<Layout::RustFFI::PaintableData> committed_row(Layout::Node const& node)
-{
-    Layout::RustFFI::PaintableData row;
-    if (!Layout::RustFFI::render_state_paintable_row(node.document_host(), committed_row_slot(node), &row))
-        return {};
-    return row;
-}
-
 bool has_committed_box(Layout::Node const& node)
 {
     return Layout::RustFFI::render_state_has_paintable_row(node.document_host(), committed_row_slot(node));
@@ -72,13 +64,6 @@ CSSPixelRect absolute_rect(Layout::Node const& node)
 {
     CSSPixelRect rect;
     Layout::RustFFI::layout_script_paintable_absolute_rect(node.document_host(), committed_row_slot(node), &rect);
-    return rect;
-}
-
-CSSPixelRect absolute_padding_box_rect(Layout::Node const& node)
-{
-    CSSPixelRect rect;
-    Layout::RustFFI::layout_script_paintable_absolute_padding_box_rect(node.document_host(), committed_row_slot(node), &rect);
     return rect;
 }
 
@@ -144,19 +129,9 @@ bool is_visible(Layout::Node const& node)
     return layout_node_is_visible(as<Layout::NodeWithStyle>(node));
 }
 
-bool visible_for_hit_testing(Layout::Node const& node)
-{
-    if (!has_committed_box(node))
-        return false;
-    if (auto dom_node = node.dom_node(); dom_node && dom_node->is_inert())
-        return false;
-    return as<Layout::NodeWithStyle>(node).pointer_events() != CSS::PointerEvents::None;
-}
-
 bool has_stacking_context(Layout::Node const& node)
 {
-    auto row = committed_row(node);
-    return row.has_value() && row->establishes_stacking_context;
+    return Layout::RustFFI::render_state_row_has_stacking_context(node.document_host(), committed_row_slot(node));
 }
 
 CSS::Display display(Layout::Node const& node)
@@ -171,46 +146,12 @@ bool is_navigable_container_viewport_paintable(Layout::Node const& node)
     return has_committed_box(node) && node.kind() == Layout::RustFFI::NodeKind::NavigableContainerViewport;
 }
 
-static bool is_inline_paintable(Layout::Node const& node)
-{
-    return has_committed_box(node) && Layout::RustFFI::layout_row_is_fragmented_inline(node.document_host(), Layout::Node::slot_id(&node));
-}
-
-static Compositing::ContextRef accumulated_visual_context(Layout::Node const& node)
-{
-    auto row = committed_row(node);
-    return row.has_value() ? row->accumulated_visual_context : Compositing::ContextRef {};
-}
-
 Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const& node)
 {
     Layout::RustFFI::SvgGeometry geometry;
     if (!Layout::RustFFI::render_state_svg_geometry(node.document_host(), committed_row_slot(node), &geometry))
         return {};
     return geometry;
-}
-
-CSS::RustStyleValueHandle used_value_for_grid_template(Layout::Node const& node, CSS::PropertyID property)
-{
-    VERIFY(property == CSS::PropertyID::GridTemplateColumns || property == CSS::PropertyID::GridTemplateRows);
-    auto* value = Layout::RustFFI::render_state_paintable_used_grid_tracks(node.document_host(), committed_row_slot(node), property == CSS::PropertyID::GridTemplateColumns);
-    if (!value)
-        return {};
-    return CSS::RustStyleValueHandle { static_cast<CSS::StyleValueFFI::StyleValueData const*>(value) };
-}
-
-static CSSPixelPoint mouse_event_origin(Layout::Node const& node)
-{
-    auto row = committed_row(node);
-    if (!row.has_value())
-        return {};
-    if (is_inline_paintable(node)) {
-        Layout::RustFFI::FfiOptionalCssPixelPoint result;
-        Layout::RustFFI::render_state_inline_paintable_first_piece_position(node.document_host(), committed_row_slot(node), &result);
-        if (result.has_value)
-            return { result.x, result.y };
-    }
-    return absolute_padding_box_rect(node).location();
 }
 
 static Optional<Layout::RustFFI::FfiCaretPosition> layout_caret_position(Layout::BegunRead const& read, DOM::Node const& node, size_t offset, TextAffinity affinity)
@@ -257,7 +198,7 @@ Layout::RustFFI::FfiCaretPaint resolve_document_caret_paint(Layout::BegunRead co
     // The caret paints only while the cursor node is editable (or a mutable text control has focus), and the recorder
     // paints it only while the window has focus.
     bool cursor_is_editable = false;
-    if (auto const* text_control = as_if<HTML::FormAssociatedTextControlElement>(document.focused_area().ptr()); text_control && text_control->text_control_to_html_element().is_mutable())
+    if (auto const* text_control = as_if<HTML::FormAssociatedTextControlElement>(document.focused_area().ptr()); text_control && HTML::is_mutable(*text_control))
         cursor_is_editable = true;
     else
         cursor_is_editable = cursor_position->node()->is_editable_or_editing_host();
@@ -298,16 +239,13 @@ Layout::RustFFI::FfiViewportMapping viewport_mapping(DOM::Document const& docume
     return mapping;
 }
 
-// NB: Making a viewport mapping brings the document's visual context tree up to date, which can compact it and move a
-//     box's visual context to other nodes. The functions below read a box's visual context only once they have the
-//     mapping.
 CSSPixelRect rect_to_viewport(Layout::Node const& node, CSSPixelRect const& rect, Layout::RustFFI::ViewportSpace space)
 {
     if (!has_committed_box(node))
         return {};
     auto mapping = viewport_mapping(node.document());
     CSSPixelRect result;
-    Layout::RustFFI::viewport_mapping_rect_in_space_to_viewport(mapping, accumulated_visual_context(node).spatial, rect, space, &result);
+    Layout::RustFFI::render_state_rect_to_viewport(node.document_host(), committed_row_slot(node), mapping, rect, space, &result);
     return result;
 }
 
@@ -319,23 +257,15 @@ CSSPixelRect visible_rect_in_containing_blocks(Layout::Node const& node, CSSPixe
     return visible;
 }
 
-CSSPixelPoint point_to_local(Layout::Node const& node, CSSPixelPoint point, Layout::RustFFI::ViewportSpace space)
+CSSPixelPoint point_to_page(Layout::Node const& node, CSSPixelPoint point, Layout::RustFFI::ViewportSpace space)
 {
     if (!has_committed_box(node))
         return {};
     auto mapping = viewport_mapping(node.document());
-    CSSPixelPoint local;
-    if (!Layout::RustFFI::viewport_mapping_point_to_local(mapping, accumulated_visual_context(node), point, space, &local))
+    CSSPixelPoint page_point;
+    if (!Layout::RustFFI::render_state_point_to_page(node.document_host(), committed_row_slot(node), mapping, point, space, &page_point))
         return point;
-    return local;
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
-CSSPixelPoint mouse_event_offset(Layout::Node const& node, CSSPixelPoint viewport_position)
-{
-    // The position where the event occurred, ignoring the transforms that apply to the element and its ancestors,
-    // relative to the origin of the padding edge of the target node.
-    return point_to_local(node, viewport_position, Layout::RustFFI::ViewportSpace::LayoutViewport) - mouse_event_origin(node);
+    return page_point;
 }
 
 Optional<String> grid_layout_json(Layout::Node const& node, UniqueNodeID container_node_id)
@@ -363,23 +293,6 @@ DOM::NodeIdentity node_identity_of(Layout::RustFFI::FfiNodeIdentity identity)
     if (identity.is_document)
         return DOM::NodeIdentity::of_document();
     return DOM::NodeIdentity::of_style_node(CSS::StyleNodeID { identity.style_node });
-}
-
-void push_highlight_pseudo_styles(DOM::Element const& element)
-{
-    auto* arena = const_cast<DOM::Document&>(element.document()).layout_node_arena_if_created();
-    if (!arena)
-        return;
-    Layout::RustFFI::render_state_sync_highlight_pseudo_styles(arena->host(), element.style_node_id().value(), element.style_record_identity(CSS::PseudoElement::Selection).value(), element.style_record_identity(CSS::PseudoElement::SearchText).value(), element.style_record_identity(CSS::PseudoElement::SearchTextCurrent).value(), element.style_record_identity(CSS::PseudoElement::SpellingError).value());
-    Vector<u32, 4> names;
-    Vector<u64, 4> style_records;
-    if (auto const* styles = element.custom_highlight_styles()) {
-        for (auto const& [name, style] : *styles) {
-            names.append(name.value());
-            style_records.append(style.record().value());
-        }
-    }
-    Layout::RustFFI::render_state_sync_custom_highlight_pseudo_styles(arena->host(), element.style_node_id().value(), names.span(), style_records.span());
 }
 
 class BoxViewRepaintAccess {

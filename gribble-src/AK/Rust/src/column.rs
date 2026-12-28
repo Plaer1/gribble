@@ -17,7 +17,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
-use crate::region::Region;
+use crate::region::{Kind, Region};
 
 /// A column is at its limit, and has no room for what was to be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl<T: Copy> Column<T> {
             .checked_mul(size_of::<T>())
             .expect("the limit of a column fits in the address space");
         Self {
-            region: Region::new(size, name),
+            region: Region::new(size, Kind::Job, name),
             len: 0,
             capacity: 0,
             limit,
@@ -91,6 +91,26 @@ impl<T: Copy> Column<T> {
         //         `values` is not part of the column, which is borrowed mutably.
         unsafe { core::ptr::copy_nonoverlapping(values.as_ptr(), self.first().add(self.len), values.len()) };
         self.len += values.len();
+        Ok(())
+    }
+
+    /// Adds the elements that `values` gives, if the count it tells does not take the column past its limit. Adds none
+    /// of them otherwise. The room is taken once, so this is cheaper than adding them one at a time.
+    pub fn try_extend(&mut self, values: impl ExactSizeIterator<Item = T>) -> Result<(), ColumnFull> {
+        let count = values.len();
+        if count > self.capacity - self.len {
+            self.grow(count)?;
+        }
+        let first = self.first();
+        let mut len = self.len;
+        // NB: An iterator may be wrong about its count, so that is all this takes from it.
+        for value in values.take(count) {
+            // SAFETY: `capacity` is at least the old length plus `count`, so the element is in the memory of the
+            //         region, which is aligned for it.
+            unsafe { first.add(len).write(value) };
+            len += 1;
+        }
+        self.len = len;
         Ok(())
     }
 
@@ -233,6 +253,33 @@ mod tests {
     }
 
     #[test]
+    fn extends_from_iterators() {
+        struct WrongCount(core::ops::Range<u16>, usize);
+        impl Iterator for WrongCount {
+            type Item = u16;
+            fn next(&mut self) -> Option<u16> {
+                self.0.next()
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.1, Some(self.1))
+            }
+        }
+        impl ExactSizeIterator for WrongCount {}
+
+        let mut column = Column::<u16>::new(50_000, c"test");
+        assert_eq!(column.try_extend(0..3), Ok(()));
+        assert_eq!(column.try_extend(0..0), Ok(()));
+        assert_eq!(column.try_extend(3..49_990), Ok(()));
+        assert!(column.iter().copied().eq(0..49_990));
+        assert_eq!(column.try_extend(0..11), Err(ColumnFull));
+        assert_eq!(column.len(), 49_990);
+
+        assert_eq!(column.try_extend(WrongCount(0..9, 2)), Ok(()));
+        assert_eq!(column.try_extend(WrongCount(5..6, 4)), Ok(()));
+        assert_eq!(column[49_990..], [0, 1, 5]);
+    }
+
+    #[test]
     fn a_cleared_column_keeps_its_memory_and_a_trimmed_one_gives_it_back() {
         let mut column = Column::<u64>::new(1 << 20, c"test");
         column.extend_from_slice(&vec![1; 100_000]);
@@ -305,7 +352,7 @@ mod tests {
     fn a_column_with_a_smaller_reservation_refuses_growth_without_taking_memory() {
         let mut column = Column::<[u8; 3]>::new(1 << 20, c"test");
         assert_eq!(column.limit(), 1 << 20);
-        column.region = Region::new(256 * 1024, c"test");
+        column.region = Region::new(256 * 1024, Kind::Job, c"test");
         column.push([1; 3]);
         let memory = column.memory();
         let room = column.region.reserved() / 3;

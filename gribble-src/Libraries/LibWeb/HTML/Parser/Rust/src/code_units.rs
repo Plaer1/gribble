@@ -56,21 +56,6 @@ impl From<Utf16View<'_>> for RustFfiHtmlUtf16View {
     }
 }
 
-#[cfg(test)]
-impl RustFfiHtmlUtf16View {
-    /// What a test's stand-in for the host was handed, as text.
-    pub(crate) fn to_test_string(self) -> String {
-        let code_units = if self.length == 0 {
-            Vec::new()
-        } else if !self.latin1.is_null() {
-            Utf16View::Latin1(unsafe { ak::slice_from_raw_parts(self.latin1, self.length) }).to_utf16()
-        } else {
-            unsafe { ak::slice_from_raw_parts(self.utf16, self.length) }.to_vec()
-        };
-        String::from_utf16(&code_units).unwrap()
-    }
-}
-
 /// Whether any code unit is something other than the ASCII whitespace the tree builder ignores for "frameset-ok".
 pub fn contains_non_whitespace(view: Utf16View<'_>) -> bool {
     match view {
@@ -251,7 +236,6 @@ impl CodeUnits {
         }
     }
 
-    /// Appends a code point. A surrogate is replaced with U+FFFD REPLACEMENT CHARACTER.
     #[inline(always)]
     pub fn push_code_point(&mut self, code_point: u32) {
         if let Self::Latin1(code_units) = self
@@ -270,15 +254,7 @@ impl CodeUnits {
         let Self::Utf16(code_units) = self else {
             unreachable!();
         };
-        match code_point {
-            0xD800..=0xDFFF => code_units.push(0xFFFD),
-            0..=0xFFFF => code_units.push(code_point as u16),
-            _ => {
-                let offset = code_point - 0x10000;
-                code_units.push(0xD800 | (offset >> 10) as u16);
-                code_units.push(0xDC00 | (offset & 0x3FF) as u16);
-            }
-        }
+        ak::unicode_utils::code_point_to_utf16(code_point, |unit| code_units.push(unit));
     }
 }
 
@@ -354,12 +330,11 @@ mod tests {
         assert!(matches!(string, CodeUnits::Latin1(_)));
         string.push_code_point(0x2014);
         string.push_code_point(0x1f600);
-        string.push_code_point(0xd83d);
         string.push_ascii_str("ok");
         string.push_slice(Utf16View::Latin1(b"\xe9"));
         string.push_slice(Utf16View::Utf16(&code_units("\u{2014}")));
         assert!(matches!(string, CodeUnits::Utf16(_)));
-        assert_eq!(string, "a\u{e9}\u{2014}\u{1f600}\u{fffd}ok\u{e9}\u{2014}");
+        assert_eq!(string, "a\u{e9}\u{2014}\u{1f600}ok\u{e9}\u{2014}");
         string.clear();
         string.push_slice(Utf16View::Latin1(b"a"));
         assert!(matches!(string, CodeUnits::Latin1(_)));

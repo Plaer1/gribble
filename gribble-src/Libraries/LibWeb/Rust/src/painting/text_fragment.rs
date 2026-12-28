@@ -12,6 +12,7 @@ use crate::layout::node_facts;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_data::FragmentRecord;
 use crate::painting::paintable_geometry;
+use crate::painting::space::{PagePoint, PageRect};
 
 pub(crate) fn containing_block_paintable_of_node(
     layout_arena: &impl PaintRead,
@@ -32,16 +33,15 @@ pub(crate) fn containing_block_paintable(
     containing_block_paintable_of_node(layout_arena, fragment.layout_node)
 }
 
-pub(crate) fn absolute_rect(layout_arena: &impl PaintRead, fragment: &FragmentRecord) -> CssPixelRect {
-    let rect = rect_in_containing_block(fragment);
-    match containing_block_paintable(layout_arena, fragment) {
-        Some(block) => rect.translated_by(paintable_geometry::absolute_line_root_position(
-            layout_arena,
-            block,
-            fragment.line_index as usize,
-        )),
-        None => rect,
-    }
+/// Where the box whose line boxes hold the fragment places the fragment's line on the page.
+fn page_line_root_position(layout_arena: &impl PaintRead, fragment: &FragmentRecord) -> PagePoint {
+    containing_block_paintable(layout_arena, fragment).map_or_else(PagePoint::default, |block| {
+        paintable_geometry::page_line_root_position(layout_arena, block, fragment.line_index as usize)
+    })
+}
+
+pub(crate) fn page_rect(layout_arena: &impl PaintRead, fragment: &FragmentRecord) -> PageRect {
+    page_line_root_position(layout_arena, fragment).place(rect_in_containing_block(fragment))
 }
 
 /// The fragment's rect relative to its containing block, which is the box whose line boxes hold it.
@@ -56,25 +56,17 @@ pub(crate) fn rect_in_containing_block(fragment: &FragmentRecord) -> CssPixelRec
     }
 }
 
-pub(crate) fn absolute_line_box_rect(
+pub(crate) fn page_line_box_rect(
     layout_arena: &impl PaintRead,
     owner: NodeSlotId,
     fragment: &FragmentRecord,
-) -> CssPixelRect {
+) -> PageRect {
     let side = layout_arena.committed_side_data(owner);
     let lines = &side.lines();
     let Some(line) = lines.get(fragment.line_index as usize) else {
-        return CssPixelRect::default();
+        return PageRect::default();
     };
-    let mut rect = CssPixelRect::from(line.rect);
-    if let Some(block) = containing_block_paintable(layout_arena, fragment) {
-        rect = rect.translated_by(paintable_geometry::absolute_line_root_position(
-            layout_arena,
-            block,
-            fragment.line_index as usize,
-        ));
-    }
-    rect
+    page_line_root_position(layout_arena, fragment).place(line.rect.into())
 }
 
 pub(crate) fn is_horizontal(fragment: &FragmentRecord) -> bool {
@@ -107,7 +99,7 @@ pub(crate) fn range_rect(
     selection_state: u8,
     start_offset_in_code_units: usize,
     end_offset_in_code_units: usize,
-) -> CssPixelRect {
+) -> PageRect {
     match compute_selection_offsets(
         layout_arena,
         fragment,
@@ -118,16 +110,13 @@ pub(crate) fn range_rect(
         Some(offsets) => {
             // CSSOM geometry measures rendered text. Selection painting can extend into trimmed whitespace.
             let length = fragment.length_in_code_units();
-            rect_for_selection_offsets(
-                layout_arena,
-                fragment,
-                SelectionOffsets {
-                    start: offsets.start.min(length),
-                    end: offsets.end.min(length),
-                },
-            )
+            let offsets = SelectionOffsets {
+                start: offsets.start.min(length),
+                end: offsets.end.min(length),
+            };
+            page_rect(layout_arena, fragment).map(|rect| text_rect_for_offsets(fragment, rect, offsets))
         }
-        None => CssPixelRect::default(),
+        None => PageRect::default(),
     }
 }
 
@@ -200,6 +189,24 @@ pub(crate) fn for_each_fragment_of_nodes(
     }
 }
 
+pub(crate) fn for_each_unelided_fragment_of_nodes(
+    layout_arena: &impl PaintRead,
+    node_slots: &[NodeSlotId],
+    mut callback: impl FnMut(NodeSlotId, &FragmentRecord) -> bool,
+) {
+    for &node in node_slots {
+        let Some(block) = containing_block_paintable_of_node(layout_arena, node) else {
+            continue;
+        };
+        let side_data = layout_arena.committed_side_data(block);
+        if let Some(content) = &side_data.inline_content
+            && !content.for_each_unelided_fragment_of(node, |fragment| callback(block, fragment))
+        {
+            return;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaretMatch {
     None,
@@ -251,7 +258,7 @@ pub(crate) fn selection_offsets_for_dom_range(
 }
 
 /// Calls `callback` with each DOM offset (in UTF-16 code units) that the horizontal `fragment` renders, from its first
-/// offset through the one past its last, along with the document-absolute x coordinate of the caret in front of that
+/// offset through the one past its last, along with the x coordinate on the page of the caret in front of that
 /// offset's character (or, for the last one, where the fragment's text ends), read from the fragment's shaped glyphs.
 pub(crate) fn for_each_dom_offset_x(
     layout_arena: &impl PaintRead,
@@ -268,7 +275,7 @@ pub(crate) fn for_each_dom_offset_x(
         return;
     };
     let length = fragment.length_in_code_units();
-    let x = absolute_rect(layout_arena, fragment).x.to_float();
+    let x = page_rect(layout_arena, fragment).on_page().x.to_float();
     run.with_cluster_geometry(|geometry| {
         rendered_text.for_each_rendered_text_offset_of_dom_offsets(
             fragment.dom_start_offset_in_node(),
@@ -290,23 +297,43 @@ pub(crate) fn rect_for_selection_offsets(
     layout_arena: &impl PaintRead,
     fragment: &FragmentRecord,
     offsets: SelectionOffsets,
-) -> CssPixelRect {
-    rect_for_selection_offsets_of_fragment_at(fragment, absolute_rect(layout_arena, fragment), offsets)
+) -> PageRect {
+    page_rect(layout_arena, fragment).map(|rect| rect_for_selection_offsets_of_fragment_at(fragment, rect, offsets))
 }
 
+/// The rect to highlight for a selection of the fragment at `rect`. That's the text's rect, grown to cover the glyphs of
+/// a fallback font that is taller than the text's own font.
 fn rect_for_selection_offsets_of_fragment_at(
     fragment: &FragmentRecord,
     rect: CssPixelRect,
     offsets: SelectionOffsets,
 ) -> CssPixelRect {
-    rect_for_selection_offsets_in_geometry(fragment, rect, offsets, || {
+    let mut rect = text_rect_for_offsets(fragment, rect, offsets);
+    if let Some(run) = &fragment.glyph_run {
+        let horizontal = is_horizontal(fragment);
+        let zero = CssPixels::from_raw(0);
+        let overflow_top = (run.ascent - fragment.baseline).max(zero);
+        let overflow_bottom = (run.descent - secondary_size(rect, horizontal) + fragment.baseline).max(zero);
+        if horizontal {
+            rect.inflate(overflow_top, zero, overflow_bottom, zero);
+        } else {
+            rect.inflate(zero, overflow_bottom, zero, overflow_top);
+        }
+    }
+    rect
+}
+
+/// The rect of the text of the fragment at `rect` between `offsets`. All the text of a line that has the same style has
+/// the same block position and size here, whichever font its glyphs come from.
+fn text_rect_for_offsets(fragment: &FragmentRecord, rect: CssPixelRect, offsets: SelectionOffsets) -> CssPixelRect {
+    text_rect_for_offsets_in_geometry(fragment, rect, offsets, || {
         fragment.glyph_run.as_ref().map(|run| run.cluster_geometry())
     })
 }
 
-/// Like `rect_for_selection_offsets()`, for the fragment at `rect`, with `geometry` giving the geometry of its glyph run
-/// when the offsets need it.
-pub(crate) fn rect_for_selection_offsets_in_geometry<'geometry>(
+/// Like `text_rect_for_offsets()`, with `geometry` giving the geometry of the fragment's glyph run when the offsets need
+/// it.
+pub(crate) fn text_rect_for_offsets_in_geometry<'geometry>(
     fragment: &FragmentRecord,
     mut rect: CssPixelRect,
     offsets: SelectionOffsets,
@@ -367,17 +394,6 @@ pub(crate) fn rect_for_selection_offsets_in_geometry<'geometry>(
     } else {
         rect.y += pixel_offset;
         rect.height = pixel_width;
-    }
-
-    if let Some(run) = &fragment.glyph_run {
-        let zero = CssPixels::from_raw(0);
-        let overflow_top = (run.ascent - fragment.baseline).max(zero);
-        let overflow_bottom = (run.descent - secondary_size(rect, horizontal) + fragment.baseline).max(zero);
-        if horizontal {
-            rect.inflate(overflow_top, zero, overflow_bottom, zero);
-        } else {
-            rect.inflate(zero, overflow_bottom, zero, overflow_top);
-        }
     }
     rect
 }
@@ -447,7 +463,7 @@ pub(crate) fn rects_for_selection_offsets(
     layout_arena: &impl PaintRead,
     fragment: &FragmentRecord,
     offsets: SelectionOffsets,
-) -> Vec<CssPixelRect> {
+) -> Vec<PageRect> {
     let rect = rect_for_selection_offsets(layout_arena, fragment, offsets);
     let length = fragment.length_in_code_units();
     // OPTIMIZATION: The whole text of a fragment is drawn in one piece, which takes no geometry of its glyph run.
@@ -462,11 +478,11 @@ pub(crate) fn rects_for_selection_offsets(
         return vec![rect];
     }
     let horizontal = is_horizontal(fragment);
-    let origin = absolute_rect(layout_arena, fragment);
+    let origin = page_rect(layout_arena, fragment).on_page();
     extents
         .into_iter()
         .map(|(start, end)| {
-            let mut piece = rect;
+            let mut piece = rect.on_page();
             let offset = CssPixels::nearest_value_for_f32(start);
             let size = CssPixels::nearest_value_for_f32(end - start);
             if horizontal {
@@ -479,7 +495,7 @@ pub(crate) fn rects_for_selection_offsets(
                 piece.y = origin.y + offset;
                 piece.height = size;
             }
-            piece
+            PageRect::new(piece)
         })
         .collect()
 }
@@ -513,7 +529,7 @@ pub(crate) fn physical_edge_offset(
 pub(crate) fn index_in_node_for_point(
     layout_arena: &impl PaintRead,
     fragment: &FragmentRecord,
-    position: crate::css::css_pixels::CssPixelPoint,
+    position: PagePoint,
 ) -> usize {
     if !layout_arena
         .node_kind_if_live(fragment.layout_node)
@@ -529,7 +545,8 @@ pub(crate) fn index_in_node_for_point(
             crate::layout::RenderedTextBoundary::End,
         );
     }
-    let rect = absolute_rect(layout_arena, fragment);
+    let position = position.on_page();
+    let rect = page_rect(layout_arena, fragment).on_page();
     let x = if is_horizontal(fragment) {
         (position.x - rect.x).to_float()
     } else if runs_upwards(fragment) {

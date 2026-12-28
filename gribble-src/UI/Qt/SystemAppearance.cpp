@@ -23,6 +23,7 @@
 #include <QWidget>
 
 #if defined(AK_OS_LINUX)
+#    include <LibFileSystem/FileSystem.h>
 #    include <UI/Qt/StringUtils.h>
 
 #    include <QDBusArgument>
@@ -30,7 +31,13 @@
 #    include <QDBusMessage>
 #    include <QDBusPendingCallWatcher>
 #    include <QDBusPendingReply>
+#    include <QDBusReply>
 #    include <QDBusVariant>
+#    include <QDeadlineTimer>
+#    include <QDir>
+#    include <QIcon>
+#    include <QSemaphore>
+#    include <QSharedPointer>
 #    include <QThreadPool>
 #endif
 
@@ -121,14 +128,16 @@ static void notify_widgets_of_palette_change()
 
 SystemAppearance::SystemAppearance()
 {
+#if defined(AK_OS_LINUX)
+    read_cursor_settings(FileSystem::exists("/.flatpak-info"sv), QGuiApplication::platformName());
+#endif
     m_prefers_dark = query_system_prefers_dark();
 
     QObject::connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
         update();
         // While the interface theme is Light or Dark, our windows keep their appearance whatever Qt reports.
         if (m_interface_theme == WebView::ThemePreference::System) {
-            // NB: The chrome takes its appearance from Qt's color scheme, but Qt can deliver the new palette before it
-            //     reports the new color scheme, so the chrome restyles again now.
+            // NB: Qt can deliver the palette before it reports the color scheme, so the chrome restyles again here.
             notify_widgets_of_palette_change();
             emit interface_appearance_changed();
         }
@@ -238,6 +247,71 @@ static constexpr auto ENABLE_ANIMATIONS_KEY = "enable-animations";
 static constexpr auto KDE_GLOBALS_NAMESPACE = "org.kde.kdeglobals.KDE";
 static constexpr auto ANIMATION_DURATION_FACTOR_KEY = "AnimationDurationFactor";
 static constexpr auto FONT_NAME_KEY = "font-name";
+static constexpr auto ICON_THEME_KEY = "icon-theme";
+static constexpr auto MAX_CURSOR_SIZE = 128;
+
+static QVariant portal_setting_value(QDBusVariant const& reply, bool use_deprecated_read)
+{
+    // Portals before version 2 have only Settings.Read, which wraps the value in one more variant.
+    auto value = reply.variant();
+    if (use_deprecated_read && value.typeId() == qMetaTypeId<QDBusVariant>())
+        return value.value<QDBusVariant>().variant();
+    return value;
+}
+
+void SystemAppearance::read_cursor_settings(bool is_flatpak, QString const& platform)
+{
+    if (!is_flatpak || !platform.startsWith("wayland"))
+        return;
+    auto desktops = qgetenv("XDG_CURRENT_DESKTOP").split(':');
+    if (!desktops.contains("GNOME") || desktops.contains("KDE"))
+        return;
+
+    auto needs_theme = !qEnvironmentVariableIsSet("XCURSOR_THEME");
+    auto needs_size = !qEnvironmentVariableIsSet("XCURSOR_SIZE");
+    if (!needs_theme && !needs_size)
+        return;
+
+    struct CursorSettings {
+        QVariant theme;
+        QVariant size;
+        QSemaphore ready;
+    };
+    auto settings = QSharedPointer<CursorSettings>::create();
+    QDeadlineTimer deadline(500);
+    QThreadPool::globalInstance()->start([settings, needs_theme, needs_size, deadline] {
+        auto bus = QDBusConnection::sessionBus();
+        auto read = [&](QString const& key) -> QVariant {
+            for (bool legacy : { false, true }) {
+                if (deadline.hasExpired())
+                    break;
+                auto message = QDBusMessage::createMethodCall(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, SETTINGS_INTERFACE, legacy ? "Read" : "ReadOne");
+                message << QString(GNOME_INTERFACE_NAMESPACE) << key;
+                QDBusReply<QDBusVariant> reply = bus.call(message, QDBus::Block, deadline.remainingTime());
+                if (reply.isValid())
+                    return portal_setting_value(reply.value(), legacy);
+                if (reply.error().type() != QDBusError::UnknownMethod)
+                    break;
+            }
+            return {};
+        };
+        if (needs_theme)
+            settings->theme = read("cursor-theme");
+        settings->ready.release();
+        if (needs_size)
+            settings->size = read("cursor-size");
+        settings->ready.release();
+    });
+
+    if (!settings->ready.tryAcquire(1, deadline))
+        return;
+    if (settings->theme.typeId() == QMetaType::QString && !settings->theme.toString().isEmpty())
+        qputenv("XCURSOR_THEME", settings->theme.toString().toUtf8());
+    if (!settings->ready.tryAcquire(1, deadline))
+        return;
+    if (settings->size.typeId() == QMetaType::Int && settings->size.toInt() > 0)
+        qputenv("XCURSOR_SIZE", QByteArray::number(qMin(settings->size.toInt(), MAX_CURSOR_SIZE)));
+}
 
 // NB: Only Qt's GTK platform theme reads GNOME's interface font, and where Qt cannot load it, such as with the Qt
 //     we bundle, Qt falls back to a font of its own. The font then comes from the portal, which serves GNOME's settings
@@ -352,6 +426,28 @@ static bool apply_desktop_font(QVariant const& value)
     return true;
 }
 
+// Like the font, only Qt's GTK platform theme reads GNOME's icon theme. Without it, Qt assumes Adwaita on GNOME, and has
+// no icon theme but the fallback on most other desktops.
+static bool s_qt_has_desktop_icon_theme { true };
+
+static bool apply_desktop_icon_theme(QVariant const& value)
+{
+    if (s_qt_has_desktop_icon_theme || value.typeId() != QMetaType::QString)
+        return false;
+    auto name = value.toString();
+    if (name.isEmpty() || name == QIcon::themeName())
+        return false;
+
+    // The setting can name a theme that is not installed, or that a sandbox hides from us.
+    for (auto const& path : QIcon::themeSearchPaths()) {
+        if (QDir(path).exists(name + "/index.theme")) {
+            QIcon::setThemeName(name);
+            return true;
+        }
+    }
+    return false;
+}
+
 // The motion settings the portal reports: its own reduced-motion setting, and where a portal has none, GNOME's switch
 // for animations and KDE's animation speed, where 0 is "Instant". Either of those turned all the way down asks for less
 // motion.
@@ -422,6 +518,10 @@ void SystemAppearance::apply_portal_setting(QString const& namespace_, QString c
     } else if (namespace_ == GNOME_INTERFACE_NAMESPACE && key == FONT_NAME_KEY) {
         if (apply_desktop_font(value))
             emit interface_font_changed();
+    } else if (namespace_ == GNOME_INTERFACE_NAMESPACE && key == ICON_THEME_KEY) {
+        // The chrome recreates its icons when the palette changes.
+        if (apply_desktop_icon_theme(value))
+            notify_widgets_of_palette_change();
     } else if ((namespace_ == APPEARANCE_NAMESPACE && key == REDUCED_MOTION_KEY) || (namespace_ == GNOME_INTERFACE_NAMESPACE && key == ENABLE_ANIMATIONS_KEY) || (namespace_ == KDE_GLOBALS_NAMESPACE && key == ANIMATION_DURATION_FACTOR_KEY)) {
         auto prefers_reduced_motion = SystemAppearance::prefers_reduced_motion();
         if (key == REDUCED_MOTION_KEY) {
@@ -469,11 +569,7 @@ void SystemAppearance::read_portal_setting(QString const& namespace_, QString co
             return;
         }
 
-        // Portals before version 2 have only Settings.Read, which wraps the value in one more variant.
-        auto value = reply.value().variant();
-        if (use_deprecated_read && value.typeId() == qMetaTypeId<QDBusVariant>())
-            value = value.value<QDBusVariant>().variant();
-        apply_portal_setting(namespace_, key, value);
+        apply_portal_setting(namespace_, key, portal_setting_value(reply.value(), use_deprecated_read));
     });
 }
 
@@ -489,6 +585,12 @@ void SystemAppearance::observe_platform_changes()
     auto font = QApplication::font();
     s_qt_has_desktop_font = is_kde || font.family() != QLatin1StringView(QT_FALLBACK_FONT_FAMILY) || font.pointSizeF() != QT_FALLBACK_FONT_POINT_SIZE;
 
+    // Only Qt's own GNOME platform theme, which assumes Adwaita, has "gnome" as its fallback. An Adwaita with another
+    // fallback was chosen on the desktop, and a theme in the environment variable was chosen by the user.
+    auto icon_theme = QIcon::themeName();
+    auto qt_assumes_icon_theme = icon_theme.isEmpty() || icon_theme == "hicolor" || (icon_theme == "Adwaita" && QIcon::fallbackThemeName() == "gnome");
+    s_qt_has_desktop_icon_theme = is_kde || !qEnvironmentVariableIsEmpty("QT_QPA_SYSTEM_ICON_THEME") || !qt_assumes_icon_theme;
+
     // Both opening the session bus and looking up the signal sender's owner can wait for the bus daemon.
     QThreadPool::globalInstance()->start([this] {
         auto bus = QDBusConnection::sessionBus();
@@ -502,6 +604,8 @@ void SystemAppearance::observe_platform_changes()
             read_portal_setting(GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY);
             if (!s_qt_has_desktop_font)
                 read_portal_setting(GNOME_INTERFACE_NAMESPACE, FONT_NAME_KEY);
+            if (!s_qt_has_desktop_icon_theme)
+                read_portal_setting(GNOME_INTERFACE_NAMESPACE, ICON_THEME_KEY);
             read_portal_setting(KDE_GLOBALS_NAMESPACE, ANIMATION_DURATION_FACTOR_KEY);
 
             // KDE's portal doesn't report changes to the animation speed, so read it again on activation.

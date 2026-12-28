@@ -101,8 +101,9 @@ pub struct BlockDescriptor {
     /// A large cell can release its blocks before a collection. Where its first block is in either the young
     /// or pending sweep list, if on one. A large cell can never be on both lists.
     pub large_list_index: u32,
-    /// The external memory of the marked cells of this block, for types with barriers for changes to it.
-    pub cached_external_bytes: UnsafeCell<usize>,
+    /// Whether a collection moved cells into the block that had been hashed, so that the side table of the heap may have
+    /// entries for cells of the block, see identity_hash(). Stays set until the block goes away.
+    pub received_hashed_cells: bool,
 }
 
 /// The kinds of block, see BlockDescriptor::kind. A block of cells of one size, or no block at all.
@@ -140,15 +141,25 @@ impl BlockDescriptor {
         unsafe { AtomicU64::from_ptr(self.marked[word].get()) }
     }
 
-    /// The markers update the total as they visit the cells of the block.
+    /// The external memory of the marked cells that start on each card of the block, for types with barriers for changes
+    /// to it. The markers update the totals as they visit the cells. A large cell starts on the first card of its head.
+    /// This descriptor must be the one in the table.
     #[inline]
-    pub(crate) fn external_bytes(&self) -> &AtomicUsize {
-        // SAFETY: As for mark_word(), the field is only accessed atomically while shared.
-        unsafe { AtomicUsize::from_ptr(self.cached_external_bytes.get()) }
+    pub(crate) fn external_bytes(&self) -> &[AtomicUsize; CARDS_PER_BLOCK] {
+        let table = TABLE.get().expect("the table of block descriptors exists");
+        let index = (core::ptr::from_ref(self).addr() - table.descriptors.addr().get()) / size_of::<BlockDescriptor>();
+        debug_assert!(index < table.count);
+        // SAFETY: The totals of the block were committed with its descriptor, and are only ever accessed atomically.
+        unsafe { table.external_bytes.add(index).as_ref() }
     }
 
     pub(crate) fn clear_marks(&self) {
-        self.external_bytes().store(0, Ordering::Relaxed);
+        // NB: The totals of other blocks are never read. Do not touch their memory.
+        if self.cache_external_memory_size {
+            for bytes in self.external_bytes() {
+                bytes.store(0, Ordering::Relaxed);
+            }
+        }
         for word in 0..CELL_BITMAP_WORDS {
             self.mark_word(word).store(0, Ordering::Relaxed);
         }
@@ -229,6 +240,8 @@ pub const MAX_CELLS_PER_BLOCK: usize = CELL_BITMAP_WORDS * 64;
 struct Table {
     descriptors: NonNull<BlockDescriptor>,
     cards: NonNull<u8>,
+    /// See BlockDescriptor::external_bytes().
+    external_bytes: NonNull<[AtomicUsize; CARDS_PER_BLOCK]>,
     count: usize,
 }
 
@@ -288,6 +301,24 @@ pub unsafe fn set_evacuation_of_block(heap_region_base: usize, address: usize, e
     }
 }
 
+/// Notes that a collection moved a cell that had been hashed to `address`, see BlockDescriptor::received_hashed_cells.
+///
+/// NB: This writes through a pointer from the table, like set_evacuation_of_block().
+///
+/// # Safety
+///
+/// As for descriptor_for(), and the calling thread must own the heap of the block.
+pub unsafe fn note_hashed_cell_moved_to(heap_region_base: usize, address: usize) {
+    // SAFETY: The caller passes an address in a block, whose descriptor is in the table, and only the thread that owns
+    //         the heap accesses the field.
+    unsafe {
+        let descriptor = descriptor_table()
+            .add((address - heap_region_base) / BLOCK_SIZE)
+            .as_ptr();
+        (*descriptor).received_hashed_cells = true;
+    }
+}
+
 /// The heap of a block, read without borrowing its descriptor. The thread of another heap may be filling in the other
 /// fields of the descriptor of a block that it takes, which a reference to the descriptor would assume do not change.
 ///
@@ -333,9 +364,12 @@ pub extern "C" fn rust_gc_block_descriptor_table(region_size: usize) -> *mut Blo
             let descriptors = os::reserve_zeroed(count * size_of::<BlockDescriptor>())
                 .expect("reserve the table of block descriptors");
             let cards = os::reserve_zeroed(count * CARDS_PER_BLOCK).expect("reserve the card table");
+            let external_bytes = os::reserve_zeroed(count * size_of::<[AtomicUsize; CARDS_PER_BLOCK]>())
+                .expect("reserve the table of external memory totals");
             Table {
                 descriptors: descriptors.cast(),
                 cards,
+                external_bytes: external_bytes.cast(),
                 count,
             }
         })
@@ -357,5 +391,9 @@ pub fn commit_descriptors(first_index: usize, count: usize) {
             count * size_of::<BlockDescriptor>(),
         );
         os::commit_reserved_zeroed(table.cards.add(first_index * CARDS_PER_BLOCK), count * CARDS_PER_BLOCK);
+        os::commit_reserved_zeroed(
+            table.external_bytes.add(first_index).cast(),
+            count * size_of::<[AtomicUsize; CARDS_PER_BLOCK]>(),
+        );
     }
 }

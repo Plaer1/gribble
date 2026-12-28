@@ -22,6 +22,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::layout::is_in_skipped_contents;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::client_rects;
@@ -57,8 +58,7 @@ struct Observer {
 
 impl Observer {
     fn of(view: &ObserverView<'_>, main_thread: &MainThread<'_>) -> Self {
-        // SAFETY: The caller keeps the root and the document alive for the call.
-        let node = |cell: &NodeCell| unsafe { NodeRef::from_cell(cell, main_thread) };
+        let node = |cell: &NodeCell| NodeRef::from_cell(cell, main_thread);
         Self {
             root: view.root.map(node),
             document: view.document.map(node),
@@ -444,7 +444,14 @@ impl ObserverGeometry {
         //         not intersecting like other engines instead of reading its geometry.
         let target_host = host_of(&main_thread, target);
         let target_layout_node = if target_facts.layout_is_up_to_date {
-            target_host.and_then(|host| layout_node(&main_thread, host, target).map(|slot| (host, slot)))
+            // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+            // From the perspective of an IntersectionObserver, elements in skipped contents are never intersecting the
+            // intersection root.
+            target_host.and_then(|host| {
+                layout_node(&main_thread, host, target)
+                    .filter(|&slot| !is_in_skipped_contents(host, host.begun_read_of_script_call(forced_read()), slot))
+                    .map(|slot| (host, slot))
+            })
         } else {
             None
         };
@@ -581,8 +588,7 @@ impl IntersectionObserverCollector<'_, '_, '_> {
         if !self.is_collecting_observer {
             return;
         }
-        // SAFETY: The bindings hand a live element, which the list keeps alive from here on.
-        self.nodes.push(unsafe { NodeRef::from_cell(target, self.main_thread) });
+        self.nodes.push(NodeRef::from_cell(target, self.main_thread));
         self.observers.last_mut().expect("an observer was pushed").target_count += 1;
     }
 }

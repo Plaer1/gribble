@@ -10,8 +10,10 @@
 //! place, for as long as it borrows a field, and swaps the strings of the fields it writes, see their replace().
 
 use ak::Utf16StringUnits;
+use ak::character_types::is_ascii_space;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
+use core::sync::atomic::Ordering;
 
 super::trace::fields_without_cells!(FlyStringField, OptionalFlyStringField, OptionalStringField, StringField);
 
@@ -23,7 +25,7 @@ pub struct FlyStringField(UnsafeCell<usize>);
 impl FlyStringField {
     /// A field that holds `value`, whose reference passes to it.
     #[inline(always)]
-    pub(super) fn from_owned(value: ak::Utf16FlyString) -> Self {
+    pub(crate) fn from_owned(value: ak::Utf16FlyString) -> Self {
         Self(UnsafeCell::new(value.into_raw()))
     }
 
@@ -61,7 +63,7 @@ impl FlyStringField {
     ///
     /// The field must hold a live AK::Utf16FlyString, which nothing reads after this.
     #[inline(always)]
-    pub(super) unsafe fn take(&self) -> ak::Utf16FlyString {
+    pub(crate) unsafe fn take(&self) -> ak::Utf16FlyString {
         // SAFETY: Guaranteed by the caller.
         unsafe { ak::Utf16FlyString::from_raw_owned(*self.0.get()) }
     }
@@ -206,7 +208,10 @@ impl StringField {
     #[inline(always)]
     pub(crate) unsafe fn replace(&self, value: ak::Utf16String) -> ak::Utf16String {
         // SAFETY: Guaranteed by the caller: the field holds a reference to a live string, which passes to the caller,
-        //         and takes over the reference of `value`.
+        //         and takes over the reference of `value`. A cell that holds the field is live, and is dirtied as the
+        //         memory it holds outside the heap changes.
+        unsafe { libgc_api::member::remember(self) };
+        // SAFETY: As above.
         unsafe { ak::Utf16String::from_raw_owned(core::ptr::replace(self.0.get(), value.into_raw())) }
     }
 }
@@ -294,6 +299,12 @@ impl<'a> BorrowedString<'a> {
         Self(raw, PhantomData)
     }
 
+    /// The interned string `string`, a constant: a short string, or a static string.
+    pub const fn constant(string: &str) -> BorrowedString<'static> {
+        let raw = ak::utf16_constant_fly_string_raw(string).expect("the string is a constant fly string");
+        BorrowedString(raw, PhantomData)
+    }
+
     /// The string `string` lends for as long as it is borrowed.
     #[inline(always)]
     pub fn of(string: &'a impl RawString) -> Self {
@@ -301,7 +312,7 @@ impl<'a> BorrowedString<'a> {
     }
 
     #[inline(always)]
-    pub fn raw(self) -> usize {
+    pub const fn raw(self) -> usize {
         self.0
     }
 
@@ -353,6 +364,23 @@ pub unsafe fn raw_strings_equal(a: usize, b: usize) -> bool {
     }
     // SAFETY: Both words name live strings, see the safety section.
     unsafe { units_equal(ak::utf16_string_units(&a), ak::utf16_string_units(&b)) }
+}
+
+/// The code units of the view C++ passes for `latin1`, `utf16` and `length`: `length` Latin-1 code units at `latin1`
+/// where it is not null, and UTF-16 code units at `utf16` otherwise.
+///
+/// # Safety
+///
+/// The code units must be live for the lifetime the caller picks.
+#[inline(always)]
+pub(crate) unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize) -> Utf16StringUnits<'a> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        match latin1.is_null() {
+            false => Utf16StringUnits::Latin1(ak::slice_from_raw_parts(latin1, length)),
+            true => Utf16StringUnits::Utf16(ak::slice_from_raw_parts(utf16, length)),
+        }
+    }
 }
 
 /// Whether two strings have the same code units, however AK stores them.
@@ -435,6 +463,21 @@ pub fn units_contain_ascii(string: Utf16StringUnits<'_>, ascii: u8) -> bool {
     }
 }
 
+/// Whether every code unit of `string` is ASCII whitespace as AK has it, which includes U+000B.
+pub(crate) fn units_are_ascii_whitespace(string: Utf16StringUnits<'_>) -> bool {
+    match string {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+            units.iter().all(|&unit| is_ascii_space(unit))
+        }
+        Utf16StringUnits::Utf16(units) => units.iter().all(|&unit| is_ascii_space(unit)),
+    }
+}
+
+/// Whether the last code unit of `string` is ASCII whitespace as AK has it, which includes U+000B.
+pub(crate) fn units_end_in_ascii_whitespace(string: Utf16StringUnits<'_>) -> bool {
+    !string.is_empty() && is_ascii_space(string.code_unit_at(string.len() - 1))
+}
+
 /// The raw word of the string kept in place whose raw word is `raw`, in ASCII lowercase.
 #[inline(always)]
 pub fn ascii_lowercase_short_raw(raw: usize) -> usize {
@@ -456,42 +499,70 @@ pub fn ascii_lowercase_short_raw(raw: usize) -> usize {
 ///
 /// `raw` must be the raw word of a live string, which lives for the call.
 pub unsafe fn string_hash(raw: usize) -> u32 {
-    if raw != 0 && !is_unique_raw(raw) {
-        // SAFETY: The string is live, see the safety section, and its storage starts with its header.
-        let header = unsafe { &*core::ptr::with_exposed_provenance::<ak::Utf16StringDataHeader>(raw) };
-        let hash = header.hash.load(core::sync::atomic::Ordering::Relaxed);
-        if hash != 0 {
-            return hash;
-        }
-    }
     // SAFETY: The string is live, see the safety section.
-    units_hash(&unsafe { ak::utf16_string_units(&raw) })
+    let work_out_hash = || units_hash(&unsafe { ak::utf16_string_units(&raw) });
+    if raw == 0 || is_unique_raw(raw) {
+        return work_out_hash();
+    }
+    // SAFETY: The string is live, see the safety section, and its storage starts with its header.
+    let header = unsafe { &*core::ptr::with_exposed_provenance::<ak::Utf16StringDataHeader>(raw) };
+    let mut hash = header.hash.load(Ordering::Relaxed);
+    if hash == 0 {
+        hash = work_out_hash();
+        // NB: Every thread that works out the hash of the string stores the same one. AK reads it once the flag is set.
+        header.hash.store(hash, Ordering::Relaxed);
+        header.flags.fetch_or(ak::HAS_HASH, Ordering::Release);
+    }
+    hash
 }
 
 /// The hash AK gives a string with the code units `units`, as AK::Utf16View::hash() works it out.
 pub fn units_hash(units: &Utf16StringUnits<'_>) -> u32 {
-    #[inline(always)]
-    fn step(hash: u32, unit: u32) -> u32 {
-        let hash = hash.wrapping_add(unit);
-        let hash = hash.wrapping_add(hash << 10);
-        hash ^ (hash >> 6)
-    }
     // OPTIMIZATION: Each storage is hashed in a loop of its own, rather than through an iterator chained over both.
-    let (length, mut hash) = match *units {
+    let (length, hash) = match *units {
         Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => (
             units.len(),
-            units.iter().fold(0, |hash, &unit| step(hash, u32::from(unit))),
+            units
+                .iter()
+                .fold(0, |hash, &unit| units_hash_step(hash, u32::from(unit))),
         ),
         Utf16StringUnits::Utf16(units) => (
             units.len(),
-            units.iter().fold(0, |hash, &unit| step(hash, u32::from(unit))),
+            units
+                .iter()
+                .fold(0, |hash, &unit| units_hash_step(hash, u32::from(unit))),
         ),
     };
     if length == 0 {
         return 0;
     }
-    hash = hash.wrapping_add(hash << 3);
-    hash ^= hash >> 11;
+    finish_units_hash(hash)
+}
+
+/// The hash units_hash() works out for the characters of `literal`, for constants.
+pub const fn ascii_literal_hash(literal: &str) -> u32 {
+    assert!(literal.is_ascii() && !literal.is_empty());
+    let bytes = literal.as_bytes();
+    let mut hash = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash = units_hash_step(hash, bytes[index] as u32);
+        index += 1;
+    }
+    finish_units_hash(hash)
+}
+
+#[inline(always)]
+const fn units_hash_step(hash: u32, unit: u32) -> u32 {
+    let hash = hash.wrapping_add(unit);
+    let hash = hash.wrapping_add(hash << 10);
+    hash ^ (hash >> 6)
+}
+
+#[inline(always)]
+const fn finish_units_hash(hash: u32) -> u32 {
+    let hash = hash.wrapping_add(hash << 3);
+    let hash = hash ^ (hash >> 11);
     hash.wrapping_add(hash << 15)
 }
 

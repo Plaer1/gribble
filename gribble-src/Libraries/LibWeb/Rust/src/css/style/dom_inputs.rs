@@ -109,8 +109,7 @@ pub(crate) fn link_nodes_in_dom_order(host: &DocumentHost, main_thread: &MainThr
 }
 
 /// Writes the departure of the element `element` from the tree, as a tree delta to standing in no tree from where its
-/// core places it, assigned to the slot whose identity is `assigned_slot`, or zero. Where `previous_siblings_departed`,
-/// its previous siblings have left before it, as below the root of a departing subtree.
+/// core places it, assigned to the slot whose identity is `assigned_slot`, or zero.
 pub(super) fn stage_element_departure(
     host: &DocumentHost,
     element: Element<'_>,
@@ -517,6 +516,9 @@ pub unsafe extern "C" fn style_engine_stage_element_attribute_change(
     namespace: usize,
     value: Option<&StringField>,
 ) -> bool {
+    if host_atoms::attribute_remains_withheld(host, local_name, namespace) {
+        return false;
+    }
     // SAFETY: Guaranteed by the caller.
     let name = unsafe { host_atoms::intern_attribute_name(host, local_name, namespace) };
     // OPTIMIZATION: Nothing of the engine reads this name, so the element's row need not hear of the change. The name

@@ -20,34 +20,34 @@ use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 #[cfg(feature = "jit")]
 use crate::runtime::abstract_operations::cached_species_getter_is_builtin;
-use crate::runtime::abstract_operations::{call_function_object, checked_js_string_length_sum, species_constructor};
-use crate::runtime::array::Array;
+use crate::runtime::abstract_operations::{checked_js_string_length_sum, species_constructor};
+use crate::runtime::array::{Array, sort_items_with_comparator};
 use crate::runtime::array_buffer::{ArrayBuffer, ElementType, Order, clone_array_buffer, numeric_to_raw_bytes};
 use crate::runtime::array_iterator::ArrayIterator;
-use crate::runtime::array_prototype::array_merge_sort;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::{AkDouble, ErrorType};
 use crate::runtime::function_object::FunctionObject;
+use crate::runtime::intrinsics::parse_builtin_file;
 use crate::runtime::native_function::raw_native;
+use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, ShouldThrowExceptions,
     define_object_class,
 };
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
 use crate::runtime::realm::Realm;
 #[cfg(feature = "jit")]
 use crate::runtime::typed_array::typed_array_constructor_kind;
 use crate::runtime::typed_array::{
-    ContentType, Kind, TypedArrayBase, canonical_index_from_double, compare_typed_array_elements,
-    initialize_typed_array_from_array_buffer, is_typed_array_out_of_bounds, is_valid_integer_index,
-    make_typed_array_with_buffer_witness_record, typed_array_byte_length, typed_array_create,
-    typed_array_create_same_type, typed_array_from, typed_array_get_element, typed_array_length, typed_array_of_object,
-    typed_array_set_element, validate_typed_array,
+    ContentType, Kind, TypedArrayBase, canonical_index_from_double, initialize_typed_array_from_array_buffer,
+    is_typed_array_out_of_bounds, is_valid_integer_index, make_typed_array_with_buffer_witness_record,
+    typed_array_byte_length, typed_array_create, typed_array_create_same_type, typed_array_from, typed_array_length,
+    typed_array_of_object, typed_array_set_element, validate_typed_array,
 };
 use crate::runtime::value::{is_strictly_equal, same_value, same_value_zero};
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
@@ -77,7 +77,7 @@ fn sort_typed_array(
     source: &TypedArrayBase,
     target: &TypedArrayBase,
     length: usize,
-    compare: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
+    comparefn: Option<Gc<FunctionObject>>,
 ) -> ThrowCompletionOr<()> {
     // All integer indices below length are own elements. Reading them cannot run script or
     // shrink the buffer. Keep the snapshot rooted while the comparator runs.
@@ -87,7 +87,24 @@ fn sort_typed_array(
     for index in 0..length {
         items.push(source.get_value_from_buffer(vm, offset + index * stride, Order::Unordered));
     }
-    array_merge_sort(vm, compare, &items)?;
+    // NB: This is the order of CompareTypedArrayElements ( x, y, comparefn ),
+    //     https://tc39.es/ecma262/#sec-comparetypedarrayelements
+    let items = if let Some(comparefn) = comparefn {
+        sort_items_with_comparator(vm, items, comparefn)?
+    } else if source.content_type() == ContentType::Number {
+        // OPTIMIZATION: Without comparefn, CompareTypedArrayElements orders numbers like total_cmp() does: -0 comes
+        //               before +0, and NaN, which only ever is the positive one here, comes last. Numbers that compare
+        //               equal are the same, so the sort need not be stable.
+        items
+            .values_mut()
+            .sort_unstable_by(|x, y| x.as_f64().total_cmp(&y.as_f64()));
+        items
+    } else {
+        items
+            .values_mut()
+            .sort_by(|x, y| x.as_bigint().big_integer().cmp(y.as_bigint().big_integer()));
+        items
+    };
 
     // The comparator may have detached or resized the buffer. Stores outside the new view
     // have no effect. All the values came from this kind of typed array, so conversion cannot
@@ -103,40 +120,14 @@ fn sort_typed_array(
     Ok(())
 }
 
-fn callback_from_args(vm: &Vm, prototype_name: &str) -> ThrowCompletionOr<Gc<FunctionObject>> {
-    if vm.argument_count() < 1 {
-        return vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::TypedArrayPrototypeOneArg,
-            &[&prototype_name],
-        );
-    }
-    let callback = vm.argument(0);
-    if !callback.is_function() {
-        return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAFunction, &[&callback]);
-    }
-    Ok(callback.as_function())
-}
-
 fn index_value(index: usize) -> Value {
     Value::from_f64(index as f64)
-}
-
-// OPTIMIZATION: Avoid converting a loop index to a property key and back. As in
-//               CanonicalNumericIndexString, numbers beyond u32::MAX are numeric but not indices.
-fn element_index(index: usize) -> CanonicalIndex {
-    match u32::try_from(index) {
-        Ok(index) => CanonicalIndex::new(CanonicalIndexType::Index, index),
-        Err(_) => CanonicalIndex::new(CanonicalIndexType::Numeric, 0),
-    }
 }
 
 // 23.2.4.1 TypedArraySpeciesCreate ( exemplar, argumentList ), https://tc39.es/ecma262/#typedarray-species-create
 //
 // OPTIMIZATION: When the resolved species constructor is the default intrinsic (the common case), `default_construct`
-// is invoked to build the result directly, bypassing the user-observable Construct(...) call. This avoids the
-// throwaway ArrayBuffer that the public TypedArray constructor allocates in its `is_object()` branch before
-// overwriting it via InitializeTypedArrayFromArrayBuffer/TypedArray/etc.
+// is invoked to build the result directly, bypassing the user-observable Construct(...) call.
 fn typed_array_species_create(
     vm: &Vm,
     exemplar: &TypedArrayBase,
@@ -153,7 +144,7 @@ fn typed_array_species_create(
 
     let result = if constructor == default_constructor {
         // OPTIMIZATION: Same outcome as `Construct(defaultConstructor, argumentList)` would produce, but without the
-        //               throwaway buffer or the constructor invocation overhead.
+        //               constructor invocation overhead.
         default_construct()?
     } else {
         // 3. Let result be ? TypedArrayCreate(constructor, argumentList).
@@ -172,85 +163,6 @@ fn typed_array_species_create(
 
     // 6. Return result.
     Ok(result)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    Ascending,
-    Descending,
-}
-
-struct FoundValue {
-    index: Option<usize>, // [[Index]]
-    value: Value,         // [[Value]]
-}
-
-impl FoundValue {
-    fn index_to_value(&self) -> Value {
-        match self.index {
-            None => Value::from_i32(-1),
-            Some(index) => index_value(index),
-        }
-    }
-}
-
-// 23.1.3.12.1 FindViaPredicate ( O, len, direction, predicate, thisArg ), https://tc39.es/ecma262/#sec-findviapredicate
-fn find_via_predicate(
-    vm: &Vm,
-    typed_array: Gc<TypedArrayBase>,
-    length: usize,
-    direction: Direction,
-    this_arg: Value,
-    prototype_name: &str,
-) -> ThrowCompletionOr<FoundValue> {
-    // 1. If IsCallable(predicate) is false, throw a TypeError exception.
-    let predicate = callback_from_args(vm, prototype_name)?;
-
-    let mut ascending_indices;
-    let mut descending_indices;
-
-    // 2. If direction is ascending, then
-    let indices: &mut dyn Iterator<Item = usize> = if direction == Direction::Ascending {
-        // a. Let indices be a List of the integers in the interval from 0 (inclusive) to len (exclusive), in ascending order.
-        ascending_indices = 0..length;
-        &mut ascending_indices
-    }
-    // 3. Else,
-    else {
-        // a. Let indices be a List of the integers in the interval from 0 (inclusive) to len (exclusive), in descending order.
-        descending_indices = (0..length).rev();
-        &mut descending_indices
-    };
-
-    // 4. For each integer k of indices, do
-    for k in indices {
-        // a. Let Pk be ! ToString(𝔽(k)).
-        let index = element_index(k);
-
-        // b. NOTE: If O is a TypedArray, the following invocation of Get will return a normal completion.
-
-        // c. Let kValue be ? Get(O, Pk).
-        let value = typed_array_get_element(vm, &typed_array, index);
-
-        // d. Let testResult be ? Call(predicate, thisArg, « kValue, 𝔽(k), O »).
-        let test_result = call_function_object(
-            vm,
-            predicate,
-            this_arg,
-            &[value, index_value(k), Value::from_object(typed_array)],
-        )?;
-
-        // e. If ToBoolean(testResult) is true, return the Record { [[Index]]: 𝔽(k), [[Value]]: kValue }.
-        if test_result.to_boolean() {
-            return Ok(FoundValue { index: Some(k), value });
-        }
-    }
-
-    // 5. Return the Record { [[Index]]: -1𝔽, [[Value]]: undefined }.
-    Ok(FoundValue {
-        index: None,
-        value: Value::UNDEFINED,
-    })
 }
 
 /// The index that a relative index (an integer or an infinity) counts to in a list of `length` elements, as the steps of
@@ -295,7 +207,7 @@ pub(crate) fn fill_typed_array(
         if k < final_ {
             let element_type = typed_array.kind().element_type();
             let size = element_type.size();
-            let bits = u64::from_le_bytes(numeric_to_raw_bytes(vm, element_type, value, true));
+            let bits = numeric_to_raw_bytes(vm, element_type, value, true);
             buffer.fill_elements(typed_array.byte_offset() + k * size, size, bits, final_ - k);
         }
         return true;
@@ -1025,6 +937,31 @@ pub(crate) fn typed_array_byte_offset_value(typed_array: &TypedArrayBase) -> Val
     index_value(offset)
 }
 
+/// The methods that call back into JavaScript, all of length 1. Written in JavaScript, their callbacks are ordinary calls
+/// from bytecode.
+const JAVASCRIPT_FUNCTIONS: &str = include_str!("../../../Runtime/JavaScriptImplementations/TypedArrayPrototype.js");
+
+/// ValidateTypedArray ( obj, seq-cst ), for builtin files. Its result is the TypedArrayLength of the record.
+pub(crate) fn validate_typed_array_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let typed_array = typed_array_from(vm, vm.argument(0))?;
+    let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
+    Ok(index_value(typed_array_length(&typed_array_record)))
+}
+
+/// TypedArraySpeciesCreate ( exemplar, « 𝔽(length) » ), for builtin files.
+pub(crate) fn typed_array_species_create_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let exemplar = typed_array_from(vm, vm.argument(0))?;
+    let length = vm.argument(1);
+    let realm = vm.current_realm().expect("a builtin runs in a realm");
+    let result = typed_array_species_create(
+        vm,
+        &exemplar,
+        || exemplar.create_default(vm, realm, length.as_f64() as usize),
+        &[length],
+    )?;
+    Ok(Value::from_object(result))
+}
+
 impl TypedArrayPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<TypedArrayPrototype> {
         realm.create_prototype_object(vm, |_| TypedArrayPrototype {
@@ -1057,30 +994,15 @@ impl TypedArrayPrototype {
         define_function(&names.at, raw_native!(TypedArrayPrototype::at), 1);
         define_function(&names.copyWithin, raw_native!(TypedArrayPrototype::copy_within), 2);
         define_function(&names.entries, ENTRIES_FUNCTION, 0);
-        define_function(&names.every, raw_native!(TypedArrayPrototype::every), 1);
         define_function(&names.fill, FILL_FUNCTION, 1);
-        define_function(&names.filter, raw_native!(TypedArrayPrototype::filter), 1);
-        define_function(&names.find, raw_native!(TypedArrayPrototype::find), 1);
-        define_function(&names.findIndex, raw_native!(TypedArrayPrototype::find_index), 1);
-        define_function(&names.findLast, raw_native!(TypedArrayPrototype::find_last), 1);
-        define_function(
-            &names.findLastIndex,
-            raw_native!(TypedArrayPrototype::find_last_index),
-            1,
-        );
-        define_function(&names.forEach, raw_native!(TypedArrayPrototype::for_each), 1);
         define_function(&names.includes, raw_native!(TypedArrayPrototype::includes), 1);
         define_function(&names.indexOf, raw_native!(TypedArrayPrototype::index_of), 1);
         define_function(&names.join, raw_native!(TypedArrayPrototype::join), 1);
         define_function(&names.keys, KEYS_FUNCTION, 0);
         define_function(&names.lastIndexOf, raw_native!(TypedArrayPrototype::last_index_of), 1);
-        define_function(&names.map, raw_native!(TypedArrayPrototype::map), 1);
-        define_function(&names.reduce, raw_native!(TypedArrayPrototype::reduce), 1);
-        define_function(&names.reduceRight, raw_native!(TypedArrayPrototype::reduce_right), 1);
         define_function(&names.reverse, raw_native!(TypedArrayPrototype::reverse), 0);
         define_function(&names.set, SET_FUNCTION, 1);
         define_function(&names.slice, raw_native!(TypedArrayPrototype::slice), 2);
-        define_function(&names.some, raw_native!(TypedArrayPrototype::some), 1);
         define_function(&names.sort, raw_native!(TypedArrayPrototype::sort), 1);
         define_function(&names.subarray, SUBARRAY_FUNCTION, 2);
         define_function(
@@ -1092,6 +1014,11 @@ impl TypedArrayPrototype {
         define_function(&names.toSorted, raw_native!(TypedArrayPrototype::to_sorted), 1);
         define_function(&names.with, raw_native!(TypedArrayPrototype::with), 2);
         define_function(&names.values, VALUES_FUNCTION, 0);
+        for &shared_data in parse_builtin_file(vm, JAVASCRIPT_FUNCTIONS).values().iter() {
+            let name = PropertyKey::from_fly_string(shared_data.name(), StringMayBeNumber::No);
+            let function = NativeJavaScriptBackedFunction::create(vm, realm, shared_data, &name, 1);
+            object.define_native_javascript_backed_function(vm, &name, function, 1, attr);
+        }
 
         define_accessor(
             &PropertyKey::from(vm.well_known_symbols().to_string_tag),
@@ -1379,52 +1306,6 @@ impl TypedArrayPrototype {
         )))
     }
 
-    // 23.2.3.8 %TypedArray%.prototype.every ( callbackfn [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.every
-    fn every(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record) as usize;
-
-        // 4. If IsCallable(callbackfn) is false, throw a TypeError exception.
-        let callback_function = callback_from_args(vm, "every")?;
-
-        // 5. Let k be 0.
-        // 6. Repeat, while k < len,
-        for k in 0..length {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Let kValue be ! Get(O, Pk).
-            let value = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Let testResult be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
-            let test_result = call_function_object(
-                vm,
-                callback_function,
-                this_arg,
-                &[value, index_value(k), Value::from_object(typed_array)],
-            )?
-            .to_boolean();
-
-            // d. If testResult is false, return false.
-            if !test_result {
-                return Ok(Value::FALSE);
-            }
-
-            // e. Set k to k + 1.
-        }
-
-        // 7. Return true.
-        Ok(Value::TRUE)
-    }
-
     // 23.2.3.9 %TypedArray%.prototype.fill ( value [ , start [ , end ] ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.fill
     fn fill(vm: &Vm) -> ThrowCompletionOr<Value> {
         let mut value = vm.argument(0);
@@ -1475,208 +1356,6 @@ impl TypedArrayPrototype {
 
         // 19. Return O.
         Ok(Value::from_object(typed_array))
-    }
-
-    // 23.2.3.10 %TypedArray%.prototype.filter ( callbackfn [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.filter
-    fn filter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record) as usize;
-
-        // 4. If IsCallable(callbackfn) is false, throw a TypeError exception.
-        let callback_function = callback_from_args(vm, "filter")?;
-
-        // 5. Let kept be a new empty List.
-        let kept = MarkedVec::new(vm);
-
-        // 6. Let captured be 0.
-        let mut captured = 0usize;
-
-        // 7. Let k be 0.
-        // 8. Repeat, while k < len,
-        for k in 0..length {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Let kValue be ! Get(O, Pk).
-            let value = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Let selected be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
-            let selected = call_function_object(
-                vm,
-                callback_function,
-                this_arg,
-                &[value, index_value(k), Value::from_object(typed_array)],
-            )?
-            .to_boolean();
-
-            // d. If selected is true, then
-            if selected {
-                // i. Append kValue to kept.
-                kept.push(value);
-
-                // ii. Set captured to captured + 1.
-                captured += 1;
-            }
-
-            // e. Set k to k + 1.
-        }
-
-        // 9. Let A be ? TypedArraySpeciesCreate(O, « 𝔽(captured) »).
-        let realm = vm.current_realm().expect("a builtin runs in a realm");
-        let filter_array = typed_array_species_create(
-            vm,
-            &typed_array,
-            || typed_array.create_default(vm, realm, captured),
-            &[index_value(captured)],
-        )?;
-
-        // 10. Let n be 0.
-        // 11. For each element e of kept, do
-        for index in 0..kept.len() {
-            // a. Perform ! Set(A, ! ToString(𝔽(n)), e, true).
-            let value = kept.get(index).expect("the index is in bounds");
-            typed_array_set_element(vm, &filter_array, element_index(index), value)?;
-
-            // b. Set n to n + 1.
-        }
-
-        // 12. Return A.
-        Ok(Value::from_object(filter_array))
-    }
-
-    // 23.2.3.11 %TypedArray%.prototype.find ( predicate [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.find
-    fn find(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. Let findRec be ? FindViaPredicate(O, len, ascending, predicate, thisArg).
-        let find_record = find_via_predicate(vm, typed_array, length, Direction::Ascending, this_arg, "find")?;
-
-        // 5. Return findRec.[[Value]].
-        Ok(find_record.value)
-    }
-
-    // 23.2.3.12 %TypedArray%.prototype.findIndex ( predicate [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.findindex
-    fn find_index(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. Let findRec be ? FindViaPredicate(O, len, ascending, predicate, thisArg).
-        let find_record = find_via_predicate(vm, typed_array, length, Direction::Ascending, this_arg, "findIndex")?;
-
-        // 5. Return findRec.[[Index]].
-        Ok(find_record.index_to_value())
-    }
-
-    // 23.2.3.13 %TypedArray%.prototype.findLast ( predicate [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.findlast
-    fn find_last(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. Let findRec be ? FindViaPredicate(O, len, descending, predicate, thisArg).
-        let find_record = find_via_predicate(vm, typed_array, length, Direction::Descending, this_arg, "findLast")?;
-
-        // 5. Return findRec.[[Value]].
-        Ok(find_record.value)
-    }
-
-    // 23.2.3.14 %TypedArray%.prototype.findLastIndex ( predicate [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.findlastindex
-    fn find_last_index(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. Let findRec be ? FindViaPredicate(O, len, descending, predicate, thisArg).
-        let find_record = find_via_predicate(
-            vm,
-            typed_array,
-            length,
-            Direction::Descending,
-            this_arg,
-            "findLastIndex",
-        )?;
-
-        // 5. Return findRec.[[Index]].
-        Ok(find_record.index_to_value())
-    }
-
-    // 23.2.3.15 %TypedArray%.prototype.forEach ( callbackfn [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.foreach
-    fn for_each(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record) as usize;
-
-        // 4. If IsCallable(callbackfn) is false, throw a TypeError exception.
-        let callback_function = callback_from_args(vm, "forEach")?;
-
-        // 5. Let k be 0.
-        // 6. Repeat, while k < len,
-        for k in 0..length {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Let kValue be ! Get(O, Pk).
-            let value = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Perform ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
-            call_function_object(
-                vm,
-                callback_function,
-                this_arg,
-                &[value, index_value(k), Value::from_object(typed_array)],
-            )?;
-
-            // d. Set k to k + 1.
-        }
-
-        // 7. Return undefined.
-        Ok(Value::UNDEFINED)
     }
 
     // 23.2.3.16 %TypedArray%.prototype.includes ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.includes
@@ -2025,194 +1704,6 @@ impl TypedArrayPrototype {
         Ok(index_value(length))
     }
 
-    // 23.2.3.22 %TypedArray%.prototype.map ( callbackfn [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.map
-    fn map(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. If IsCallable(callbackfn) is false, throw a TypeError exception.
-        let callback_function = callback_from_args(vm, "map")?;
-
-        // 5. Let A be ? TypedArraySpeciesCreate(O, « 𝔽(len) »).
-        let realm = vm.current_realm().expect("a builtin runs in a realm");
-        let array = typed_array_species_create(
-            vm,
-            &typed_array,
-            || typed_array.create_default(vm, realm, length),
-            &[index_value(length)],
-        )?;
-
-        // 6. Let k be 0.
-        // 7. Repeat, while k < len,
-        for k in 0..length as usize {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Let kValue be ! Get(O, Pk).
-            let value = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Let mappedValue be ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
-            let mapped_value = call_function_object(
-                vm,
-                callback_function,
-                this_arg,
-                &[value, index_value(k), Value::from_object(typed_array)],
-            )?;
-
-            // d. Perform ? Set(A, Pk, mappedValue, true).
-            typed_array_set_element(vm, &array, index, mapped_value)?;
-
-            // e. Set k to k + 1.
-        }
-
-        // 8. Return A.
-        Ok(Value::from_object(array))
-    }
-
-    // 23.2.3.23 %TypedArray%.prototype.reduce ( callbackfn [ , initialValue ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.reduce
-    fn reduce(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let initial_value = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. If IsCallable(callbackfn) is false, throw a TypeError exception.
-        let callback_function = callback_from_args(vm, "reduce")?;
-
-        // 5. If len = 0 and initialValue is not present, throw a TypeError exception.
-        if length == 0 && vm.argument_count() <= 1 {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::ReduceNoInitial, &[]);
-        }
-
-        // 6. Let k be 0.
-        let mut k: usize = 0;
-
-        // 7. Let accumulator be undefined.
-        let mut accumulator;
-
-        // 8. If initialValue is present, then
-        if vm.argument_count() > 1 {
-            // a. Set accumulator to initialValue.
-            accumulator = initial_value;
-        }
-        // 9. Else,
-        else {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Set accumulator to ! Get(O, Pk).
-            accumulator = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Set k to k + 1.
-            k += 1;
-        }
-
-        // 10. Repeat, while k < len,
-        while k < length {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Let kValue be ! Get(O, Pk).
-            let value = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Set accumulator to ? Call(callbackfn, undefined, « accumulator, kValue, 𝔽(k), O »).
-            accumulator = call_function_object(
-                vm,
-                callback_function,
-                Value::UNDEFINED,
-                &[accumulator, value, index_value(k), Value::from_object(typed_array)],
-            )?;
-
-            // d. Set k to k + 1.
-            k += 1;
-        }
-
-        // 11. Return accumulator.
-        Ok(accumulator)
-    }
-
-    // 23.2.3.24 %TypedArray%.prototype.reduceRight ( callbackfn [ , initialValue ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.reduceright
-    fn reduce_right(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let initial_value = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. If IsCallable(callbackfn) is false, throw a TypeError exception.
-        let callback_function = callback_from_args(vm, "reduceRight")?;
-
-        // 5. If len = 0 and initialValue is not present, throw a TypeError exception.
-        if length == 0 && vm.argument_count() <= 1 {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::ReduceNoInitial, &[]);
-        }
-
-        // 6. Let k be len - 1.
-        // NB: end is k + 1, so that an unsigned index can represent k = -1.
-        let mut end = length;
-
-        // 7. Let accumulator be undefined.
-        let mut accumulator;
-
-        // 8. If initialValue is present, then
-        if vm.argument_count() > 1 {
-            // a. Set accumulator to initialValue.
-            accumulator = initial_value;
-        }
-        // 9. Else,
-        else {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(end - 1);
-
-            // b. Set accumulator to ! Get(O, Pk).
-            accumulator = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Set k to k - 1.
-            end -= 1;
-        }
-
-        // 10. Repeat, while k ≥ 0,
-        for k in (0..end).rev() {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Let kValue be ! Get(O, Pk).
-            let value = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Set accumulator to ? Call(callbackfn, undefined, « accumulator, kValue, 𝔽(k), O »).
-            accumulator = call_function_object(
-                vm,
-                callback_function,
-                Value::UNDEFINED,
-                &[accumulator, value, index_value(k), Value::from_object(typed_array)],
-            )?;
-
-            // d. Set k to k - 1.
-        }
-
-        // 11. Return accumulator.
-        Ok(accumulator)
-    }
-
     // 23.2.3.25 %TypedArray%.prototype.reverse ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.reverse
     fn reverse(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Let O be the this value.
@@ -2500,52 +1991,6 @@ impl TypedArrayPrototype {
         Ok(Value::from_object(array))
     }
 
-    // 23.2.3.28 %TypedArray%.prototype.some ( callbackfn [ , thisArg ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.some
-    fn some(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_arg = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record) as usize;
-
-        // 4. If IsCallable(callbackfn) is false, throw a TypeError exception.
-        let callback_function = callback_from_args(vm, "some")?;
-
-        // 5. Let k be 0.
-        // 6. Repeat, while k < len,
-        for k in 0..length {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let index = element_index(k);
-
-            // b. Let kValue be ! Get(O, Pk).
-            let value = typed_array_get_element(vm, &typed_array, index);
-
-            // c. Let testResult be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
-            let test_result = call_function_object(
-                vm,
-                callback_function,
-                this_arg,
-                &[value, index_value(k), Value::from_object(typed_array)],
-            )?
-            .to_boolean();
-
-            // d. If testResult is true, return true.
-            if test_result {
-                return Ok(Value::TRUE);
-            }
-
-            // e. Set k to k + 1.
-        }
-
-        // 7. Return false.
-        Ok(Value::FALSE)
-    }
-
     // 23.2.3.29 %TypedArray%.prototype.sort ( comparefn ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.sort
     fn sort(vm: &Vm) -> ThrowCompletionOr<Value> {
         let compare_function = vm.argument(0);
@@ -2567,14 +2012,10 @@ impl TypedArrayPrototype {
         // 5. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.30.
         // 6. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
         let comparefn = (!compare_function.is_undefined()).then(|| compare_function.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareTypedArrayElements(x, y, comparefn).
-            compare_typed_array_elements(vm, x, y, comparefn)
-        };
 
         // 7. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
-        // NB: The helper also writes the sorted elements back to the original view.
-        sort_typed_array(vm, &typed_array, &typed_array, length, &sort_compare)?;
+        // NB: The helper makes SortCompare, and also writes the sorted elements back to the original view.
+        sort_typed_array(vm, &typed_array, &typed_array, length, comparefn)?;
 
         // 10. Return obj.
         Ok(Value::from_object(typed_array))
@@ -2754,14 +2195,10 @@ impl TypedArrayPrototype {
 
         // 6. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.34.
         let comparefn = (!compare_function.is_undefined()).then(|| compare_function.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareTypedArrayElements(x, y, comparefn).
-            compare_typed_array_elements(vm, x, y, comparefn)
-        };
 
         // 8. Let sortedList be ? SortIndexedProperties(O, len, SortCompare, read-through-holes).
-        // NB: The helper also writes the sorted elements to the new view.
-        sort_typed_array(vm, &typed_array, &array, length, &sort_compare)?;
+        // NB: The helper makes SortCompare, and also writes the sorted elements to the new view.
+        sort_typed_array(vm, &typed_array, &array, length, comparefn)?;
 
         // 11. Return A.
         Ok(Value::from_object(array))

@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 use ak::{Utf16FlyString, Utf16String};
 
 use crate::gc::lint_markers::HoldsNoCells;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::{EdgeStores, Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::value::Value;
@@ -92,7 +92,12 @@ impl PropertyKey {
     }
 
     pub fn from_fly_string(string: Utf16FlyString, string_may_be_number: StringMayBeNumber) -> Self {
+        // OPTIMIZATION: Most short names start with no digit, which their word shows without a view of the string.
+        let raw = string.raw_identity();
+        let is_short_name =
+            ak::has_short_ascii_storage(raw) && !ak::first_byte_of_short_ascii_storage(raw).is_ascii_digit();
         if string_may_be_number == StringMayBeNumber::Yes
+            && !is_short_name
             && let Some(property_index) = Utf16View::of_fly_string(&string).as_array_index()
         {
             return Self::from_array_index(property_index);
@@ -251,6 +256,11 @@ unsafe impl Trace for PropertyKey {
         if self.is_symbol() {
             visitor.visit(self.as_symbol());
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: A key has no interior mutability.
+        unsafe { EdgeStores::assume_immutable() }
     }
 }
 

@@ -6,6 +6,7 @@
  */
 
 #include <AK/JsonObject.h>
+#include <AK/Array.h>
 #include <AK/Math.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/StringHash.h>
@@ -21,7 +22,6 @@
 #include <core/SkPath.h>
 #include <core/SkPathBuilder.h>
 #include <core/SkPathEffect.h>
-#include <core/SkPathUtils.h>
 #include <core/SkPicture.h>
 #include <core/SkPictureRecorder.h>
 #include <core/SkRRect.h>
@@ -36,7 +36,6 @@
 #include <gpu/ganesh/GrDirectContext.h>
 #include <gpu/ganesh/SkImageGanesh.h>
 #include <gpu/ganesh/SkSurfaceGanesh.h>
-#include <pathops/SkPathOps.h>
 
 #include <Compositor/DisplayListRasterCache.h>
 #include <Compositor/FontSkia.h>
@@ -56,6 +55,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibGfx/Font/Font.h>
 #include <private/SkGainmapShader.h>
 
 namespace Compositor {
@@ -170,27 +170,26 @@ UpscalingState* DisplayListPainterResources::prepare_upscaling(UpscalingAlgorith
     return m_upscaling.ptr();
 }
 
-DisplayListPainterResources::DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, DrawnFonts const& fonts, DisplayListRasterCache& raster_cache, DrawnImageFrames const* image_frames)
+DisplayListPainterResources::DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, DrawnResources const& drawn_resources, DisplayListRasterCache& raster_cache)
     : m_skia_backend_context(move(skia_backend_context))
-    , m_fonts(fonts)
+    , m_drawn_resources(drawn_resources)
     , m_raster_cache(raster_cache)
-    , m_image_frames(image_frames)
 {
 }
 
 Gfx::Font const* DisplayListPainterResources::font(FontResourceId id) const
 {
-    return m_fonts.contains(id) ? &m_fonts.font(id) : nullptr;
+    return m_drawn_resources.font(id);
 }
 
-RegisteredImageFrame const* DisplayListPainterResources::image_frame(ImageFrameResourceId id) const
+Optional<DrawnImageFrame> DisplayListPainterResources::image_frame(ImageFrameResourceId id) const
 {
-    return m_image_frames && m_image_frames->contains(id) ? &m_image_frames->image_frame(id) : nullptr;
+    return m_drawn_resources.image_frame(id);
 }
 
-sk_sp<SkImage> DisplayListPainterResources::image_of_image_frame(RegisteredImageFrame const& image_frame, ImageFrameResourceId id) const
+sk_sp<SkImage> DisplayListPainterResources::image_of_image_frame(Gfx::DecodedImageFrame const& frame, ImageFrameResourceId id) const
 {
-    return m_raster_cache.image_for_image_frame(image_frame.frame(), id, m_skia_backend_context);
+    return m_raster_cache.image_for_image_frame(frame, id, m_skia_backend_context);
 }
 
 sk_sp<SkImage> DisplayListPainterResources::image_of_canvas(Gfx::PaintingSurface const& surface) const
@@ -246,7 +245,7 @@ void SkiaPainter::start_canvas(SkCanvas& canvas, RustFFI::CanvasAtStart const& c
 struct SkiaPainter::FoundImage {
     RustFFI::FfiImageSource const& source;
     sk_sp<SkImage> image {};
-    RegisteredImageFrame const* registered_frame { nullptr };
+    Optional<DrawnImageFrame> image_frame {};
     Gfx::IntSize visible_size_of_video {};
 };
 
@@ -351,12 +350,11 @@ void SkiaPainter::draw_surface(RustFFI::SurfaceDraw const& draw)
 
 // Images invert lightness in Oklab, same as solid colors. Skia's high-contrast filter inverts through HSL, which sends
 // white to black where a fill of that same white lands on the dark surface color. A page with both would show the seam.
-sk_sp<SkColorFilter> force_dark_image_color_filter()
+sk_sp<SkColorFilter> force_dark_image_color_filter(bool as_fill)
 {
-    // Compiled once and deliberately leaked: it lives as long as the process, and a static with a destructor here would
-    // be an exit-time destructor. The filter takes no uniforms, so one instance serves every draw.
-    static auto* filter = [] {
+    static NeverDestroyed<Array<sk_sp<SkColorFilter>, 2>> filters = [] {
         auto result = SkRuntimeEffect::MakeForColorFilter(SkString(R"(
+            uniform int as_fill;
             const float LIGHTNESS_LIFT = 1.2264;
             const float GRAY_BRIGHTNESS_THRESHOLD = 32.0 / 255.0;
             const float GRAY_BAND_FLOOR = 18.0 / 255.0;
@@ -384,6 +382,8 @@ sk_sp<SkColorFilter> force_dark_image_color_filter()
                     0.08830246 * lin.r + 0.28171885 * lin.g + 0.6299787   * lin.b), float3(1.0 / 3.0));
 
                 float l = 0.21045426  * lms.x + 0.7936178   * lms.y - 0.004072047 * lms.z;
+                if (as_fill != 0 && l <= LIGHTNESS_LIFT / 2.0)
+                    return color;
                 float a = 1.9779985   * lms.x - 2.4285922   * lms.y + 0.4505937   * lms.z;
                 float b = 0.025904037 * lms.x + 0.78277177  * lms.y - 0.80867577  * lms.z;
 
@@ -415,10 +415,14 @@ sk_sp<SkColorFilter> force_dark_image_color_filter()
             }
         )"));
         VERIFY(result.effect);
-        return result.effect->makeColorFilter(nullptr).release();
+        SkRuntimeColorFilterBuilder builder(result.effect);
+        builder.uniform("as_fill") = 0;
+        auto image = builder.makeColorFilter();
+        builder.uniform("as_fill") = 1;
+        return Array<sk_sp<SkColorFilter>, 2> { move(image), builder.makeColorFilter() };
     }();
 
-    return sk_ref_sp(filter);
+    return filters.get()[as_fill];
 }
 
 void SkiaPainter::with_image(RustFFI::FfiImageSource const& source, ImageUse image_use)
@@ -427,9 +431,9 @@ void SkiaPainter::with_image(RustFFI::FfiImageSource const& source, ImageUse ima
     auto& image = found_image.image;
     switch (source.kind) {
     case RustFFI::ImageSourceKind::ImageFrame:
-        found_image.registered_frame = m_resources.image_frame(source.image_frame.id);
-        if (found_image.registered_frame)
-            image = m_resources.image_of_image_frame(*found_image.registered_frame, source.image_frame.id);
+        found_image.image_frame = m_resources.image_frame(source.image_frame.id);
+        if (found_image.image_frame.has_value())
+            image = m_resources.image_of_image_frame(*found_image.image_frame->frame, source.image_frame.id);
         break;
     case RustFFI::ImageSourceKind::Canvas:
         image = m_resources.image_of_canvas(*static_cast<Gfx::PaintingSurface const*>(source.surface));
@@ -602,14 +606,40 @@ bool SkiaPainter::draw_spatially_upscaled_image(SkImage const& image, SkRect sou
     return true;
 }
 
+// Display lists name parts of an image in its own pixels, of which the frame may hold a reduction.
+static Gfx::FloatRect in_pixels_of_frame(DrawnImageFrame const& image, Gfx::FloatRect rect)
+{
+    auto frame_size = image.frame->size();
+    auto natural_size = image.natural_size;
+    if (frame_size == natural_size)
+        return rect;
+    return rect.scaled(static_cast<float>(frame_size.width()) / natural_size.width(), static_cast<float>(frame_size.height()) / natural_size.height());
+}
+
+// Display lists choose mipmaps by the size of the image in its own pixels. A reduction that holds no more pixels than are
+// drawn does without them.
+static Gfx::ScalingMode scaling_mode_for_frame(DrawnImageFrame const& image, Gfx::ScalingMode scaling_mode, Gfx::FloatSize source_size_in_frame, Gfx::FloatSize destination_size)
+{
+    if (scaling_mode != Gfx::ScalingMode::BilinearMipmap || image.frame->size() == image.natural_size)
+        return scaling_mode;
+    auto is_drawn_smaller = [](float destination, float source) {
+        return max(rintf(destination), 1.f) < rintf(source);
+    };
+    if (is_drawn_smaller(destination_size.width(), source_size_in_frame.width()) && is_drawn_smaller(destination_size.height(), source_size_in_frame.height()))
+        return scaling_mode;
+    return Gfx::ScalingMode::Bilinear;
+}
+
 void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw const& draw)
 {
-    auto const& [source, image, registered_frame, visible_size_of_video] = found_image;
+    auto const& [source, image, image_frame, visible_size_of_video] = found_image;
     auto is_video = source.kind == RustFFI::ImageSourceKind::VideoFrame;
     Gfx::IntSize whole_picture_size { image->width(), image->height() };
     if (is_video)
         whole_picture_size = { min(visible_size_of_video.width(), image->width()), min(visible_size_of_video.height(), image->height()) };
     auto src_rect = draw.src_rect.value_or(Gfx::FloatRect { {}, whole_picture_size.to_type<float>() });
+    if (image_frame.has_value() && draw.src_rect.has_value())
+        src_rect = in_pixels_of_frame(*image_frame, src_rect);
     auto drawn_dst_rect = draw.dst_rect;
     if (is_video && draw.src_rect.has_value()) {
         // https://html.spec.whatwg.org/multipage/canvas.html#drawing-images
@@ -634,8 +664,9 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
     }
     auto dst_rect = to_skia_rect(drawn_dst_rect);
     auto& canvas = canvas_for_drawing();
-    auto sampling = to_skia_sampling_options(draw.scaling_mode);
-    if (registered_frame && draw.scaling_mode == Gfx::ScalingMode::Bilinear && !draw.src_rect.has_value()) {
+    auto scaling_mode = image_frame.has_value() ? scaling_mode_for_frame(*image_frame, draw.scaling_mode, src_rect.size(), draw.dst_rect.size()) : draw.scaling_mode;
+    auto sampling = to_skia_sampling_options(scaling_mode);
+    if (image_frame.has_value() && scaling_mode == Gfx::ScalingMode::Bilinear && !draw.src_rect.has_value()) {
         auto transform = canvas.getLocalToDeviceAs3x3();
         if (!transform.isTranslate()) {
             transform.preScale(dst_rect.width() / image->width(), dst_rect.height() / image->height());
@@ -644,11 +675,11 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
                 sampling = to_skia_sampling_options(Gfx::ScalingMode::BilinearMipmap);
         }
     }
-    auto should_force_dark = registered_frame && source.image_frame.apply_force_dark && registered_frame->should_force_dark(source.image_frame.force_dark_as_fill);
+    auto should_force_dark = image_frame.has_value() && source.image_frame.apply_force_dark && image_frame->should_force_dark(source.image_frame.force_dark_as_fill);
     auto gain_map_shader = [&]() -> sk_sp<SkShader> {
-        if (!registered_frame || !m_resources.raster_cache() || m_options.gain_map_headroom <= 1.f || should_force_dark || surface().pixel_range() != Gfx::PixelRange::Extended)
+        if (!image_frame.has_value() || !m_resources.raster_cache() || m_options.gain_map_headroom <= 1.f || should_force_dark || surface().pixel_range() != Gfx::PixelRange::Extended)
             return nullptr;
-        auto const& frame = registered_frame->frame();
+        auto const& frame = *image_frame->frame;
         auto const* gain_map = frame.gain_map();
         if (!gain_map || gain_map->metadata.base_hdr_headroom >= gain_map->metadata.alternate_hdr_headroom
             || m_options.gain_map_headroom <= AK::exp2(gain_map->metadata.base_hdr_headroom))
@@ -679,14 +710,14 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
         // The backdrop arrives already resolved by the recorder, so only the image gets the filter; filtering the
         // blended result would run the backdrop through the image transform on top of its own.
         if (should_force_dark)
-            image_shader = image_shader->makeWithColorFilter(force_dark_image_color_filter());
+            image_shader = image_shader->makeWithColorFilter(force_dark_image_color_filter(source.image_frame.force_dark_as_fill));
         set_blended_shader(paint, move(image_shader), draw);
         canvas.drawRect(dst_rect, paint);
         return;
     }
 
     if (should_force_dark)
-        paint.setColorFilter(force_dark_image_color_filter());
+        paint.setColorFilter(force_dark_image_color_filter(source.image_frame.force_dark_as_fill));
     if (m_single_image_filter)
         paint.setColorFilter(m_single_image_filter->makeComposed(paint.refColorFilter()));
     apply_compositing_and_blending_operator(paint, draw.compositing_and_blending_operator);
@@ -733,7 +764,7 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
         canvas.drawRect(dst_rect, paint);
     } else {
         // NB: The strict constraint turns mipmaps off, so an image frame drawn whole keeps the fast one.
-        auto constraint = registered_frame && !draw.src_rect.has_value() ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint;
+        auto constraint = image_frame.has_value() && !draw.src_rect.has_value() ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint;
         canvas.drawImageRect(image.get(), to_skia_rect(src_rect), dst_rect, sampling, &paint, constraint);
     }
 }
@@ -888,9 +919,11 @@ static sk_sp<SkShader> gradient_shader(RustFFI::Gradient const& gradient, sk_sp<
     VERIFY_NOT_REACHED();
 }
 
-static sk_sp<SkShader> image_pattern_shader(SkImage& image, RustFFI::ImagePattern const& pattern, sk_sp<SkColorFilter> color_filter)
+static sk_sp<SkShader> image_pattern_shader(SkImage& image, RustFFI::ImagePattern const& pattern, sk_sp<SkColorFilter> color_filter, Optional<DrawnImageFrame> const& image_frame = {})
 {
     auto source_rect = pattern.source_rect.value_or(Gfx::FloatRect { 0, 0, static_cast<float>(image.width()), static_cast<float>(image.height()) });
+    if (image_frame.has_value() && pattern.source_rect.has_value())
+        source_rect = in_pixels_of_frame(*image_frame, source_rect);
     auto tile_rect = pattern.tiles_at_picture_size ? source_rect : pattern.tile_rect;
     auto tile_step = pattern.tiles_at_picture_size ? source_rect.size() : pattern.tile_step;
     auto scale_x = tile_rect.width() / source_rect.width();
@@ -902,7 +935,8 @@ static sk_sp<SkShader> image_pattern_shader(SkImage& image, RustFFI::ImagePatter
         matrix.postConcat(to_skia_matrix(pattern.transform.value()));
     auto tile_mode_x = pattern.repeat.x ? SkTileMode::kRepeat : SkTileMode::kDecal;
     auto tile_mode_y = pattern.repeat.y ? SkTileMode::kRepeat : SkTileMode::kDecal;
-    auto sampling = to_skia_sampling_options(pattern.scaling_mode);
+    auto scaling_mode = image_frame.has_value() ? scaling_mode_for_frame(*image_frame, pattern.scaling_mode, source_rect.size(), tile_rect.size()) : pattern.scaling_mode;
+    auto sampling = to_skia_sampling_options(scaling_mode);
     if (!pattern.source_rect.has_value() && tile_step == tile_rect.size()) {
         auto shader = image.makeShader(tile_mode_x, tile_mode_y, sampling, &matrix);
         return color_filter ? shader->makeWithColorFilter(move(color_filter)) : shader;
@@ -943,12 +977,12 @@ Optional<SkPaint> SkiaPainter::skia_paint_of(RustFFI::FfiPaint const& fill_paint
             paint.setColorFilter(SkColorFilters::LinearToSRGBGamma());
         break;
     case RustFFI::PaintSourceKind::ImageFramePattern: {
-        auto const* registered_frame = m_resources.image_frame(fill_paint.image_frame_id);
-        auto image = registered_frame ? m_resources.image_of_image_frame(*registered_frame, fill_paint.image_frame_id) : nullptr;
+        auto image_frame = m_resources.image_frame(fill_paint.image_frame_id);
+        auto image = image_frame.has_value() ? m_resources.image_of_image_frame(*image_frame->frame, fill_paint.image_frame_id) : nullptr;
         if (!image)
             return {};
-        auto should_force_dark = fill_paint.pattern.apply_force_dark && registered_frame->should_force_dark(fill_paint.pattern.force_dark_as_fill);
-        shader = image_pattern_shader(*image, fill_paint.pattern, should_force_dark ? force_dark_image_color_filter() : nullptr);
+        auto should_force_dark = fill_paint.pattern.apply_force_dark && image_frame->should_force_dark(fill_paint.pattern.force_dark_as_fill);
+        shader = image_pattern_shader(*image, fill_paint.pattern, should_force_dark ? force_dark_image_color_filter(fill_paint.pattern.force_dark_as_fill) : nullptr, image_frame);
         break;
     }
     case RustFFI::PaintSourceKind::RasterPattern:
@@ -1157,37 +1191,53 @@ static void draw_shape(SkCanvas& canvas, RustFFI::FfiShape const& shape, SkPaint
         auto inner = to_skia_rrect(shape.inner_rounded_rect);
         auto const& outer_bounds = outer.rect();
         auto const& inner_bounds = inner.rect();
-        // An even-odd fill would also paint where the inner rect reaches outside the outer one.
-        if (blur_sigma > 0 || !outer_bounds.contains(inner_bounds)) {
-            auto ring = Op(SkPath::RRect(outer), SkPath::RRect(inner), SkPathOp::kDifference_SkPathOp);
-            VERIFY(ring.has_value());
-            canvas.drawPath(*ring, blurred(outer_bounds.center()));
-            return;
-        }
-        if (inner_bounds.left() > outer_bounds.left() && inner_bounds.top() > outer_bounds.top() && inner_bounds.right() < outer_bounds.right() && inner_bounds.bottom() < outer_bounds.bottom()) {
+        if (blur_sigma == 0 && inner_bounds.left() > outer_bounds.left() && inner_bounds.top() > outer_bounds.top() && inner_bounds.right() < outer_bounds.right() && inner_bounds.bottom() < outer_bounds.bottom()) {
             canvas.drawDRRect(outer, inner, paint);
             return;
         }
         // Skia's GPU drawDRRect leaves ghost edges where the outlines coincide. A single path cancels those edges.
-        canvas.drawPath(SkPathBuilder(SkPathFillType::kEvenOdd).addRRect(outer).addRRect(inner).setIsVolatile(true).detach(), paint);
+        canvas.drawPath(SkPathBuilder(SkPathFillType::kEvenOdd).addRRect(outer).addRRect(inner).setIsVolatile(true).detach(), blurred(outer_bounds.center()));
         return;
     }
     case RustFFI::ShapeKind::SpreadPath: {
         auto path = Gfx::skia_path_from_serialized_bytes(shape.path_bytes);
-        if (shape.spread != 0) {
-            SkPaint outline_paint;
-            outline_paint.setStyle(SkPaint::kStroke_Style);
-            outline_paint.setStrokeWidth(2 * AK::abs(shape.spread));
-            outline_paint.setStrokeJoin(SkPaint::kMiter_Join);
-            auto outline = skpathutils::FillPathWithPaint(path, outline_paint);
-            if (auto result = Op(path, outline, shape.spread > 0 ? SkPathOp::kUnion_SkPathOp : SkPathOp::kDifference_SkPathOp); result.has_value())
-                path = *result;
+        if (shape.spread == 0 && !shape.cut_out_of.has_value()) {
+            canvas.drawPath(path, blurred(path.getBounds().center()));
+            return;
         }
-        if (shape.cut_out_of.has_value()) {
-            if (auto result = Op(SkPath::Rect(to_skia_rect(shape.cut_out_of.value())), path, SkPathOp::kDifference_SkPathOp); result.has_value())
-                path = *result;
-        }
-        canvas.drawPath(path, blurred(path.getBounds().center()));
+
+        SkPaint outline_paint;
+        outline_paint.setAntiAlias(paint.isAntiAlias());
+        outline_paint.setStyle(SkPaint::kStroke_Style);
+        outline_paint.setStrokeWidth(2 * AK::abs(shape.spread));
+        outline_paint.setStrokeJoin(SkPaint::kMiter_Join);
+        if (shape.spread < 0)
+            outline_paint.setBlendMode(SkBlendMode::kDstOut);
+
+        SkRect bounds;
+        if (shape.cut_out_of.has_value())
+            bounds = to_skia_rect(shape.cut_out_of.value());
+        else
+            bounds = outline_paint.computeFastBounds(path.getBounds(), &bounds);
+
+        // Combine the shapes in the pixels of a layer. Path operations can take minutes for a path that crosses itself
+        // many times.
+        SkPaint layer_paint;
+        layer_paint.setColorFilter(SkColorFilters::Blend(paint.getColor4f(), nullptr, SkBlendMode::kSrcIn));
+        layer_paint.setBlender(paint.refBlender());
+        if (blur_sigma > 0)
+            layer_paint.setImageFilter(SkImageFilters::Blur(blur_sigma, blur_sigma, nullptr));
+        SkAutoCanvasRestore restore(&canvas, false);
+        canvas.saveLayer(&bounds, &layer_paint);
+        canvas.clipRect(bounds);
+
+        SkPaint shape_paint;
+        shape_paint.setAntiAlias(paint.isAntiAlias());
+        canvas.drawPath(path, shape_paint);
+        if (shape.spread != 0)
+            canvas.drawPath(path, outline_paint);
+        if (shape.cut_out_of.has_value())
+            canvas.drawColor(SK_ColorBLACK, SkBlendMode::kSrcOut);
         return;
     }
     }
@@ -1397,8 +1447,8 @@ sk_sp<SkImageFilter> SkiaPainter::layer_image_filter(ReplayLayer const& layer)
 sk_sp<SkImageFilter> SkiaPainter::image_filter_from_bytes(ReadonlyBytes filter_bytes, Optional<Gfx::FloatRect> blur_edge)
 {
     return Gfx::to_skia_image_filter(filter_bytes, [&](u64 image_id) -> Gfx::DecodedImageFrame const& {
-        if (auto const* image_frame = m_resources.image_frame(ImageFrameResourceId { image_id }))
-            return image_frame->frame();
+        if (auto image_frame = m_resources.image_frame(ImageFrameResourceId { image_id }); image_frame.has_value())
+            return *image_frame->frame;
         // NB: A frame is missing only when WebContent misbehaves, which must not take the compositor down.
         static auto const transparent_frame = MUST(Gfx::DecodedImageFrame::create(*MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, { 1, 1 }))));
         return transparent_frame; }, blur_edge);

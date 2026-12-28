@@ -11,10 +11,14 @@
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Utf16String.h>
+#include <LibFetch/ServiceWorker/ResponseBodyReader.h>
 #include <LibGC/Root.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibIPC/ReplyScope.h>
 #include <LibJS/Forward.h>
+#include <LibRequests/Forward.h>
+#include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/ScriptAbortHandle.h>
 #include <LibWeb/IndexedDB/IndexedDBClient.h>
@@ -28,11 +32,15 @@
 #include <WebContent/Worker/Forward.h>
 #include <WebContent/Worker/PageHost.h>
 
+class RequestClientEndpoint;
+class ServiceWorkerFetchServerEndpoint;
+
 namespace WebWorker {
 
 class ConnectionFromClient final
     : public IPC::ConnectionFromClient<WebWorkerClientEndpoint, WebWorkerServerEndpoint>
-    , public Web::IndexedDB::IndexedDBClient {
+    , public Web::IndexedDB::IndexedDBClient
+    , public Web::Compositor::CompositorConnectionClient {
     C_OBJECT(ConnectionFromClient);
 
 public:
@@ -62,11 +70,6 @@ public:
 
     Web::Compositor::CompositorConnection* compositor_process_connection();
 
-    // Asks the Browser to spawn this worker's MediaServer if it has none, and to connect a client to it.
-    ErrorOr<IPC::TransportHandle> request_media_server_transport_handle();
-    // Asks the Browser to connect this worker to the ImageDecoder of its process.
-    ErrorOr<NonnullOwnPtr<IPC::Transport>> request_image_decoder_transport();
-
     void rtc_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record);
     void rtc_transform_teardown(u64 transform_id);
     void rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame);
@@ -82,8 +85,8 @@ private:
     Web::Page& page();
     Web::Page const& page() const;
 
-    virtual void connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) override;
-    virtual void simulate_request_server_connection_loss_and_reconnect_for_testing(IPC::TransportHandle replacement_handle, int client_id, Optional<Utf16String> top_level_site) override;
+    virtual void connect_to_request_server(IPC::ChannelEnd<RequestClientEndpoint> end, int client_id, Optional<Utf16String> top_level_site) override;
+    virtual void simulate_request_server_connection_loss_and_reconnect_for_testing(IPC::ChannelEnd<RequestClientEndpoint> replacement_end, int client_id, Optional<Utf16String> top_level_site) override;
     virtual void set_site_compatibility_data(JsonValue data) override;
     virtual void set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) override;
     virtual void set_user_agent(String user_agent) override;
@@ -97,13 +100,14 @@ private:
     virtual void indexed_db_request(u64 client_id, ReadonlyBytes request) override;
     virtual void disconnect_from_indexed_db(u64 client_id) override;
     virtual ByteBuffer inspect_indexed_db(u64, ReadonlyBytes) override { return {}; }
-    virtual void start_worker(URL::URL url, Web::HTML::WorkerType type, Web::HTML::RequestCredentials credentials, String name, Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject, Web::HTML::AgentType, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker) override;
+    virtual void start_worker(URL::URL url, Web::HTML::WorkerType type, Web::HTML::RequestCredentials credentials, String name, Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject, Web::HTML::AgentType, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Web::HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker, Optional<Web::HTML::WorkerScriptResponse> script_response) override;
     virtual void start_service_worker(Web::ServiceWorker::ServiceWorkerStartRequest, IPC::Reply<Web::ServiceWorker::RunServiceWorkerResult, Vector<String>>) override;
     virtual void connect_shared_worker(Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject) override;
     virtual void blob_url_entry_removed(Utf16String url) override;
     virtual void broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) override;
     virtual void report_violation_of_environment(Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL resource) override;
     virtual void compositor_process_reconnected(u64 compositor_generation) override;
+    virtual void compositor_was_lost() override;
     virtual void service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) override;
     virtual void service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) override;
     virtual void service_worker_update_found(u64 registration_id) override;
@@ -114,7 +118,7 @@ private:
     virtual void dispatch_service_worker_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin origin, Web::HTML::SerializedTransferRecord message, u64 timeout_ms) override;
     virtual void service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message) override;
     virtual void service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller) override;
-    virtual void connect_service_worker_fetch_channel(IPC::TransportHandle handle, Optional<Web::HTML::EnvironmentId> client_id, Optional<Web::HTML::EnvironmentId> script_request_client_id) override;
+    virtual void connect_service_worker_fetch_channel(IPC::ChannelEnd<ServiceWorkerFetchServerEndpoint> handle, Optional<Web::HTML::EnvironmentId> client_id, Optional<Web::HTML::EnvironmentId> script_request_client_id) override;
 
     GC::Root<PageHost> m_page_host;
     IPC::ReplyScope m_agent_requests;
@@ -123,7 +127,8 @@ private:
 
     RefPtr<Web::Compositor::CompositorConnection> m_compositor_connection;
     bool m_did_ask_for_compositor_connection { false };
-    u64 m_compositor_generation { 0 };
+    // Empty while the browser has yet to say which Compositor gets the channel.
+    Optional<u64> m_compositor_generation;
 
     // FIXME: Route console messages to the Browser UI using a ConsoleClient
 
@@ -138,10 +143,15 @@ private:
     void run_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record);
     Web::HTML::DedicatedWorkerGlobalScope* dedicated_worker_global_scope();
     void begin_closing();
+    void cancel_script_body_read();
+    void read_script_body(Web::HTML::WorkerScriptBody, Function<void(Optional<Core::ImmutableBytes>)>);
     void release_agent_state();
     void finish_shutdown();
 
     RefPtr<WorkerHost> m_worker_host;
+    Optional<Web::ServiceWorker::ServiceWorkerDescriptor> m_pending_script_controller;
+    RefPtr<Requests::Request> m_script_request;
+    RefPtr<Web::ServiceWorker::ResponseBodyReader> m_script_body_reader;
     RefPtr<ServiceWorkerHost> m_service_worker_host;
     Function<void()> m_request_server_died_callback_for_testing;
     bool m_shutdown_finished { false };

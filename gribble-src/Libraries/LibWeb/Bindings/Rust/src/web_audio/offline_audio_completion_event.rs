@@ -5,15 +5,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::mem::offset_of;
-
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
 use super::audio_buffer::AudioBuffer;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 
 pub(crate) struct OfflineAudioCompletionEventInit {
@@ -28,13 +27,7 @@ pub(crate) struct OfflineAudioCompletionEvent {
     rendered_buffer: Option<Ref<AudioBuffer>>,
 }
 
-impl Inherits<Event> for OfflineAudioCompletionEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(OfflineAudioCompletionEvent, Event, event);
 
 impl Wrappable for OfflineAudioCompletionEvent {}
 
@@ -51,7 +44,7 @@ impl OfflineAudioCompletionEvent {
         r#type: Utf16String,
         event_init_dict: OfflineAudioCompletionEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        let event = Event::new::<OfflineAudioCompletionEvent>(cx.realm(), &r#type, &event_init_dict.parent);
+        let event = Event::new::<OfflineAudioCompletionEvent>(&r#type, &event_init_dict.parent);
         Ok(Self::create(cx.vm(), event, event_init_dict.rendered_buffer))
     }
 

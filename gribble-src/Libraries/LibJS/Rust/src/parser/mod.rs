@@ -32,6 +32,7 @@ use crate::ast::ProgramType;
 use crate::ast::Resolution;
 use crate::ast::SyntaxTree;
 use crate::ast::TreeView;
+use crate::called_functions::{self, CalledFunctions};
 use crate::host::RegexError;
 use crate::source_text::SourceText;
 use crate::u32_from_usize;
@@ -57,6 +58,7 @@ use kept::FunctionIndex;
 use kept::KeptNames;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use unit::Unit;
 
@@ -143,6 +145,9 @@ pub struct ScriptData {
     /// What the JIT hints of the functions of this source are found by (see `jit_hints::script_key()`), or 0 if the
     /// embedder gave the source no partition and content to key them by, and its functions have no hints.
     jit_hint_key: AtomicU64,
+    /// The functions that this run of the source called, and those that its last run did if that is remembered, if the
+    /// source has a key to remember them by.
+    called_functions: OnceLock<(Arc<CalledFunctions>, Option<Arc<CalledFunctions>>)>,
 }
 
 /// Checks a regular expression literal with the regex engine of the runtime, for the parser (see `ValidateRegex`).
@@ -194,13 +199,35 @@ impl ScriptData {
         self.jit_hint_key.store(key, Ordering::Relaxed);
     }
 
+    /// Remembers which functions of this source get called from now on, for the next time the source loads.
+    pub(crate) fn start_run(&self) {
+        let key = self.jit_hint_key();
+        if key != 0 {
+            let run = Arc::new(CalledFunctions::of_script_with(self.index.start.len()));
+            self.called_functions
+                .set((run, called_functions::latest_run(key)))
+                .ok()
+                .expect("a source is compiled once");
+        }
+    }
+
+    pub(crate) fn note_function_called(&self, row: FunctionRow) {
+        if let Some((run, _)) = self.called_functions.get() {
+            run.note_call(self.jit_hint_key(), row);
+        }
+    }
+
+    pub(crate) fn last_run_called(&self, row: FunctionRow) -> bool {
+        matches!(self.called_functions.get(), Some((_, Some(last_run))) if last_run.contains(row))
+    }
+
     /// The bytes of this source and of the tables that compile jobs read, and of the code kept for its functions so far.
     pub(crate) fn memory_size(&self) -> usize {
         size_of::<Self>()
             + self.positions.source.memory_size()
             + self.index.memory_size()
             + self.names.memory_size()
-            + self.positions.lines.memory_size()
+            + self.positions.lines_memory_size()
             + self.global_names_used_in_with.capacity() * size_of::<u32>()
             + self.captured_names_of_program.capacity() * size_of::<CapturedName>()
             + self.retained_code_size.load(Ordering::Relaxed)
@@ -215,6 +242,7 @@ impl ScriptData {
                 ast: columns,
                 root,
                 first_token_start: 0,
+                source_url: None,
                 is_strict_mode: false,
                 has_top_level_await: false,
                 eval_referenced_private_names: &[],
@@ -364,12 +392,35 @@ pub struct ParseError {
 /// rest of [`ScriptData`] is of no use to anything.
 pub struct SourcePositions {
     pub(crate) source: Arc<SourceText>,
-    pub(crate) lines: LineTable,
+    initial_line_number: u32,
+    /// Worked out when something first asks for a position, which most sources never see.
+    lines: OnceLock<LineTable>,
+}
+
+impl SourcePositions {
+    /// The line and column of `offset`.
+    pub(crate) fn position(&self, offset: u32) -> Position {
+        self.lines
+            .get_or_init(|| {
+                let source = self.source.get();
+                with_work_zone(|zone| match source.as_units() {
+                    ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => {
+                        LineTable::new(zone, units, self.initial_line_number)
+                    }
+                    ak::Utf16StringUnits::Utf16(units) => LineTable::new(zone, units, self.initial_line_number),
+                })
+            })
+            .position(offset)
+    }
+
+    fn lines_memory_size(&self) -> usize {
+        self.lines.get().map_or(0, LineTable::memory_size)
+    }
 }
 
 /// Maps source offsets to lines and columns. Lines count from the line number of the first line, and columns count
 /// code points.
-pub(crate) struct LineTable {
+struct LineTable {
     line_starts: Vec<u32>,
     /// The offsets of the second halves of surrogate pairs.
     low_surrogates: Vec<u32>,
@@ -452,7 +503,7 @@ impl LineTable {
         offset - line_start + 1 - u32_from_usize(low_surrogates)
     }
 
-    pub(crate) fn position(&self, offset: u32) -> Position {
+    fn position(&self, offset: u32) -> Position {
         let at_end = offset == self.source_length && self.source_length != 0;
         let (line, column) = if at_end && self.ends_with_lone_line_terminator {
             // NB: The end of the source is on the line of a line terminator that ends it.
@@ -617,7 +668,6 @@ fn parse_code_units<'z, U: Unit, R>(
     if purpose == ParsePurpose::CheckSyntax {
         return Ok(None);
     }
-    let lines = LineTable::new(zone, units, options.initial_line_number);
     let index = core::mem::replace(&mut parser.index, FunctionIndexBuilder::with_capacity(zone, 0)).finish();
     let top_level_rows = parser
         .parse_top_level_rows(
@@ -628,8 +678,7 @@ fn parse_code_units<'z, U: Unit, R>(
         .map(|(rows, node)| (rows.into_columns(), node));
     let default_export_name = Name(parser.interner.intern_bytes(b"*default*"));
     let default_constructor_parameter_name = Name(parser.interner.intern_bytes(b"args"));
-    let interner = &parser.interner;
-    let names = NameTable::from_parser_names((0..interner.len()).map(|name| interner.text(u32_from_usize(name))));
+    let names = NameTable::from_interner_tables(&parser.interner.tables());
     let mut global_names_used_in_with = parser.global_names_used_in_with.take();
     global_names_used_in_with.sort_unstable();
     global_names_used_in_with.dedup();
@@ -643,7 +692,8 @@ fn parse_code_units<'z, U: Unit, R>(
         names,
         positions: Arc::new(SourcePositions {
             source: SourceText::of(source),
-            lines,
+            initial_line_number: options.initial_line_number,
+            lines: OnceLock::new(),
         }),
         program_type: options.program_type,
         program_context: options.program_context(),
@@ -656,11 +706,13 @@ fn parse_code_units<'z, U: Unit, R>(
         retains_compiled_functions: AtomicBool::new(false),
         retained_code_size: AtomicUsize::new(0),
         jit_hint_key: AtomicU64::new(0),
+        called_functions: OnceLock::new(),
     });
     let view = TreeView {
         ast: parser.ast.into_columns(),
         root,
         first_token_start: parser.first_token_start,
+        source_url: parser.source_url,
         is_strict_mode: parser.strict,
         has_top_level_await: options.program_type == ProgramType::Module && parser.has_top_level_await,
         eval_referenced_private_names,

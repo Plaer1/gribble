@@ -14,9 +14,7 @@
 #include <UI/Qt/Theme.h>
 
 #include <QApplication>
-#include <QDir>
 #include <QEvent>
-#include <QFileDialog>
 #include <QFrame>
 #include <QLabel>
 #include <QPushButton>
@@ -37,11 +35,12 @@ static QWidget* dialog_parent()
 
 void choose_extension_to_install()
 {
-    auto path = QFileDialog::getOpenFileName(dialog_parent(), QObject::tr("Install Extension"), QDir::homePath(), QObject::tr("Extensions (*.xpi *.zip);;All Files (*)"));
-    if (path.isEmpty())
-        return;
-    if (auto* hub = HubConnection::the_if_connected())
-        hub->async_install_extension_from_file(ak_byte_string_from_qstring(path));
+    Application::show_open_file_picker(dialog_parent(), QObject::tr("Install Extension"), QObject::tr("Extensions (*.xpi *.zip);;All Files (*)"), WebView::IsPrivate::No, [](QUrl const& file) {
+        if (!file.isLocalFile())
+            return;
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_install_extension_from_file(ak_byte_string_from_qstring(file.toLocalFile()));
+    });
 }
 
 // Adds the groups to the layout, each with its heading and then its lines.
@@ -229,25 +228,12 @@ void show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt, Fu
     dialog->present();
 }
 
-static QString permission_prompt_name(u64 request_id)
-{
-    return QString("extension-permission-prompt-%1").arg(request_id);
-}
-
-void close_extension_permission_prompt(u64 request_id)
-{
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (widget->objectName() == permission_prompt_name(request_id))
-            widget->close();
-    }
-}
-
 // NB: As with the install prompt, all of it is plain text from the Hub.
-void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prompt, Function<void(bool)> on_accept)
+void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prompt, IPC::Reply<bool> reply)
 {
     // FIXME: Words for the user.
     auto* dialog = new ExtensionDialog(QObject::tr("Extension Permissions"), qstring_from_ak_string(prompt.title));
-    dialog->setObjectName(permission_prompt_name(prompt.request_id));
+    reply.on_cancelled([dialog] { dialog->close(); });
     dialog->add_permission_list(qstring_from_ak_string(prompt.intro), prompt.groups);
 
     // FIXME: Words for the user.
@@ -255,7 +241,7 @@ void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prom
     // The user did not start this, unlike an install. The extension asks by itself, so the answers look equal.
     dialog->add_accept_button(QObject::tr("Allow"), ExtensionDialog::IsPrimary::No);
 
-    QObject::connect(dialog, &QDialog::accepted, dialog, [on_accept = move(on_accept)] { on_accept(true); });
+    QObject::connect(dialog, &QDialog::accepted, dialog, [reply = move(reply)] { reply(true); });
     dialog->present();
 }
 

@@ -44,15 +44,16 @@ use crate::editing::document_editing;
 use crate::editing::history::{self, HistoryAction, UndoStepCategory};
 use crate::editing::insertion::{InsertedHtml, insert_html};
 use crate::html::focus::focused_area;
+use crate::html::html_text_area_element;
 use crate::html::input_state::{self, INPUT_FACT_HAS_SELECTABLE_TEXT};
-use crate::html::text_area;
+use crate::html::key_input::{
+    ClipboardAction, ClipboardActionTrigger, perform_clipboard_action, script_edits_for_the_user,
+};
 use crate::html::text_control::text_control_core;
 use crate::html::text_control_editing;
 use crate::selection::caret_navigation::{AdjacentContent, adjacent_content_for_editing};
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The exceptions that execCommand() and the queryCommand*() methods throw, beyond those of getting the value.
 pub enum ExecCommandError<E> {
@@ -161,7 +162,7 @@ fn is_text_area(control: NodeRef) -> bool {
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-mutable
 pub(crate) fn is_mutable(main_thread: &MainThread<'_>, control: NodeRef) -> bool {
     if is_text_area(control) {
-        return text_area::is_mutable(main_thread, control);
+        return html_text_area_element::is_mutable(main_thread, control);
     }
     input_state::is_mutable(
         main_thread,
@@ -268,7 +269,7 @@ pub fn exec_command<E>(
     //     clipboard action decides it in the call that performs the action, before anything runs.
     let is_clipboard_action = is_clipboard_command(command) && is_html_document(document);
     let _inside_script_edit_on_its_own = (!is_clipboard_action).then(|| {
-        let edits_for_the_user = hooks::script_edits_for_the_user(main_thread, document);
+        let edits_for_the_user = script_edits_for_the_user(main_thread, document);
         EditingFlagChange::new(
             document,
             DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN,
@@ -303,10 +304,22 @@ pub fn exec_command<E>(
             return Ok(false);
         }
         let _guard_recursion = EditingFlagChange::new(document, DOCUMENT_EDITING_INSIDE_CLIPBOARD_EXEC_COMMAND, true);
-        return Ok(hooks::perform_clipboard_action(
+        // NB: See the note about edits for the user above.
+        let _inside_script_edit_on_its_own = EditingFlagChange::new(
+            document,
+            DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN,
+            !script_edits_for_the_user(main_thread, document),
+        );
+        let action = if is_cut_command(command) {
+            ClipboardAction::Cut
+        } else {
+            ClipboardAction::Copy
+        };
+        return Ok(perform_clipboard_action(
             main_thread,
             document,
-            is_cut_command(command),
+            action,
+            ClipboardActionTrigger::Script,
         ));
     }
 
@@ -672,6 +685,16 @@ fn run_command(
         canonicalize_collapsed_selection_for_editing(main_thread, document);
     }
 
+    let multiline_start =
+        if is_user_input_type(ak::fly_string_raw!("insertCompositionText")) && contains_ascii(value, "\n") {
+            active_range_points(main_thread, document).map(|(start, _)| start)
+        } else {
+            None
+        };
+    if let Some((node, _)) = multiline_start {
+        roots.push(node);
+    }
+
     // AD-HOC: Record the mutations performed by the command action on the editing history, so the user can undo them.
     // NB: The early return below ends the recording itself, before the recording is ended explicitly.
     let is_cut_or_paste = is_user_input_type(ak::fly_string_raw!("deleteByCut"))
@@ -820,6 +843,17 @@ fn run_command(
     }
     match (input_event, affected_editing_host) {
         (Some((input_type, data)), Some(editing_host)) => {
+            if input_type.raw_identity() == ak::fly_string_raw!("insertCompositionText")
+                && let Some((start, end)) = active_range_points(main_thread, document)
+                && start == end
+                && let Some(insertion_start) = multiline_start.or_else(|| {
+                    end.1
+                        .checked_sub(value.as_units().len() as u32)
+                        .map(|offset| (end.0, offset))
+                })
+            {
+                super::composition::did_insert_composition_text(main_thread, insertion_start, end);
+            }
             hooks::queue_user_edit_tasks(main_thread, document, tasks);
             // NB: The input event is a trusted event named "input" that bubbles, using InputEvent, whose isComposing
             //     attribute says whether an input method is composing in the document.

@@ -8,14 +8,13 @@
 
 //! ProgressEvent, https://xhr.spec.whatwg.org/#interface-progressevent
 
-use core::mem::offset_of;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 
 // https://xhr.spec.whatwg.org/#dictdef-progresseventinit
@@ -36,25 +35,14 @@ pub(crate) struct ProgressEvent {
     total: f64,
 }
 
-impl Inherits<Event> for ProgressEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(ProgressEvent, Event, event);
 
 impl Wrappable for ProgressEvent {}
 
 // https://xhr.spec.whatwg.org/#interface-progressevent
 impl ProgressEvent {
-    pub(crate) fn create(
-        vm: &Vm,
-        realm: Gc<Realm>,
-        event_name: &Utf16String,
-        event_init: ProgressEventInit,
-    ) -> Ref<ProgressEvent> {
-        let event = Event::new::<ProgressEvent>(realm, event_name, &event_init.parent);
+    pub(crate) fn create(vm: &Vm, event_name: &Utf16String, event_init: ProgressEventInit) -> Ref<ProgressEvent> {
+        let event = Event::new::<ProgressEvent>(event_name, &event_init.parent);
         allocate(vm, |_| ProgressEvent {
             event,
             length_computable: event_init.length_computable,
@@ -68,7 +56,7 @@ impl ProgressEvent {
         r#type: Utf16String,
         event_init_dict: ProgressEventInit,
     ) -> WebIdlResult<Ref<ProgressEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
+        Ok(Self::create(cx.vm(), &r#type, event_init_dict))
     }
 
     pub(crate) fn length_computable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {

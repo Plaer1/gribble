@@ -1,8 +1,8 @@
 Dark Reader compatibility policy notice
 
 The six compatibility datasets installed under
-Base/res/ladybird/dark-appearance/ were copied from Dark Reader 4.9.137
-(commit ab711aa8dda6c5adf810d0afc9c6cd5d56d9d0d1) under the MIT license.
+Base/res/ladybird/dark-appearance/ were copied from Dark Reader 4.9.138
+(commit 4284d6f31438beb300a333a2781904ff293c0d6d) under the MIT license.
 Several generator portions in page_appearance.rs (color-matrix coefficients,
 static palette values/mixes, text exclusions and filter stylesheet structure)
 are adapted from 4.9.135 (commit b0934c83efd992e4fa75ae497bff20ac2da8cbe9) under MIT. See the adjacent data LICENSE

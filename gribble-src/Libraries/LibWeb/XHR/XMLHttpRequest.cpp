@@ -27,7 +27,6 @@
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Page/Page.h>
@@ -50,7 +49,7 @@ bool web_rust_xhr_sync_send_is_over(void* sync_send);
 // Called by Bindings/Rust/src/xhr/xml_http_request.rs.
 bool web_xhr_document_is_html_document(DOM::Document const& document);
 Fetch::Infrastructure::Body* web_xhr_document_as_body(Streams::ReadableStream& stream, DOM::Document& document);
-Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject&, Bindings::HostDefined const&, Fetch::Infrastructure::Request*, void* xhr, void* sync_send, u64 request_body_length);
+Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::Request*, void* xhr, void* sync_send, u64 request_body_length);
 void web_xhr_pause_until_sync_send_is_over(void* sync_send);
 DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::ResponseView*, ReadonlyBytes received_bytes, FlatPtr final_mime, bool final_mime_is_html, ReadonlyBytes final_encoding, bool has_final_encoding);
 }
@@ -86,14 +85,11 @@ bool is_synchronous_request_in_progress(URL::URL const& url, StringView method)
 }
 
 // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject& settings_object, Bindings::HostDefined const& host_defined, Fetch::Infrastructure::Request* request, void* xhr, void* sync_send, u64 request_body_length)
+Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::Request* request, void* xhr, void* sync_send, u64 request_body_length)
 {
     GC::Ref<GC::Cell> xhr_cell = *static_cast<GC::Cell*>(xhr);
 
-    dbgln_if(SPAM_DEBUG, "{}XHR send from {} to {}", sync_send ? "\033[33;1mSynchronous\033[0m " : "", settings_object.creation_url, request->url());
-
-    // NB: The host defined data is that of this's relevant realm.
-    Fetch::Fetching::give_request_origin_of_wrapper_world(*request, host_defined);
+    dbgln_if(SPAM_DEBUG, "{}XHR send from {} to {}", sync_send ? "\033[33;1mSynchronous\033[0m " : "", settings_object.creation_url(), request->url());
 
     // 11. If this’s synchronous flag is unset, then:
     if (!sync_send) {
@@ -192,7 +188,7 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
     // 5. If finalMIME is an HTML MIME type, then:
     Optional<Utf16String> charset;
     GC::Ptr<DOM::Document> document;
-    auto& global_scope = HTML::global_window_or_worker_global_scope(relevant_settings_object);
+    auto& global_scope = as<DOM::EventTarget>(relevant_settings_object.global_object_impl());
     auto& page = [&]() -> Page& {
         if (auto* window = as_if<HTML::Window>(&global_scope))
             return window->page();
@@ -209,7 +205,7 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
             charset = Utf16String::from_utf8(*final_encoding_name);
 
         // 5.2. If charset is null, prescan the first 1024 bytes of xhr’s received bytes and if that does not terminate unsuccessfully then let charset be the return value.
-        document = DOM::Document::create(page, global_scope.this_impl());
+        document = DOM::Document::create(page, global_scope);
         if (!charset.has_value())
             if (auto found_charset = HTML::run_prescan_byte_stream_algorithm(received_bytes); found_charset.has_value())
                 charset = Utf16String::from_utf8(*found_charset);
@@ -230,17 +226,16 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
 
     // 6. Otherwise, let document be a document that represents the result of running the XML parser with XML scripting support disabled on xhr’s received bytes. If that fails (unsupported character encoding, namespace well-formedness error, etc.), then return null.
     else {
-        document = DOM::XMLDocument::create(page, global_scope.this_impl(), response->url().value_or({}));
+        document = DOM::Document::create<DOM::XMLDocument>(page, global_scope, response->url().value_or({}));
         if (!Web::build_xml_document(*document, received_bytes, final_encoding_name, XMLScriptingSupport::Disabled))
             return nullptr;
     }
 
     // 7. If charset is null, then set charset to UTF-8.
-    if (!charset.has_value())
-        charset = "UTF-8"_utf16;
-
     // 8. Set document’s encoding to charset.
-    document->set_encoding(move(charset));
+    // INTEROP: Firefox and WebKit keep the encoding determined by the XML parser for XML responses.
+    if (charset.has_value())
+        document->set_encoding(move(charset));
 
     // 9. Set document’s content type to finalMIME.
     auto final_mime_string = Utf16String::from_raw(final_mime);

@@ -18,8 +18,6 @@ use crate::css::style::bridge::element_adjustment_fact as adjustment;
 use crate::css::style::bridge::element_construction_fact as construction;
 use crate::layout::math_formatting_context::MathLayoutKind;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The facts of an element: its element style adjustment facts (see `element_adjustment_fact`) and its construction
 /// facts (see `element_construction_fact`).
 #[derive(Clone, Copy, Default)]
@@ -137,10 +135,6 @@ const LISTED_CLASSES: &[(NodeClassId, ClassFacts)] = &[
         ClassFacts::of(DISALLOW_DISPLAY_CONTENTS, construction::IS_HTML_IMAGE_ELEMENT),
     ),
     (
-        NodeClassId::HTMLInputElement,
-        ClassFacts::construction(construction::IS_HTML_INPUT_ELEMENT),
-    ),
-    (
         NodeClassId::HTMLMediaElement,
         ClassFacts::adjustment(DISALLOW_DISPLAY_CONTENTS | adjustment::REWRITE_INLINE_FLOW),
     ),
@@ -191,12 +185,16 @@ const LISTED_CLASSES: &[(NodeClassId, ClassFacts)] = &[
         ClassFacts::adjustment(adjustment::IS_TABLE),
     ),
     (
-        NodeClassId::HTMLTextAreaElement,
-        ClassFacts::adjustment(DISALLOW_DISPLAY_CONTENTS | adjustment::REWRITE_INLINE_FLOW),
-    ),
-    (
         NodeClassId::HTMLUListElement,
         ClassFacts::construction(QUIRKY_BLOCK_START_MARGIN),
+    ),
+    (
+        NodeClassId::HTMLInputElement,
+        ClassFacts::construction(construction::IS_HTML_INPUT_ELEMENT),
+    ),
+    (
+        NodeClassId::HTMLTextAreaElement,
+        ClassFacts::adjustment(DISALLOW_DISPLAY_CONTENTS | adjustment::REWRITE_INLINE_FLOW),
     ),
     (
         NodeClassId::NavigableContainer,
@@ -474,10 +472,6 @@ const CATEGORIZED_CLASSES: &[(NodeClassId, u8)] = &[
     ),
     (NodeClassId::HTMLFieldSetElement, LISTED | AUTOCAPITALIZE_INHERITING),
     (NodeClassId::HTMLImageElement, FORM_ASSOCIATED),
-    (
-        NodeClassId::HTMLInputElement,
-        LISTED | SUBMITTABLE | RESETTABLE | AUTOCAPITALIZE_INHERITING | HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE,
-    ),
     // https://html.spec.whatwg.org/multipage/rendering.html#the-meter-element-2
     // The meter element is a devolvable widget.
     (NodeClassId::HTMLMeterElement, LABELABLE | DEVOLVABLE),
@@ -494,6 +488,10 @@ const CATEGORIZED_CLASSES: &[(NodeClassId, u8)] = &[
     (
         NodeClassId::HTMLSelectElement,
         LISTED | SUBMITTABLE | RESETTABLE | AUTOCAPITALIZE_INHERITING | LABELABLE | DEVOLVABLE,
+    ),
+    (
+        NodeClassId::HTMLInputElement,
+        LISTED | SUBMITTABLE | RESETTABLE | AUTOCAPITALIZE_INHERITING | HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE,
     ),
     // https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
     // The textarea element is a devolvable widget [...]

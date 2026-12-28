@@ -601,7 +601,7 @@ TEST_CASE(customization_site_gate_write_failure_does_not_publish_memory_state)
         size_t change_count { 0 };
     } observer { settings };
     size_t persist_count = 0;
-    settings.on_persist = [&](JsonValue const&) { ++persist_count; };
+    settings.on_persist = [&] { ++persist_count; };
     auto parsed_url = URL::Parser::basic_parse("https://example.com/"sv);
     VERIFY(parsed_url.has_value());
     auto url = parsed_url.release_value();
@@ -626,7 +626,7 @@ TEST_CASE(customization_site_settings_notify_ui_mirror_only_after_success)
     auto settings = WebView::Settings::create_from_json(JsonValue { JsonObject {} });
     Observer observer { settings };
     size_t persist_count = 0;
-    settings.on_persist = [&](JsonValue const&) { ++persist_count; };
+    settings.on_persist = [&] { ++persist_count; };
     auto url = URL::Parser::basic_parse("https://mirror.example/path"sv);
     VERIFY(url.has_value());
 

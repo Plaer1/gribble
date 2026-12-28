@@ -12,6 +12,7 @@
         "alarms",
         "browserSettings",
         "contextMenus",
+        "contextualIdentities",
         "declarativeNetRequest",
         "dns",
         "idle",
@@ -20,6 +21,7 @@
         "publicSuffix",
         "scripting",
         "storage",
+        "tabGroups",
         "webNavigation",
         "webRequest",
         "webRequestBlocking",
@@ -79,11 +81,6 @@
             "matches": ["*://*.contentscript.localhost/*stops-at-start*"],
             "js": ["content/stop.js", "content/after-stop.js"],
             "run_at": "document_start"
-        },
-        {
-            "matches": ["*://*.contentscript.localhost/*stops-at-start*"],
-            "js": ["content/stopped-end.js"],
-            "run_at": "document_end"
         },
         {
             "matches": ["*://*.executescript.localhost/*after-injection*"],

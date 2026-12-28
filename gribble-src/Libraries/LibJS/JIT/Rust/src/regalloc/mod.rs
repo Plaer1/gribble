@@ -29,8 +29,9 @@
 //!
 //! Loops (see `loops`) keep their registers for what they use: a loop header
 //! leaves the values that the loop only carries through in their stack slots
-//! where they have them already, and inside a loop, the values it reads again
-//! in its next iteration are evicted after those used only after it.
+//! where they have them already or do not fit in the registers, and inside
+//! a loop, the values it reads again in its next iteration are evicted after
+//! those used only after it.
 //!
 //! Cold blocks (see `Block::is_cold`) come last in linear order and cost the
 //! other blocks nothing: they start with the register state of the block
@@ -88,7 +89,7 @@ pub const FPR_BASE: u8 = 32;
 /// How many registers of both classes there are at most.
 const REGISTER_COUNT: usize = 64;
 
-/// What a value's register must be.
+/// What a value's register must be. Tables have the classes in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterClass {
     General,
@@ -533,7 +534,7 @@ pub fn allocate<'w>(graph: &Graph, registers: &RegisterSet, work: &'w Zone) -> R
     let size = Size::of(graph)?;
     let liveness = ValueLiveness::compute(graph, &size, work)?;
     let coalescing = Coalescing::compute(graph, &liveness, work);
-    let loops = Loops::compute(graph, &liveness, work)?;
+    let loops = Loops::compute(graph, registers, &liveness, work)?;
     let allocator = Allocator {
         graph,
         registers,
@@ -695,13 +696,12 @@ impl<'w> Allocator<'_, 'w> {
         }
     }
 
-    /// Whether the loop with the header `block`, if it is one, leaves `value` in its stack slot: a value that has one
-    /// from its definition on and that the loop only carries through, so that its register is free for the loop.
+    /// Whether the loop with the header `block`, if it is one, leaves `value` in its stack slot (see
+    /// `Loops::leaves_in_stack()`).
     fn loop_leaves_in_stack(&self, block: BlockId, value: NodeId) -> bool {
         self.loops
             .headed_by(block)
-            .is_some_and(|loop_| self.loops.carries_through(loop_, value))
-            && self.liveness.needs_spill(value)
+            .is_some_and(|loop_| self.loops.leaves_in_stack(loop_, value))
     }
 
     /// A merge inherits values live on entry, except those left on the stack throughout a loop.
@@ -740,6 +740,8 @@ impl<'w> Allocator<'_, 'w> {
                 for &(register, value) in self.end_contents[predecessor.index()] {
                     if self.inherits_at_merge(block, value) {
                         self.assign_register(register, value);
+                    } else if self.liveness.is_live_in(block, value) {
+                        self.ensure_home(value);
                     }
                 }
             }
@@ -894,6 +896,18 @@ impl<'w> Allocator<'_, 'w> {
             blocked = blocked.with(register);
             self.allocation.locations[inputs_start + index] = Location::Register(register);
         }
+        // The inputs that are in registers already stay there while the other ones get theirs.
+        for index in 0..constrained_inputs {
+            let input = node.inputs[index];
+            if let Some(register) = self.value_registers[input.index()]
+                && matches!(
+                    constraint_of(self, index),
+                    InputConstraint::Register | InputConstraint::RegisterOrConstant
+                )
+            {
+                blocked = blocked.with(register);
+            }
+        }
         for index in 0..constrained_inputs {
             let input = node.inputs[index];
             let constraint = constraint_of(self, index);
@@ -943,22 +957,24 @@ impl<'w> Allocator<'_, 'w> {
         }
 
         // NB: Two-address instructions (like those of x86) write their output
-        //     over their first input, which then needs no copy where it dies
-        //     here. Nodes that may exit keep their inputs for the exit.
-        let first_input = self.allocation.locations[inputs_start..].first().copied();
-        let first_input_register = match first_input {
-            Some(Location::Register(register))
-                if node.frame_state.is_none()
-                    && constraints.reuses_first_input
-                    && is_allocated_value(self.graph, node.inputs[0])
-                    && self.liveness.dies_at(node_id).contains(&node.inputs[0])
-                    && RegisterClass::of_register(register) == RegisterClass::of(node.repr)
-                    && !temps[..temp_count].contains(&register) =>
-            {
-                Some(register)
-            }
-            _ => None,
+        //     over an input, which then needs no copy where it dies here.
+        //     Nodes that may exit keep their inputs for the exit.
+        let reusable_inputs = if node.frame_state.is_none() {
+            constrained_inputs.min(constraints.in_place.input_count())
+        } else {
+            0
         };
+        let reused_register = (0..reusable_inputs).find_map(|index| {
+            let input = node.inputs[index];
+            let Location::Register(register) = self.allocation.locations[inputs_start + index] else {
+                return None;
+            };
+            let is_reusable = is_allocated_value(self.graph, input)
+                && self.liveness.dies_at(node_id).contains(&input)
+                && RegisterClass::of_register(register) == RegisterClass::of(node.repr)
+                && !temps[..temp_count].contains(&register);
+            is_reusable.then_some(register)
+        });
 
         // Pick the output register before recording where exits find their
         // values: a node may exit after writing its output (a check of a value
@@ -966,7 +982,7 @@ impl<'w> Allocator<'_, 'w> {
         let pick_output = |allocator: &mut Self| match constraints.output {
             OutputConstraint::None => None,
             OutputConstraint::Register => Some(
-                first_input_register
+                reused_register
                     .unwrap_or_else(|| allocator.pick_register(node_id, blocked, RegisterClass::of(node.repr))),
             ),
             OutputConstraint::Return => {

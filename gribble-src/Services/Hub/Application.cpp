@@ -660,8 +660,9 @@ void FFI::hub_notify_webdriver_window_created(ReadonlyBytes handle)
     Application::the().WebView::Application::notify_webdriver_window_created(String::from_utf8_without_validation(handle));
 }
 
-void FFI::hub_send_extension_actions_and_shortcuts()
+void FFI::hub_ui_did_start()
 {
+    WebView::ExtensionTabs::ui_did_start();
     Application::the().extensions_did_change();
 }
 
@@ -729,20 +730,19 @@ void Application::show_extension_permission_prompt(WebView::ExtensionPermissionP
     for (auto const& group : prompt.groups)
         groups.append({ .heading = group.heading, .lines = group.lines });
     FFI::async_extension_permission_prompt(ui->service(), Hub::ExtensionPermissionPrompt {
-                                                              .request_id = prompt.request_id,
                                                               .title = prompt.title,
                                                               .intro = prompt.intro,
                                                               .groups = move(groups),
                                                           },
-        [this, request_id = prompt.request_id](auto reply) {
+        m_extension_permission_prompt.track([this, request_id = prompt.request_id](IPC::ReplyOr<bool> reply) {
             answer_extension_permission_prompt(request_id, reply.value_or(false));
-        });
+        }));
 }
 
-void Application::close_extension_permission_prompt(u64 request_id)
+// NB: One prompt shows at a time.
+void Application::close_extension_permission_prompt(u64)
 {
-    if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::ExtensionPermissionPromptClose>(request_id);
+    m_extension_permission_prompt.cancel_all();
 }
 
 void Application::show_extension_notice(String const& title, String const& text)

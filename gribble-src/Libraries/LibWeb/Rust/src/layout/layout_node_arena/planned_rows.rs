@@ -22,10 +22,15 @@ mod planned_style_fact {
     pub(crate) const MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS: u32 = 1 << 7;
     pub(crate) const IS_ABSOLUTELY_POSITIONED: u32 = 1 << 8;
     /// The box has size containment or is a size container, which a box's replaced content facts follow.
-    pub(crate) const HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER: u32 = 1 << 9;
+    pub(crate) const MAY_HAVE_SIZE_CONTAINMENT: u32 = 1 << 9;
     pub(crate) const POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK: u32 = 1 << 10;
     /// The style has `auto` in contain-intrinsic-size, so the box is to remember its size.
     pub(crate) const HAS_AUTO_CONTAIN_INTRINSIC_SIZE: u32 = 1 << 11;
+    pub(crate) const MAY_ISOLATE_ANCESTORS: u32 = 1 << 12;
+    /// The style has a content-visibility other than visible, so the box may skip its contents.
+    pub(crate) const MAY_SKIP_CONTENTS: u32 = 1 << 13;
+    /// The element matches rules for `::first-line`.
+    pub(crate) const MATCHES_FIRST_LINE_RULES: u32 = 1 << 14;
     /// Where the SVG paint resource kinds the row enrolls start, in the bits above the others.
     pub(crate) const SVG_PAINT_RESOURCE_KINDS_SHIFT: u32 = 16;
 }
@@ -33,10 +38,13 @@ mod planned_style_fact {
 /// The facts of [`planned_style_fact`] `style` says whatever the kind of the box it styles, for
 /// [`planned_style_facts_for_kind`] to complete: [`planned_style_fact::MAKES_SCROLL_CONTAINER`] where its overflow
 /// values make a scroll container, and the SVG paint resource kinds of its fill and stroke as if it styled an SVG path.
-pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>) -> u32 {
+pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>, matches_first_line_rules: bool) -> u32 {
     use crate::painting::svg_paint_resources::SvgPaintResourceKind;
     use planned_style_fact::*;
     let mut facts: u32 = 0;
+    if matches_first_line_rules {
+        facts |= MATCHES_FIRST_LINE_RULES;
+    }
     if !style.anchor().anchor_names.as_slice().is_empty() {
         facts |= HAS_ANCHOR_NAMES;
     }
@@ -48,6 +56,9 @@ pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>) -> u32 {
     }
     if style.content_visibility() == crate::css::css_enums::content_visibility::AUTO {
         facts |= HAS_AUTO_CONTENT_VISIBILITY;
+    }
+    if style.content_visibility() != crate::css::css_enums::content_visibility::VISIBLE {
+        facts |= MAY_SKIP_CONTENTS;
     }
     if style.contain_intrinsic_width_has_auto() || style.contain_intrinsic_height_has_auto() {
         facts |= HAS_AUTO_CONTAIN_INTRINSIC_SIZE;
@@ -69,8 +80,14 @@ pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>) -> u32 {
     if style.is_absolutely_positioned() {
         facts |= IS_ABSOLUTELY_POSITIONED;
     }
-    if style.has_size_containment() || style.is_size_container() {
-        facts |= HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER;
+    if style.has_size_containment()
+        || style.is_size_container()
+        || style.content_visibility() == crate::css::css_enums::content_visibility::AUTO
+    {
+        facts |= MAY_HAVE_SIZE_CONTAINMENT;
+    }
+    if crate::painting::style_queries::may_isolate_ancestors(style) {
+        facts |= MAY_ISOLATE_ANCESTORS;
     }
     let effects = style.effects();
     let mut kinds = 0u8;
@@ -161,7 +178,7 @@ pub(crate) fn planned_style_flags(style_facts: u32) -> u32 {
 /// notes once for all rows of a plan (see [`LayoutNodeArena::note_planned_style_may_have_facts`]).
 pub(crate) fn planned_style_may_have_facts(style_facts: u32) -> u32 {
     use planned_style_fact::*;
-    style_facts & (HAS_AUTO_CONTENT_VISIBILITY | HAS_SCROLL_SNAP_AREA)
+    style_facts & (HAS_AUTO_CONTENT_VISIBILITY | HAS_SCROLL_SNAP_AREA | MAY_ISOLATE_ANCESTORS | MAY_SKIP_CONTENTS)
 }
 
 /// Whether a row stamped completely by a plan, `row`, with a record whose facts are `style_facts` (see
@@ -170,7 +187,7 @@ fn planned_row_enrolls_for_replaced_content_facts(row: &NodeData, style_facts: u
     let kind = row.kind.get();
     (super::super::node_facts::node_may_have_replaced_content_facts(row)
         || (super::super::node_facts::kind_is_box(kind)
-            && style_facts & planned_style_fact::HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER != 0))
+            && style_facts & planned_style_fact::MAY_HAVE_SIZE_CONTAINMENT != 0))
         && kind != NodeKind::SVGSVGBox
 }
 
@@ -193,7 +210,7 @@ fn planned_row_needs_containing_block_flags(row: &NodeData, style_facts: u32) ->
 /// [`LayoutNodeArena::note_planned_element_row_style`], or derive what attaching it derives with
 /// [`LayoutNodeArena::note_planned_child_attached_with_derived_facts`]: a row whose containing block flags depend
 /// on the attached box, is absolutely positioned, enrolls for a sync, holds SVG paint resources, trims lines,
-/// remembers its size, is a scroll container or is the document element's. Any other row of a planned parent takes
+/// matches rules for `::first-line`, remembers its size, is a scroll container or is the document element's. Any other row of a planned parent takes
 /// nothing from either.
 pub(crate) fn planned_element_row_notes_its_style(row: &NodeData, style_facts: u32) -> bool {
     use planned_style_fact::*;
@@ -202,6 +219,7 @@ pub(crate) fn planned_element_row_notes_its_style(row: &NodeData, style_facts: u
             | HAS_TEXT_BOX_TRIM
             | MAKES_SCROLL_CONTAINER
             | HAS_AUTO_CONTAIN_INTRINSIC_SIZE
+            | MATCHES_FIRST_LINE_RULES
             | (u32::from(u8::MAX) << SVG_PAINT_RESOURCE_KINDS_SHIFT))
         != 0
         || row.flags.get() & NodeFlag::IsDocumentElement as u32 != 0
@@ -243,6 +261,9 @@ impl LayoutNodeArena {
         if style_facts & HAS_TEXT_BOX_TRIM != 0 {
             self.pending_text_box_trim.insert(slot);
         }
+        if style_facts & MATCHES_FIRST_LINE_RULES != 0 {
+            self.note_first_line_rules(slot);
+        }
         if style_facts & HAS_AUTO_CONTAIN_INTRINSIC_SIZE != 0 {
             self.rows_remembering_their_size.insert(slot);
             self.rows_enrolled_since_sizes_were_recorded.insert(slot);
@@ -262,7 +283,9 @@ impl LayoutNodeArena {
     pub(crate) fn note_planned_style_may_have_facts(&mut self, facts: u32) {
         use planned_style_fact::*;
         self.may_have_auto_content_visibility |= facts & HAS_AUTO_CONTENT_VISIBILITY != 0;
+        self.may_skip_contents |= facts & MAY_SKIP_CONTENTS != 0;
         self.may_have_scroll_snap_areas |= facts & HAS_SCROLL_SNAP_AREA != 0;
+        self.may_have_blending_or_backdrop_filters |= facts & MAY_ISOLATE_ANCESTORS != 0;
     }
 
     /// Binds the rows of `rows`, each a row a build stamped completely for the element or text node it is listed with,
@@ -761,6 +784,7 @@ impl LayoutNodeArena {
     /// order.
     pub(crate) fn note_kept_child_moved(&mut self, parent: NodeSlotId, child: NodeSlotId) {
         self.note_layout_subtree_attached(child);
+        self.forget_recently_invalidated_ancestors();
         self.note_child_attached(parent, child);
     }
 
@@ -769,7 +793,7 @@ impl LayoutNodeArena {
     pub(crate) fn note_child_list_restructured(&mut self, parent: NodeSlotId) {
         self.invalidate_self_and_ancestors(
             parent,
-            AncestorInvalidation::StructuralChanges(1),
+            AncestorInvalidation::ChildListChange,
             AncestorIntrinsicSizes::Reset,
         );
     }

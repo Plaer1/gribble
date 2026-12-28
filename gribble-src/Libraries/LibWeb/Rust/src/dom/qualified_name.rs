@@ -18,7 +18,6 @@ use core::ptr::NonNull;
 
 use hashbrown::HashTable;
 
-use super::character_data::units_of_view;
 use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::OptionalFlyStringField;
@@ -26,6 +25,7 @@ use super::strings::code_units;
 use super::strings::string_hash;
 use super::strings::units_contain_ascii_uppercase;
 use super::strings::units_equal_ascii;
+use super::strings::units_of_view;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
@@ -78,6 +78,9 @@ pub(super) const LOCAL_NAME_IS_SLOT: u16 = 1 << 5;
 pub(super) const LOCAL_NAME_IS_READ_BY_INPUT_RESET: u16 = 1 << 6;
 /// The name is that of the id attribute, without a namespace.
 pub(super) const LOCAL_NAME_IS_ID: u16 = 1 << 7;
+/// The name is that of an ARIA attribute that reflects elements, without a namespace, whose explicitly set
+/// attr-elements a change to it resets.
+pub(super) const LOCAL_NAME_REFLECTS_ARIA_ELEMENTS: u16 = 1 << 8;
 /// The name is that of the dir attribute, without a namespace.
 pub(super) const LOCAL_NAME_IS_DIR: u16 = 1 << 9;
 /// The attribute change steps of every element act on each change to an attribute with the name, which has no
@@ -126,11 +129,9 @@ fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) ->
         _ => 0,
     };
     let step_facts = match ascii {
-        // The names DOM::Element::attribute_changed() acts on.
-        b"blocking" | b"name" | b"class" | b"style" | b"dir" | b"lang" | b"part" | b"exportparts" => {
-            LOCAL_NAME_HAS_BASE_STEPS
-        }
-        // The ARIA attributes that reflect elements, whose explicitly set attr-elements their changes reset.
+        // The names element::attribute_change_steps() acts on.
+        b"class" | b"style" | b"dir" | b"lang" | b"part" | b"exportparts" => LOCAL_NAME_HAS_BASE_STEPS,
+        // https://w3c.github.io/aria/#ARIAMixin
         b"aria-activedescendant"
         | b"aria-controls"
         | b"aria-describedby"
@@ -138,15 +139,15 @@ fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) ->
         | b"aria-errormessage"
         | b"aria-flowto"
         | b"aria-labelledby"
-        | b"aria-owns" => LOCAL_NAME_HAS_BASE_STEPS,
+        | b"aria-owns" => LOCAL_NAME_REFLECTS_ARIA_ELEMENTS,
         // NB: The steps for an element's id do nothing where the value stays the same.
-        // The names DOM::Element::run_attribute_change_steps() acts on: the spell checking state, and table spans.
-        b"id" | b"spellcheck" | b"readonly" | b"disabled" | b"type" | b"contenteditable" | b"colspan" | b"rowspan"
-        | b"span" => LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE,
-        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes
-        b"nonce" => LOCAL_NAME_HAS_BASE_STEPS,
-        // The names HTML::HTMLElement::attribute_changed() acts on, and its event handler content attributes.
-        b"inert" | b"inputmode" | b"popover" => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
+        // The names element::run_attribute_change_steps() acts on: the spell checking state, and table spans.
+        b"id" | b"spellcheck" | b"readonly" | b"disabled" | b"type" | b"colspan" | b"rowspan" | b"span" => {
+            LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE
+        }
+        b"contenteditable" => LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE | LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
+        // The names html_element::attribute_change_steps() acts on, and the event handler content attributes.
+        b"blocking" | b"inert" | b"inputmode" | b"nonce" | b"popover" => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
         _ if ascii.starts_with(b"on") => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
         _ => 0,
     };

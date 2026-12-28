@@ -16,7 +16,7 @@ namespace Web::HTML {
 
 // https://wicg.github.io/ua-client-hints/#navigatoruadata
 class NavigatorUAData final : public Bindings::GCAllocatedWrappable {
-    WEB_WRAPPABLE(NavigatorUAData, Bindings::GCAllocatedWrappable);
+    GC_CELL(NavigatorUAData, Bindings::GCAllocatedWrappable);
     GC_DECLARE_ALLOCATOR(NavigatorUAData);
 
 public:

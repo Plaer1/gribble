@@ -183,9 +183,9 @@ ErrorOr<void> DocumentScriptRuntime::run_stage(DocumentScriptRunStage stage)
     if (requested_stage_index != m_next_stage_index)
         return Error::from_string_literal("Document script stages must run in Start, End, Idle order");
 
-    auto browsing_context = m_document->browsing_context();
+    auto navigable = m_document->navigable();
     URLMatcherFrameContext frame_context {
-        .is_subframe = !browsing_context->is_top_level(),
+        .is_subframe = !navigable->is_top_level_traversable(),
         .allow_inherited_about_match = false,
         .trusted_initiator_url = {},
     };

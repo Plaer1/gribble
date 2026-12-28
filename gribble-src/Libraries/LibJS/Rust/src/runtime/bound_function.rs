@@ -11,19 +11,17 @@ use ak::Utf16String;
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::function_object::FUNCTION_LENGTH_AND_NAME_SLOTS;
-use crate::layout::member::Member;
+use crate::layout::member::{Member, RecordedCell, ValueStorageSlot};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethods, StackFrameInfo, allocate_object};
 use crate::runtime::realm::Realm;
-use crate::runtime::value_storage;
 
 #[repr(C)]
 #[derive(Trace)]
@@ -33,7 +31,7 @@ pub struct BoundFunction {
     #[gc(untraced = "the object traces its inline named storage")]
     inline_named_storage: [Cell<Value>; FUNCTION_LENGTH_AND_NAME_SLOTS],
     bound_target_function: Member<FunctionObject>, // [[BoundTargetFunction]]
-    bound_this: Cell<Value>,                       // [[BoundThis]]
+    bound_this: RecordedCell<Value>,               // [[BoundThis]]
     bound_arguments: BoundArguments,               // [[BoundArguments]]
 }
 
@@ -42,24 +40,10 @@ const _: () = assert!(!core::mem::needs_drop::<BoundFunction>());
 
 /// The bound arguments of a bound function, which never change once they are set: `count` values in value storage, or
 /// none and a null pointer.
+#[derive(Trace)]
 struct BoundArguments {
-    values: Cell<*mut Value>,
+    values: ValueStorageSlot,
     count: Cell<u32>,
-}
-
-// SAFETY: Visits every bound argument, and the cell they are in.
-unsafe impl Trace for BoundArguments {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        let values = self.values.get();
-        if values.is_null() {
-            return;
-        }
-        // SAFETY: The storage holds `count` values, which nothing changes once they are set.
-        visitor.visit_values(unsafe { ak::slice_from_raw_parts(values, self.count.get() as usize) });
-        // SAFETY: The values are storage that value_storage::allocate() returned.
-        let storage = unsafe { value_storage::cell(values) };
-        visitor.visit_interior_pointer(&self.values, storage);
-    }
 }
 
 pub static BOUND_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
@@ -167,9 +151,9 @@ impl BoundFunction {
             base,
             inline_named_storage: [const { Cell::new(Value::UNDEFINED) }; FUNCTION_LENGTH_AND_NAME_SLOTS],
             bound_target_function: Member::new(target_function),
-            bound_this: Cell::new(bound_this),
+            bound_this: RecordedCell::new(bound_this),
             bound_arguments: BoundArguments {
-                values: Cell::new(core::ptr::null_mut()),
+                values: ValueStorageSlot::null(),
                 count: Cell::new(0),
             },
         });
@@ -177,10 +161,12 @@ impl BoundFunction {
         //     never collects garbage.
         if !bound_arguments.is_empty() {
             let count = u32::try_from(bound_arguments.len()).expect("the bound argument count fits in u32");
-            let values = value_storage::allocate(vm.heap(), count, Value::UNDEFINED);
+            let values = object
+                .bound_arguments
+                .values
+                .allocate(vm.heap(), count, Value::UNDEFINED);
             // SAFETY: The new storage has room for `count` values, and is other memory than the arguments.
             unsafe { core::ptr::copy_nonoverlapping(bound_arguments.as_ptr(), values, bound_arguments.len()) };
-            object.bound_arguments.values.set(values);
             object.bound_arguments.count.set(count);
         }
 

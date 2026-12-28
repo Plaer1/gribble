@@ -64,6 +64,7 @@ use crate::snapshot::ConstructTarget;
 use crate::snapshot::Forwarding;
 use crate::snapshot::Intrinsic;
 use crate::snapshot::NativeCallTarget;
+use crate::snapshot::Snapshot;
 use crate::snapshot::SuperConstructTarget;
 use crate::snapshot::call_feedback_flags;
 use ak::Zone;
@@ -668,7 +669,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let is_construct = matches!(instruction, Instruction::CallConstruct { .. });
         let call = GenericCall {
             native: feedback
-                .and_then(|feedback| feedback.native_call_of_generic_call())
+                .and_then(|feedback| feedback.native_call_of_generic_call(self.snapshot))
                 .filter(|(_, call_function)| !is_construct || call_function.is_none()),
             intrinsic: feedback
                 .filter(|_| !is_construct)
@@ -726,7 +727,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     /// Whether a direct or native call takes its operands `inputs` as the
-    /// inputs of its node in registers.
+    /// inputs of its node in registers or as constants.
     fn call_takes_inputs(&self, inputs: &[Operand]) -> bool {
         !self.function.is_virtual()
             && inputs.len() <= crate::codegen::DIRECT_CALL_MAX_INPUTS
@@ -789,7 +790,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             self.embed(function);
             return Ok(None);
         }
-        let Some(target) = feedback.direct_call else {
+        let Some(target) = self.snapshot.optional(feedback.direct_call) else {
             return self.try_direct_call_of_constant(instruction);
         };
         // NB: The index of an environment template is one in the list of the
@@ -909,8 +910,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         else {
             return Ok(None);
         };
-        let Some(native) = feedback
-            .forwarded
+        let Some(native) = self
+            .snapshot
+            .optional(feedback.forwarded)
             .filter(|forwarded| forwarded.forwarding == Forwarding::Call)
             .and_then(|forwarded| forwarded.native_call)
             .filter(|native| native.entry.is_some())
@@ -1045,24 +1047,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if without_frames.is_some() && !constant_callee && !self.may_speculate(ExitKind::BadCallTarget) {
             return Ok(None);
         }
-        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
-        let slot_count = u64::from(target.registers_and_locals_and_constants_count)
-            + u64::from((*argument_count).max(target.function.formal_parameter_count));
-        self.reserve_call_frame(slots_offset + 8 * slot_count);
-        // NB: Calls of closures check the callee's shared data. The code
-        //     must not keep the closure the site saw first alive, with all
-        //     its environment holds.
-        if target.closures {
-            self.embed(target.function.shared_data);
-        } else {
-            self.embed(target.function.function);
-            self.embed_frame_fields(target.function_fields);
-        }
-        self.embed(target.executable);
-        self.embed(target.function.realm);
-        if target.function.uses_this && !target.function.strict {
-            self.embed(target.function.global_this);
-        }
         if let Some(index) = target.environment {
             let snapshot = self.snapshot;
             let Some(template) = snapshot[self.function.executable.environment_templates].get(index as usize) else {
@@ -1072,8 +1056,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.embed(*cell);
             }
         }
-        let index = u32::try_from(self.graph.direct_call_targets.len()).expect("target count fits in u32");
-        self.graph.direct_call_targets.push(target);
+        let index = self.add_direct_call_target(target, *argument_count);
         if let Some(inlined_frame_bytes) = without_frames {
             if !constant_callee {
                 self.check_call_without_frames_target(*callee, target)?;
@@ -1084,6 +1067,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 inlined_frame_bytes,
                 stores_operands: false,
                 target: index,
+                is_proxy_get: false,
             };
             return self
                 .build_call_without_inlined_frames(instruction, op, &inputs)
@@ -1099,9 +1083,69 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             inlined_frame_bytes: 0,
             stores_operands: stores_operands && !inputs.is_empty(),
             target: index,
+            is_proxy_get: false,
         };
         self.build_generic_node_with_inputs(instruction, info, op, &inputs, None)
             .map(Some)
+    }
+
+    /// Adds `target` to the graph's `direct_call_targets`, for a direct call with `argument_count` arguments, and
+    /// returns its index there. Embeds what the call's code refers to, but for the cells of an environment template.
+    fn add_direct_call_target(&mut self, target: crate::snapshot::DirectCallTarget, argument_count: u32) -> u32 {
+        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+        let slot_count = u64::from(target.registers_and_locals_and_constants_count)
+            + u64::from(argument_count.max(target.function.formal_parameter_count));
+        self.reserve_call_frame(slots_offset + 8 * slot_count);
+        // NB: Calls of closures check the callee's shared data. The code
+        //     must not keep the closure the site saw first alive, with all
+        //     its environment holds.
+        if target.closures {
+            self.embed(target.function.shared_data);
+        } else {
+            self.embed(target.function.function);
+            self.embed_frame_fields(target.function_fields);
+        }
+        self.embed(target.executable);
+        self.embed(target.function.realm);
+        if target.function.uses_this && !target.function.strict {
+            self.embed(target.function.global_this);
+        }
+        let index = u32::try_from(self.graph.direct_call_targets.len()).expect("target count fits in u32");
+        self.graph.direct_call_targets.push(target);
+        index
+    }
+
+    /// A `CallDirect` node for the accessor function or (if `is_proxy_get`) proxy trap `target`, which checks established
+    /// that the property access being built calls, with the object `this` as its `this` value. Its frame state resumes
+    /// after the instruction with the result in `dst`. It runs without the frames of `inlined_frame_bytes` of the inlined
+    /// calls it is in (see `accessor_inlined_frame_bytes()`).
+    pub(super) fn emit_direct_accessor_call(
+        &mut self,
+        target: crate::snapshot::DirectCallTarget,
+        this: NodeId,
+        arguments: &[NodeId],
+        dst: Operand,
+        inlined_frame_bytes: u32,
+        is_proxy_get: bool,
+    ) -> NodeId {
+        let function = self.boxed_object(target.function.function);
+        let function = self.constant(function);
+        let mut inputs = ZoneVec::with_capacity_in(2 + arguments.len(), self.work);
+        inputs.extend([function, this]);
+        inputs.extend_from_slice(arguments);
+        let argument_count = u32::try_from(arguments.len()).expect("argument count fits in u32");
+        let op = Op::CallDirect {
+            executable: self.function.index,
+            pc: self.function.pc,
+            inlined_frame_bytes,
+            stores_operands: false,
+            target: self.add_direct_call_target(target, argument_count),
+            is_proxy_get,
+        };
+        let node = self.emit(op, &inputs, Some(Repr::Tagged));
+        let frame_state = self.resume_after_frame_state(dst.raw());
+        self.graph.nodes[node.index()].frame_state = Some(frame_state);
+        node
     }
 
     /// Checks that the callee of a direct call of `target` that runs without
@@ -1344,7 +1388,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             let callback = self
                 .call_feedback(*call_feedback)
                 .filter(|feedback| feedback.inline_executable == Some(index))
-                .and_then(|feedback| forwarded_callback(&feedback));
+                .and_then(|feedback| forwarded_callback(self.snapshot, &feedback));
             let call = call_site(self, index, callback);
             if let Some(flow) = self.inline_call(call)? {
                 return Ok(Some(flow));
@@ -1376,14 +1420,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         };
         if let Some(index) = feedback.inline_executable {
             let closures = feedback.flags & call_feedback_flags::POLYMORPHIC != 0;
-            return checked_call(self, index, closures, forwarded_callback(&feedback));
+            return checked_call(self, index, closures, forwarded_callback(self.snapshot, &feedback));
         }
-        if feedback.forwarded.is_none()
+        if feedback.forwarded.is_empty()
             && let Some(flow) = self.try_inline_constant_callee(instruction)?
         {
             return Ok(Some(flow));
         }
-        let Some(forwarded) = feedback.forwarded else {
+        let Some(forwarded) = self.snapshot.optional(feedback.forwarded) else {
             return Ok(None);
         };
         let Some(index) = forwarded.inline_executable else {
@@ -1563,16 +1607,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         else {
             return Ok(None);
         };
-        if let Some(index) = self.constant_inlinable_function(*callee) {
-            let call = InlinedCallSite::new(
-                index,
-                InlineValue::Operand(*this_value),
-                self.inline_operands(arguments),
-                *argument_count,
-                *dst,
-            );
-            return self.inline_call(call);
-        }
         let Some(index) = self.constant_inlinable_function(*this_value) else {
             return Ok(None);
         };
@@ -2933,6 +2967,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Ok(Some(Flow::Continue))
     }
 
+    /// `value`, with the empty value made `undefined`, like returns do.
+    pub(super) fn empty_to_undefined(&mut self, value: NodeId) -> NodeId {
+        if self.graph.constant_value(value) == Some(value::EMPTY) {
+            return self.constant(value::UNDEFINED);
+        }
+        if self.graph.is_never_empty(value) {
+            return value;
+        }
+        self.emit(Op::EmptyToUndefined, &[value], Some(Repr::Tagged))
+    }
+
     /// Ends the current block of an inlined callee with a return of `value`
     /// to the continuation in the caller.
     pub(super) fn build_inline_return(
@@ -2956,12 +3001,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         } else if !empty_is_undefined {
             value
         } else {
-            match self.graph.constant_value(value) {
-                Some(value::EMPTY) => self.constant(value::UNDEFINED),
-                Some(_) => value,
-                None if self.graph.node(value).op.never_empty() => value,
-                None => self.emit(Op::EmptyToUndefined, &[value], Some(Repr::Tagged)),
-            }
+            self.empty_to_undefined(value)
         };
         let continuation = match self.function.inline.as_ref().and_then(|call| call.continuation) {
             Some(continuation) => continuation,
@@ -2991,9 +3031,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 /// The callback a call of a builtin that takes callbacks passed it, which such builtins record as forwarded calls, as
 /// the feedback of a call site whose single callee it is: the builtin's calls of its callback are built like the calls
 /// of such a site. Callbacks that were closures of one function are its callees like those of a site that saw them.
-fn forwarded_callback(feedback: &CallFeedbackSnapshot) -> Option<CallFeedbackSnapshot> {
-    let forwarded = feedback
-        .forwarded
+fn forwarded_callback(snapshot: &Snapshot, feedback: &CallFeedbackSnapshot) -> Option<CallFeedbackSnapshot> {
+    let forwarded = snapshot
+        .optional(feedback.forwarded)
         .filter(|forwarded| forwarded.forwarding == Forwarding::Callback)?;
     let closures = feedback.flags & call_feedback_flags::FORWARDED_CLOSURES != 0;
     Some(CallFeedbackSnapshot {

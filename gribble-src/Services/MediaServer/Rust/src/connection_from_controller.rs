@@ -4,14 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::connection_from_client::{ConnectionFromClient, ProcessHooks, find_connection};
+use crate::connection_from_client::{ConnectionFromClient, ProcessHooks, newest_connection};
 use crate::ipc_types::media_server_control::{self, messages};
 use crate::ipc_types::media_server_control_client::{self, messages as client_messages};
+use crate::remote_video_decoder::{CapabilitiesCallback, RemoteVideoDecoder};
 use ak::error::Error;
+use libaudio_rust::client_connection::AudioServerEnd;
 use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak};
 use libipc_rust::transport::{Transport, TransportCallback};
 use libipc_rust::wire::{EndpointMessage, Misbehavior};
-use libipc_rust::{Connection, DispatcherSlot, TransportHandle};
+use libipc_rust::{ChannelEnd, Connection, DispatcherSlot, Reply};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -34,11 +36,6 @@ pub struct ConnectionFromController {
     process_hooks: ProcessHooks,
     connection: Arc<ControllerConnection>,
     dispatcher: ControllerDispatcherSlot,
-}
-
-fn transport_from(handle: Option<TransportHandle>, failure: &'static str) -> Result<Transport, Error> {
-    let handle = handle.ok_or_else(|| Error::from_string_literal(failure))?;
-    Transport::from_handle(handle.0).map_err(Error::from)
 }
 
 impl ConnectionFromController {
@@ -79,32 +76,31 @@ impl ConnectionFromController {
         (self.process_hooks.terminate_immediately)(0);
     }
 
-    // Asks the Browser for this server's connection to the AudioServer. The callback runs on this thread when the
-    // answer arrives.
-    pub fn request_audio_server_transport(&self, callback: TransportCallback) {
-        let result = self
-            .connection
-            .call(client_messages::RequestAudioServerConnection, move |response| {
-                let handle = response.ok().and_then(|response| response.handle);
-                callback(transport_from(handle, "The Browser did not connect an audio server"));
-            });
-        if let Err(unsent) = result {
-            unsent.fail();
-        }
+    // Has the Browser hand the client to the AudioServer, or drop it.
+    pub fn connect_to_audio_server(&self, client: AudioServerEnd) {
+        self.post(client_messages::RequestAudioServerConnection { client });
     }
 
-    // Asks the Browser for this server's connection to its VideoDecoderServer. The Browser answers once it has one,
-    // and the callback runs on this thread when the answer arrives.
+    // Has the Browser hand a client to this server's VideoDecoderServer, once it has one. The callback gets the transport
+    // of the client then, on this thread, so that its user does not count the wait for the server as the server's own.
     pub fn request_video_decoder_server_transport(&self, callback: TransportCallback) {
-        let result = self
-            .connection
-            .call(client_messages::RequestVideoDecoderServerConnection, move |response| {
-                let handle = response.ok().and_then(|response| response.handle);
-                callback(transport_from(
-                    handle,
-                    "The Browser did not connect a video decoder server",
-                ));
-            });
+        let (transport, client) = match ChannelEnd::with_transport_of_peer() {
+            Ok(channel) => channel,
+            Err(error) => {
+                callback(Err(error.into()));
+                return;
+            }
+        };
+        let result = self.connection.call(
+            client_messages::RequestVideoDecoderServerConnection { client },
+            move |response| {
+                callback(
+                    response
+                        .map(|_| transport)
+                        .map_err(|_| Error::from_string_literal("The Browser did not connect a video decoder server")),
+                );
+            },
+        );
         if let Err(unsent) = result {
             unsent.fail();
         }
@@ -113,41 +109,53 @@ impl ConnectionFromController {
     pub fn report_unresponsive_video_decoder_server(&self) {
         self.post(client_messages::VideoDecoderServerUnresponsive);
     }
+
+    pub fn request_video_decoder_capabilities(&self, callback: CapabilitiesCallback) {
+        let result = self
+            .connection
+            .call(client_messages::RequestVideoDecoderCapabilities, move |response| {
+                callback(response.ok().and_then(|response| response.capabilities));
+            });
+        if let Err(unsent) = result {
+            unsent.fail();
+        }
+    }
 }
 
 impl media_server_control::Handler for Rc<ConnectionFromController> {
     fn connect_new_client(
         &mut self,
-        _: messages::ConnectNewClient,
-    ) -> Result<messages::ConnectNewClientResponse, Misbehavior> {
-        let connection = match ConnectionFromClient::create_renderer_connection(&self.event_loop, self.process_hooks) {
-            Ok(connection) => connection,
-            Err(error) => {
-                ak::dbgln!("Failed to connect a media client: {}", error);
-                return Ok(messages::ConnectNewClientResponse {
-                    handle: None,
-                    client_id: -1,
-                });
+        message: messages::ConnectNewClient,
+        reply: Reply<messages::ConnectNewClientResponse>,
+    ) -> Result<(), Misbehavior> {
+        match message.client.into_transport() {
+            // The connections of this thread own the new one until its peer disconnects.
+            Ok(transport) => {
+                ConnectionFromClient::create(transport, self.event_loop.clone(), self.process_hooks);
             }
-        };
-        Ok(messages::ConnectNewClientResponse {
-            handle: Some(connection.handle),
-            client_id: connection.client_id,
-        })
+            Err(error) => ak::dbgln!("Failed to connect a media client: {}", error),
+        }
+        reply.send(messages::ConnectNewClientResponse);
+        Ok(())
     }
 
     fn connect_video_presentation_channel(
         &mut self,
         message: messages::ConnectVideoPresentationChannel,
     ) -> Result<(), Misbehavior> {
-        let Some(renderer) = find_connection(message.client_id) else {
-            ak::dbgln!(
-                "MediaServer: No renderer connection {} to take a video presentation channel",
-                message.client_id
-            );
+        let Some(renderer) = newest_connection() else {
+            ak::dbgln!("MediaServer: No renderer connection to take a video presentation channel");
             return Ok(());
         };
-        renderer.install_video_presentation_channel(message.handle);
+        renderer.install_video_presentation_channel(message.client);
+        Ok(())
+    }
+
+    fn set_video_decoder_capabilities(
+        &mut self,
+        message: messages::SetVideoDecoderCapabilities,
+    ) -> Result<(), Misbehavior> {
+        RemoteVideoDecoder::set_capabilities(message.capabilities.as_deref());
         Ok(())
     }
 

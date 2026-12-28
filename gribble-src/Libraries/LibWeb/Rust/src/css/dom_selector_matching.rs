@@ -9,8 +9,7 @@
 //!
 //! A query's selectors are matched by the one selector evaluator with the live DOM as its subject, and a query plan
 //! holds what its selectors tell it ahead of walking. A query reads the DOM where it stands: nothing is mirrored for
-//! it and the style engine is not consulted. Every fact a selector tests is asked of the DOM through the callbacks the
-//! host passes in.
+//! it and the style engine is not consulted.
 //!
 //! A query borrows the nodes it reads for as long as it runs, which the DOM must not change for, see Node. Before a
 //! query can read an element's style attribute, it must be written back if script has changed the element's inline
@@ -19,74 +18,56 @@
 //! element it was matching, see synchronize_style_attribute(). The elements before that one matched without reading
 //! that element's style attribute, so their answers stand.
 
-use crate::css::ffi_support::OwnedBox;
-use std::ffi::c_void;
-use std::ptr::NonNull;
-
+use crate::dom::bindings::{OnMainThreadByContract, main_thread_and_node};
 use crate::dom::child_index::ChildIndexAmong;
 use crate::dom::child_index::child_index;
 use crate::dom::child_index::child_index_from_end;
 use crate::dom::element::Element;
 use crate::dom::element_core::Attribute;
+use crate::dom::hooks;
 use crate::dom::language;
 use crate::dom::node::Node;
-use crate::dom::node::NodeCell;
+use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::FlyStringField;
 use crate::dom::strings::StringField;
 use crate::html::custom_states;
+use crate::html::directionality::directionality;
+use crate::html::html_element::computed_heading_level;
 use crate::stage::MainThread;
 
+use core::ops::ControlFlow;
 use smallvec::SmallVec;
 
 use super::css_tokenizer::TokenizerInput;
-use super::selector::RustSelector;
+use super::selector::AttributeCaseType;
+use super::selector::SelectorRef;
 use super::selector::SimpleSelector;
 use super::style::fast_hash::FastMap as HashMap;
 use super::style::index::StyleAtomID;
 use super::style::input_types::StateFact;
 use super::style::selector::NthPosition;
+use super::style::selector::attribute_value_matches;
 use super::style::selector_evaluation::ElementFeatures;
 use super::style::selector_evaluation::SelectorBindings;
 use super::style::selector_evaluation::SelectorEvaluator;
 use super::style::selector_evaluation::SelectorSubject;
 use super::style::selector_evaluation::SelectorTree;
 
-/// What the matcher asks of the DOM that the nodes' cores do not tell it. Every node is a live node for the duration of
-/// the query, and every node a callback returns is one too, or null for none. No callback changes the DOM, but for
-/// synchronize_style_attribute, which a query never calls.
-#[repr(C)]
-pub struct FfiDomSelectorCallbacks {
-    /// Writes the declarations of the element's inline style to its style attribute, as C++ does before the attribute
-    /// is read, which changes the element's attribute list. Only called through synchronize_style_attribute(), between
-    /// two runs of a query.
-    pub synchronize_style_attribute: unsafe extern "C" fn(element: &NodeCell),
-    /// The interned identity of the element's directionality: `ltr` or `rtl`.
-    pub directionality: unsafe extern "C" fn(element: &NodeCell) -> usize,
-    /// The element's heading level, or zero when it is not a heading.
-    pub heading_level: unsafe extern "C" fn(element: &NodeCell) -> u32,
-}
-
-/// A live node the query names. C++ sees an opaque pointer since the GC plugin rejects a raw cell pointer field.
-#[repr(transparent)]
-pub struct FfiQueryNode(*const NodeCell);
-
 /// One selector query: the compiled selectors, and the context `:scope` and `:host` are resolved in.
-#[repr(C)]
-pub struct FfiDomSelectorQuery {
-    pub program: *const DomSelectorProgram,
-    pub callbacks: *const FfiDomSelectorCallbacks,
+#[derive(Clone, Copy)]
+pub(crate) struct DomSelectorQuery<'a> {
+    pub(crate) program: &'a DomSelectorProgram,
     /// The scoping root of the query.
-    pub scope: FfiQueryNode,
+    pub(crate) scope: NodeRef,
     /// Whether ids and classes compare ASCII case-insensitively, as they do in a quirks-mode document.
-    pub ids_and_classes_ignore_case: bool,
+    pub(crate) ids_and_classes_ignore_case: bool,
 }
 
 /// Where the matches of a query lie relative to the element with the id it names.
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FfiDomIdLookupKind {
+pub(crate) enum DomIdLookupKind {
     /// The query names no id its matches can be found by.
     None,
     /// Every match has the id.
@@ -98,20 +79,19 @@ pub enum FfiDomIdLookupKind {
     AncestorsParent,
 }
 
-/// An id a query's matches can be found by, which the host looks up in the id map of the tree it queries instead
-/// of walking the whole tree.
-#[repr(C)]
+/// An id a query's matches can be found by, which is looked up in the id map of the tree queried instead of walking the
+/// whole tree.
 #[derive(Clone, Copy)]
-pub struct FfiDomIdLookup {
-    /// The raw identity of the id, or zero for `FfiDomIdLookupKind::None`.
-    pub id: usize,
-    pub kind: FfiDomIdLookupKind,
+pub(crate) struct DomIdLookup {
+    /// The raw identity of the id, which the selectors of the query keep alive, or zero for `DomIdLookupKind::None`.
+    pub(crate) id: usize,
+    pub(crate) kind: DomIdLookupKind,
 }
 
-impl FfiDomIdLookup {
+impl DomIdLookup {
     const NONE: Self = Self {
         id: 0,
-        kind: FfiDomIdLookupKind::None,
+        kind: DomIdLookupKind::None,
     };
 
     /// The id the one selector of a query names nearest its subject, as long as only descendant, child and sibling
@@ -134,14 +114,14 @@ impl FfiDomIdLookup {
         if let Some(id) = id_of(selector) {
             return Self {
                 id,
-                kind: FfiDomIdLookupKind::Subject,
+                kind: DomIdLookupKind::Subject,
             };
         }
         let mut current = selector;
         while let Some((combinator, left)) = current.left() {
             let kind = match combinator {
-                Combinator::Descendant | Combinator::ImmediateChild => FfiDomIdLookupKind::Ancestor,
-                Combinator::NextSibling | Combinator::SubsequentSibling => FfiDomIdLookupKind::AncestorsParent,
+                Combinator::Descendant | Combinator::ImmediateChild => DomIdLookupKind::Ancestor,
+                Combinator::NextSibling | Combinator::SubsequentSibling => DomIdLookupKind::AncestorsParent,
                 _ => return Self::NONE,
             };
             if left.is_relative_anchor() {
@@ -155,8 +135,6 @@ impl FfiDomIdLookup {
         Self::NONE
     }
 }
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// A node of the DOM a query reads, which is an element, or the shadow root of the tree the query is made in.
 type DomNode<'q> = Node<'q>;
@@ -184,23 +162,22 @@ type DescendantList = (
     Option<Box<[SubjectNames]>>,
 );
 
-/// A selector query compiled for one kind of document, as the host caches it with the query.
-pub struct DomSelectorProgram {
+/// A selector query compiled for one kind of document.
+pub(crate) struct DomSelectorProgram {
     /// The raw identity of each name the selectors compare, by its atom, in an open-addressed table at most half full,
     /// whose size is a power of two: a name lies in the slot its atom's low bits name, or in the first free one after.
     raws: Box<[(StyleAtomID, usize)]>,
-    /// The local name and first class every subject requires, or zero.
+    /// The local name, first class and first attribute name every subject requires, or zero.
     subject_local_name: usize,
     subject_class: usize,
+    subject_attribute: usize,
     /// The names every subject requires. A subtree missing any of them has no matches.
     subject_names: RequiredNames,
     /// The names each selector requires across all its compounds.
     names_in_the_tree: Box<[RequiredNames]>,
-    /// The raw identity of every attribute local name the selectors compare, sorted.
-    attribute_names: Box<[usize]>,
     /// Whether any attribute selector can read the element's inline style.
     reads_style_attribute: bool,
-    /// Whether the local name and first class tests cover the entire query.
+    /// Whether the tests of the local name, the first class and the first attribute cover the entire query.
     covered_by_walk: bool,
     /// Whether matching one element can ask the same question twice, which is only worth remembering answers for.
     lone_match_repeats_questions: bool,
@@ -210,9 +187,9 @@ pub struct DomSelectorProgram {
     /// matches under no anchor whose subtree lacks a name of every selector.
     descendant_lists: Box<[DescendantList]>,
     /// The id a query of one selector finds its matches by.
-    id_lookup: FfiDomIdLookup,
+    id_lookup: DomIdLookup,
     /// The selectors the query matches by, and the HTML namespace's atom.
-    sources: Box<[crate::css::selector::SelectorRef]>,
+    sources: Box<[SelectorRef]>,
     html_namespace: Option<crate::css::style::AtomLease>,
 }
 
@@ -239,20 +216,20 @@ fn raw_of(atom: StyleAtomID) -> usize {
 struct QueryNames {
     /// The raw identity of every name the query compares, which it looks up once here.
     raws: Vec<(StyleAtomID, usize)>,
-    /// The raw identity of every attribute local name the query compares, in either case.
-    attribute_names: Vec<usize>,
+    /// Attribute selectors may name style in either case, even in a nested selector.
+    reads_style_attribute: bool,
     /// A walk up or back tests each element it passes once, and so does a count of the siblings `of S` matches, unless
     /// what it tests reaches beyond the element it tests.
     lone_match_repeats_questions: bool,
     descendant_lists: Vec<DescendantList>,
 }
 
-fn collect_query_names(selectors: &[crate::css::selector::SelectorRef]) -> QueryNames {
+fn collect_query_names(selectors: &[SelectorRef]) -> QueryNames {
     use crate::css::selector::PseudoClassType;
     let mut found = QueryNames::default();
     let QueryNames {
         raws,
-        attribute_names,
+        reads_style_attribute,
         lone_match_repeats_questions,
         descendant_lists,
     } = &mut found;
@@ -278,7 +255,7 @@ fn collect_query_names(selectors: &[crate::css::selector::SelectorRef]) -> Query
                         raws.push((name, raw_of(name)));
                     }
                     if matches!(simple, SimpleSelector::Attribute(_)) {
-                        attribute_names.push(raw_of(name));
+                        *reads_style_attribute |= raw_of(name) == ak::fly_string_raw!("style");
                     }
                 }
                 if let SimpleSelector::PseudoClass(pseudo_class) = simple
@@ -311,8 +288,8 @@ struct SubjectRequirements {
 }
 
 impl SubjectRequirements {
-    /// Whether next_element_in_subtree() already checks every simple selector,
-    /// provided it can compare classes case sensitively. Selector queries have
+    /// Whether next_element_in_subtree() and a [`CoveredAttribute`] already check every simple selector,
+    /// provided the walk can compare classes case sensitively. Selector queries have
     /// no default namespace.
     fn covers(&self, selector: crate::css::selector::Selector<'_>) -> bool {
         use crate::css::selector::NamespaceType;
@@ -327,8 +304,72 @@ impl SubjectRequirements {
                     SimpleSelector::Class(name) => self.classes.first() == Some(&raw_of(name.name)),
                     SimpleSelector::TagName(name) => self.local_name != 0 && any_namespace(name.namespace_type),
                     SimpleSelector::Universal(name) => any_namespace(name.namespace_type),
+                    SimpleSelector::Attribute(attribute) => {
+                        self.attribute_names.as_slice() == [raw_of(attribute.qualified_name.name)]
+                            && names_a_filtered_attribute(&attribute)
+                            && compares_values_case_sensitively(&attribute)
+                    }
                     _ => false,
                 })
+    }
+}
+
+/// Whether `attribute` compares the values of every element's attribute as they are written.
+fn compares_values_case_sensitively(attribute: &crate::css::selector::AttributeSelector<'_>) -> bool {
+    match attribute.case_type {
+        AttributeCaseType::Sensitive => true,
+        AttributeCaseType::Insensitive => false,
+        AttributeCaseType::Default => !attribute.names_a_legacy_case_insensitive_attribute,
+    }
+}
+
+/// The one attribute selector of a query [`SubjectRequirements::covers`], which tests elements without an evaluator.
+struct CoveredAttribute<'q> {
+    name: usize,
+    selector: crate::css::selector::AttributeSelector<'q>,
+}
+
+impl<'q> CoveredAttribute<'q> {
+    fn of(program: &'q DomSelectorProgram) -> Option<Self> {
+        if program.subject_attribute == 0 {
+            return None;
+        }
+        let compound = program.sources.first()?.view().first_compound();
+        compound.simple_selectors.iter().find_map(|simple| match simple {
+            SimpleSelector::Attribute(selector) => Some(Self {
+                name: program.subject_attribute,
+                selector,
+            }),
+            _ => None,
+        })
+    }
+
+    fn matches(&self, element: Element<'_>) -> bool {
+        attributes_named(element, self.name, false).any(|attribute| {
+            let (operator, literal) = (self.selector.match_type, self.selector.value);
+            match value_text(attribute) {
+                TokenizerInput::Latin1(value) => attribute_value_matches(operator, value, literal, false),
+                TokenizerInput::Utf16(value) => attribute_value_matches(operator, value, literal, false),
+            }
+        })
+    }
+}
+
+/// The attributes of `element` with the local name `name`, in no namespace, or in any for `any_namespace`.
+#[inline]
+fn attributes_named(element: Element<'_>, name: usize, any_namespace: bool) -> impl Iterator<Item = &Attribute> {
+    // NB: An attribute in an empty namespace is in no namespace to a selector.
+    element.attributes().iter().filter(move |attribute| {
+        attribute.name().local_name().raw_identity() == name
+            && (any_namespace || attribute.name().namespace().is_none_or(FlyStringField::is_empty))
+    })
+}
+
+#[inline]
+fn value_text(attribute: &Attribute) -> TokenizerInput<'_> {
+    match attribute.value().units() {
+        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => TokenizerInput::Latin1(units),
+        ak::Utf16StringUnits::Utf16(units) => TokenizerInput::Utf16(units),
     }
 }
 
@@ -342,7 +383,7 @@ fn names_a_filtered_attribute(attribute: &crate::css::selector::AttributeSelecto
         )
 }
 
-fn subject_requirements(selectors: &[crate::css::selector::SelectorRef]) -> SubjectRequirements {
+fn subject_requirements(selectors: &[SelectorRef]) -> SubjectRequirements {
     use crate::css::selector::PseudoClassType;
     let mut local_name = None;
     let mut classes: Option<SmallVec<[usize; 4]>> = None;
@@ -441,23 +482,14 @@ fn raw_table(raws: Vec<(StyleAtomID, usize)>) -> Box<[(StyleAtomID, usize)]> {
     table
 }
 
-/// Compile a selector list for the DOM query APIs, in a document whose HTML elements are in `html_namespace`, which
-/// is zero for a document that is not an HTML document.
-///
-/// # Safety
-///
-/// `html_namespace` must be zero or the raw identity of a live AK::Utf16FlyString.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_selector_program_create(
-    selectors: ak::Span<'_, &RustSelector>,
-    html_namespace: usize,
-) -> *mut DomSelectorProgram {
+/// Compile a selector list for the DOM query APIs, in an HTML document or in a document of another kind.
+pub(crate) fn compile_program(
+    selectors: impl Iterator<Item = SelectorRef>,
+    for_html_document: bool,
+) -> DomSelectorProgram {
     // https://dom.spec.whatwg.org/#scope-match-a-selectors-string
     // NB: A selector query matches elements, never pseudo-elements, `::slotted()` and `::part()` among them.
-    let selectors: Vec<crate::css::selector::SelectorRef> = selectors
-        .as_slice()
-        .iter()
-        .map(|selector| selector.selector.clone())
+    let selectors: Vec<SelectorRef> = selectors
         .filter(|selector| {
             let selector = selector.view();
             !selector.compounds().any(|compound| {
@@ -475,14 +507,10 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         .collect();
     let QueryNames {
         mut raws,
-        mut attribute_names,
+        reads_style_attribute,
         lone_match_repeats_questions,
         descendant_lists,
     } = collect_query_names(&selectors);
-    // The list includes both the written and the ASCII-lowercase names, even in nested selectors.
-    let reads_style_attribute = attribute_names.contains(&ak::fly_string_raw!("style"));
-    attribute_names.sort_unstable();
-    attribute_names.dedup();
     let subject = subject_requirements(&selectors);
     let names_in_the_tree = selectors
         .iter()
@@ -491,14 +519,18 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
     // NB: Of several selectors, each could find its matches by another id, which the walk does better than lookups.
     let (id_lookup, covered_by_walk) = match selectors.as_slice() {
         [selector] => (
-            FfiDomIdLookup::of(selector.view(), raw_of),
-            subject.covers(selector.view()),
+            DomIdLookup::of(selector.view(), raw_of),
+            // NB: Only the evaluator stops where the style attribute waits to be written.
+            !reads_style_attribute && subject.covers(selector.view()),
         ),
-        _ => (FfiDomIdLookup::NONE, false),
+        _ => (DomIdLookup::NONE, false),
     };
-    // SAFETY: The caller passes zero or the raw identity of a live fly string.
-    let html_namespace = (html_namespace != 0).then(|| unsafe {
-        crate::css::style::AtomLease::acquire_raw(crate::css::style::process_atoms(), html_namespace)
+    // SAFETY: The namespace is a static string.
+    let html_namespace = for_html_document.then(|| unsafe {
+        crate::css::style::AtomLease::acquire_raw(
+            crate::css::style::process_atoms(),
+            ak::fly_string_raw!("http://www.w3.org/1999/xhtml"),
+        )
     });
     // NB: A tag name written in another case than its own folds to compare with the names of the elements in the HTML
     //     namespace, which the subject asks the raw identity of then.
@@ -514,16 +546,16 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
             bits | unsafe { crate::dom::attributes::name_filter_bit(name) }
         })
     };
-    Box::into_raw(Box::new(DomSelectorProgram {
+    DomSelectorProgram {
         raws: raw_table(raws),
         subject_local_name: subject.local_name,
         subject_class: subject.classes.first().copied().unwrap_or(0),
+        subject_attribute: subject.attribute_names.first().copied().unwrap_or(0),
         subject_names: RequiredNames {
             classes: bits(&subject.classes),
             attributes: bits(&subject.attribute_names),
         },
         names_in_the_tree,
-        attribute_names: attribute_names.into_boxed_slice(),
         reads_style_attribute,
         lone_match_repeats_questions,
         descendant_lists: descendant_lists.into_boxed_slice(),
@@ -531,7 +563,7 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         covered_by_walk,
         sources: selectors.into_boxed_slice(),
         html_namespace,
-    }))
+    }
 }
 
 /// The names the subject of each selector of a `:has()` argument list requires, whose walk over the anchor's subtree a
@@ -642,15 +674,11 @@ fn reads_only_local_facts(selector: crate::css::selector::Selector<'_>) -> bool 
         .all(|simple| simple_is_local(&simple))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_selector_program_destroy(program: OwnedBox<DomSelectorProgram>) {
-    drop(program);
-}
-
-/// The id a query finds its matches by, if any.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_selector_program_id_lookup(program: &DomSelectorProgram) -> FfiDomIdLookup {
-    program.id_lookup
+impl DomSelectorProgram {
+    /// The id a query finds its matches by, if any.
+    pub(crate) fn id_lookup(&self) -> DomIdLookup {
+        self.id_lookup
+    }
 }
 
 /// The DOM, as the nodes' cores show it.
@@ -699,12 +727,17 @@ impl<'q> SelectorTree for DomTree<'q> {
     fn host_of(self, shadow_root: DomNode<'q>) -> Option<DomNode<'q>> {
         shadow_root.host()
     }
+
+    #[inline]
+    fn shadow_host_of(self, node: DomNode<'q>) -> Option<DomNode<'q>> {
+        let root = node.root();
+        root.is_shadow_root().then(|| root.host()).flatten()
+    }
 }
 
 /// The live DOM as a subject of one query.
 struct DomSubject<'q> {
-    dom: &'q FfiDomSelectorCallbacks,
-    main_thread: &'q MainThread<'static>,
+    main_thread: &'q MainThread<'q>,
     query: &'q DomSelectorProgram,
     ids_and_classes_ignore_case: bool,
     /// Whether the query remembers answers, which a query matching one element does only if it can ask a question
@@ -718,32 +751,20 @@ struct DomSubject<'q> {
     /// The filter of the names in the subtree of each `:has()` anchor checked, made when the anchor is checked a second
     /// time, with another list.
     subtree_name_filters: HashMap<DomNode<'q>, Option<SubtreeNameFilter>>,
-    /// The attributes whose local names the selectors compare of the element whose attributes a test read last,
-    /// `attributes_of`: an element's attributes are filtered the first time a test reads them, so the tests of an
-    /// element look only at those.
-    attributes_of: Option<Element<'q>>,
-    attributes: SmallVec<[&'q Attribute; 4]>,
 }
 
 /// A query that can read the style attribute reached `element`, whose style attribute waits to be written, which
-/// the query cannot do while it borrows nodes. It holds the element's cell, which outlives the query's borrows, rather
-/// than a node.
+/// the query cannot do while it borrows nodes. It holds a reference that outlives the query's borrows.
 #[derive(Clone, Copy)]
 struct StyleAttributeIsDirty {
-    element: NonNull<NodeCell>,
+    element: NodeRef,
 }
 
 /// Writes the style attribute of the element at which a query stopped, see the module. Takes the main thread
 /// exclusively, so no node a query borrowed, and nothing it read from one, such as an attribute, is live across the
 /// call.
-fn synchronize_style_attribute(
-    _main_thread: &mut MainThread<'_>,
-    query: &FfiDomSelectorQuery,
-    stopped: StyleAttributeIsDirty,
-) {
-    // SAFETY: The query names live callbacks, and the element is live: a query's nodes stay alive while it is made,
-    //         and writing an attribute removes no node.
-    unsafe { ((*query.callbacks).synchronize_style_attribute)(stopped.element.as_ref()) }
+fn synchronize_style_attribute(main_thread: &mut MainThread<'_>, stopped: StyleAttributeIsDirty) {
+    hooks::synchronize_style_attribute(main_thread, stopped.element);
 }
 
 /// What a query has answered so far.
@@ -895,13 +916,7 @@ impl<'q> ElementFeatures for DomFeatures<'_, 'q> {
 
     #[inline]
     fn attributes_named(&self, name: StyleAtomID, any_namespace: bool) -> impl Iterator<Item = &'q Attribute> + '_ {
-        let name = self.subject.raw(name);
-        // NB: An attribute in an empty namespace is in no namespace to a selector.
-        debug_assert!(self.subject.attributes_of == Some(self.element));
-        self.subject.attributes.iter().copied().filter(move |attribute| {
-            attribute.name().local_name().raw_identity() == name
-                && (any_namespace || attribute.name().namespace().is_none_or(FlyStringField::is_empty))
-        })
+        attributes_named(self.element, self.subject.raw(name), any_namespace)
     }
 }
 
@@ -935,20 +950,9 @@ impl<'q> SelectorSubject for DomSubject<'q> {
     fn read_attributes(&mut self, element: Element<'q>) -> Result<(), StyleAttributeIsDirty> {
         if self.query.reads_style_attribute && element.core().style_attribute_is_dirty() {
             return Err(StyleAttributeIsDirty {
-                element: NonNull::from(element.node().cell()),
+                element: NodeRef::from(element.node()),
             });
         }
-        if self.attributes_of == Some(element) {
-            return Ok(());
-        }
-        let names = &self.query.attribute_names;
-        self.attributes.clear();
-        self.attributes.extend(element.attributes().iter().filter(|attribute| {
-            names
-                .binary_search(&attribute.name().local_name().raw_identity())
-                .is_ok()
-        }));
-        self.attributes_of = Some(element);
         Ok(())
     }
 
@@ -971,10 +975,7 @@ impl<'q> SelectorSubject for DomSubject<'q> {
 
     #[inline]
     fn attribute_value_text(&self, attribute: &'q Attribute) -> Option<TokenizerInput<'_>> {
-        Some(match attribute.value().units() {
-            ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => TokenizerInput::Latin1(units),
-            ak::Utf16StringUnits::Utf16(units) => TokenizerInput::Utf16(units),
-        })
+        Some(value_text(attribute))
     }
 
     #[inline]
@@ -995,7 +996,14 @@ impl<'q> SelectorSubject for DomSubject<'q> {
 
     #[inline]
     fn directionality_is(&self, element: Element<'q>, direction: StyleAtomID) -> bool {
-        let actual = unsafe { (self.dom.directionality)(element.node().cell()) };
+        // NB: This can assign the slottables of a slot, which changes no node, attribute or string the query borrows.
+        // SAFETY: A query runs on the main thread.
+        let on_main_thread = unsafe { OnMainThreadByContract::new() };
+        let (mut main_thread, element) = main_thread_and_node(on_main_thread, element.node().cell());
+        let actual = match directionality(&mut main_thread, element) {
+            hooks::DIRECTIONALITY_RTL => ak::fly_string_raw!("rtl"),
+            _ => ak::fly_string_raw!("ltr"),
+        };
         actual == self.raw(direction)
     }
 
@@ -1007,7 +1015,10 @@ impl<'q> SelectorSubject for DomSubject<'q> {
 
     #[inline]
     fn heading_level(&self, element: Element<'q>) -> u8 {
-        u8::try_from(unsafe { (self.dom.heading_level)(element.node().cell()) }).unwrap_or(0)
+        if !element.node().class_id().is_a(NodeClassId::HTMLHeadingElement) {
+            return 0;
+        }
+        u8::try_from(computed_heading_level(self.main_thread, NodeRef::from(element.node()))).unwrap_or(0)
     }
 
     #[inline]
@@ -1053,8 +1064,9 @@ impl<'q> SelectorSubject for DomSubject<'q> {
 
     const REMEMBERS_SIBLING_ANSWERS: bool = true;
 
-    // NB: A query's walks share their bindings, and a compound left of `~` is behind no other
-    //     combinator, so its answers share the ancestors' table.
+    // NB: A query's walks share their bindings, but for the tree that `:host-context()` binds on its way up, which a
+    //     query passes once. A compound left of `~` is behind no other combinator, so its answers share the ancestors'
+    //     table.
     type WalkAnswers = crate::css::style::selector_evaluation::SelectorKey;
 
     #[inline]
@@ -1214,18 +1226,14 @@ struct DomQuery<'q> {
 
 impl<'q> DomQuery<'q> {
     /// A query that matches one element alone remembers answers only if it can ask one twice.
-    ///
-    /// # Safety
-    /// `query` must describe a live program and callbacks, and name live nodes, and the DOM must not change for `'q`.
-    unsafe fn new(
-        query: &'q FfiDomSelectorQuery,
+    fn new(
+        query: DomSelectorQuery<'q>,
         node: DomNode<'q>,
-        main_thread: &'q MainThread<'static>,
+        main_thread: &'q MainThread<'q>,
         matches_one_element: bool,
     ) -> Self {
-        let program = unsafe { &*query.program };
-        // SAFETY: Guaranteed by the caller.
-        let scope = unsafe { Node::from_cell(&*query.scope.0, main_thread) };
+        let program = query.program;
+        let scope = query.scope.read(main_thread);
         // https://drafts.csswg.org/selectors-4/#scope-pseudo
         // FIXME: Use the virtual scoping root for queries scoped to fragments and shadow roots.
         let scope_element = if scope.is_element() {
@@ -1250,7 +1258,6 @@ impl<'q> DomQuery<'q> {
             context,
             evaluator: SelectorEvaluator {
                 subject: DomSubject {
-                    dom: unsafe { &*query.callbacks },
                     main_thread,
                     query: program,
                     ids_and_classes_ignore_case: query.ids_and_classes_ignore_case,
@@ -1258,8 +1265,6 @@ impl<'q> DomQuery<'q> {
                     answers: None,
                     raws: Default::default(),
                     subtree_name_filters: Default::default(),
-                    attributes_of: None,
-                    attributes: SmallVec::new(),
                 },
                 bindings: SelectorBindings {
                     scope_shadow_root: root.is_shadow_root().then_some(root),
@@ -1281,186 +1286,135 @@ impl<'q> DomQuery<'q> {
     }
 }
 
-/// Whether an element matches any selector of a query.
-///
-/// # Safety
-/// `query` must describe a live program and callbacks and name live nodes, `element` must be a live element, and nothing
-/// but the call may change the DOM during it, which must be made on the main thread. The call writes style attributes
-/// that wait to be written, see synchronize_style_attribute().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_selector_query_matches(query: &FfiDomSelectorQuery, element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    loop {
-        // SAFETY: Guaranteed by the caller.
-        match unsafe { query_matches(query, element, &main_thread) } {
-            Ok(matches) => return matches,
-            Err(stopped) => synchronize_style_attribute(&mut main_thread, query, stopped),
-        }
-    }
-}
-
-/// One run of rust_dom_selector_query_matches(), which borrows the nodes it reads until it returns.
-///
-/// # Safety
-/// As for `rust_dom_selector_query_matches`, but the DOM must not change during the call at all.
-unsafe fn query_matches(
-    query: &FfiDomSelectorQuery,
-    element: &NodeCell,
-    main_thread: &MainThread<'static>,
-) -> Result<bool, StyleAttributeIsDirty> {
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { Node::from_cell(element, main_thread) };
-    // SAFETY: Guaranteed by the caller.
-    let mut query_run = unsafe { DomQuery::new(query, element, main_thread, true) };
-    query_run.matches(element)
-}
-
-/// The nearest inclusive ancestor of an element that matches any selector of a query, or null.
-///
-/// # Safety
-/// As for `rust_dom_selector_query_matches`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_selector_query_closest(
-    query: &FfiDomSelectorQuery,
-    element: &NodeCell,
-) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    let mut from = NonNull::from(element);
-    loop {
-        // SAFETY: Guaranteed by the caller, and the walk goes on from an inclusive ancestor of the element.
-        match unsafe { query_closest(query, from, &main_thread) } {
-            Ok(found) => return found,
-            Err((stopped, candidate)) => {
-                synchronize_style_attribute(&mut main_thread, query, stopped);
-                from = candidate;
+impl DomSelectorQuery<'_> {
+    /// Whether an element matches any selector of the query. Writes the style attributes that wait to be written, see
+    /// synchronize_style_attribute().
+    pub(crate) fn matches(self, main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+        loop {
+            let result = {
+                let main_thread = &*main_thread;
+                let element = element.read(main_thread);
+                DomQuery::new(self, element, main_thread, true).matches(element)
+            };
+            match result {
+                Ok(matches) => return matches,
+                Err(stopped) => synchronize_style_attribute(main_thread, stopped),
             }
         }
     }
-}
 
-/// One run of rust_dom_selector_query_closest(), which walks up from `from`, and borrows the nodes it reads until it
-/// returns. Where it stops, it answers the candidate it was matching, from which the walk goes on.
-///
-/// # Safety
-/// As for `rust_dom_selector_query_matches`, with `from` for `element`, but the DOM must not change during the call at
-/// all.
-unsafe fn query_closest(
-    query: &FfiDomSelectorQuery,
-    from: NonNull<NodeCell>,
-    main_thread: &MainThread<'static>,
-) -> Result<*const NodeCell, (StyleAttributeIsDirty, NonNull<NodeCell>)> {
-    // SAFETY: Guaranteed by the caller.
-    let from = unsafe { Node::from_cell(from.as_ref(), main_thread) };
-    // SAFETY: Guaranteed by the caller.
-    let mut query_run = unsafe { DomQuery::new(query, from, main_thread, false) };
-    let tree = query_run.evaluator.subject.tree();
-    let shadow_root = query_run.evaluator.bindings.scope_shadow_root;
-    let mut candidate = Some(from);
-    // The walk up ends at the root of the element's tree, which is not an element when it is a shadow root.
-    while let Some(current) = candidate
-        && Some(current) != shadow_root
-    {
-        match query_run.matches(current) {
-            Ok(true) => return Ok(current.cell()),
-            Ok(false) => {}
-            Err(stopped) => return Err((stopped, NonNull::from(current.cell()))),
-        }
-        candidate = tree.parent(current);
-    }
-    Ok(std::ptr::null())
-}
-
-/// Calls `found` with each element under `root` that matches any selector of a query, in tree order, until it returns
-/// true.
-///
-/// # Safety
-/// As for `rust_dom_selector_query_matches`, and `root` must be a live node.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_selector_query_subtree(
-    query: &FfiDomSelectorQuery,
-    root: &NodeCell,
-    context: *mut c_void,
-    found: unsafe extern "C" fn(context: *mut c_void, element: &NodeCell) -> bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    let mut from = None;
-    loop {
-        // SAFETY: Guaranteed by the caller, and the walk goes on from an element under the root.
-        match unsafe { query_subtree(query, root, from, context, found, &main_thread) } {
-            Ok(()) => return,
-            Err((stopped, candidate)) => {
-                synchronize_style_attribute(&mut main_thread, query, stopped);
-                from = Some(candidate);
-            }
-        }
-    }
-}
-
-/// One run of rust_dom_selector_query_subtree(), which walks from `from`, an element under `root`, or from the start,
-/// and borrows the nodes it reads until it returns. Where it stops, it answers the candidate it was matching, which
-/// `found` has not been called with, and from which the walk goes on.
-///
-/// # Safety
-/// As for `rust_dom_selector_query_subtree`, and `from` must be a live element under `root`, but the DOM must not change
-/// during the call at all.
-unsafe fn query_subtree(
-    query: &FfiDomSelectorQuery,
-    root: &NodeCell,
-    from: Option<NonNull<NodeCell>>,
-    context: *mut c_void,
-    found: unsafe extern "C" fn(context: *mut c_void, element: &NodeCell) -> bool,
-    main_thread: &MainThread<'static>,
-) -> Result<(), (StyleAttributeIsDirty, NonNull<NodeCell>)> {
-    // SAFETY: Guaranteed by the caller.
-    let program = unsafe { &*query.program };
-    if program.sources.is_empty() {
-        return Ok(());
-    }
-    // SAFETY: The caller keeps the root alive and its tree unchanged.
-    let root = unsafe { Node::from_cell(root, main_thread) };
-    let ignore_case = query.ids_and_classes_ignore_case;
-    let tree_names = tree_name_filter(root);
-    if program
-        .names_in_the_tree
-        .iter()
-        .all(|names| names.bits(ignore_case) & !tree_names != 0)
-    {
-        return Ok(());
-    }
-
-    let local_name = program.subject_local_name;
-    let class_name = if ignore_case { 0 } else { program.subject_class };
-    let walk_proves_match = program.covered_by_walk && (!ignore_case || program.subject_class == 0);
-    let names = program.subject_names.bits(ignore_case);
-    let next = |node| next_element_in_subtree(node, root, local_name, class_name, names);
-    let mut candidate = match from {
-        // SAFETY: Guaranteed by the caller.
-        Some(from) => unsafe { Node::from_cell(from.as_ref(), main_thread) }.as_element(),
-        None => next(root),
-    };
-    // A walk that checks the entire selector needs no evaluator.
-    // SAFETY: The caller keeps the query and its nodes alive during the walk.
-    let mut matcher = (!walk_proves_match).then(|| unsafe { DomQuery::new(query, root, main_thread, false) });
-    while let Some(element) = candidate {
-        let matches = match &mut matcher {
-            Some(matcher) => matcher.matches(element.node()),
-            None => Ok(true),
-        };
-        match matches {
-            Ok(true) => {
-                if unsafe { found(context, element.node().cell()) } {
-                    return Ok(());
+    /// The nearest inclusive ancestor of an element that matches any selector of the query, if any.
+    pub(crate) fn closest(self, main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<NodeRef> {
+        let mut from = element;
+        loop {
+            match self.closest_from(main_thread, from) {
+                Ok(found) => return found,
+                Err((stopped, candidate)) => {
+                    synchronize_style_attribute(main_thread, stopped);
+                    from = candidate;
                 }
             }
-            Ok(false) => {}
-            Err(stopped) => return Err((stopped, NonNull::from(element.node().cell()))),
         }
-        candidate = next(element.node());
     }
-    Ok(())
+
+    /// One run of closest(), which walks up from `from`, and borrows the nodes it reads until it returns. Where it
+    /// stops, it answers the candidate it was matching, from which the walk goes on.
+    fn closest_from(
+        self,
+        main_thread: &MainThread<'_>,
+        from: NodeRef,
+    ) -> Result<Option<NodeRef>, (StyleAttributeIsDirty, NodeRef)> {
+        let from = from.read(main_thread);
+        let mut query_run = DomQuery::new(self, from, main_thread, false);
+        let tree = query_run.evaluator.subject.tree();
+        let shadow_root = query_run.evaluator.bindings.scope_shadow_root;
+        let mut candidate = Some(from);
+        // The walk up ends at the root of the element's tree, which is not an element when it is a shadow root.
+        while let Some(current) = candidate
+            && Some(current) != shadow_root
+        {
+            match query_run.matches(current) {
+                Ok(true) => return Ok(Some(NodeRef::from(current))),
+                Ok(false) => {}
+                Err(stopped) => return Err((stopped, NodeRef::from(current))),
+            }
+            candidate = tree.parent(current);
+        }
+        Ok(None)
+    }
+
+    /// Calls `found` with each element under `root` that matches any selector of the query, in tree order, until it
+    /// breaks.
+    pub(crate) fn for_each_in_subtree(
+        self,
+        main_thread: &mut MainThread<'_>,
+        root: NodeRef,
+        found: &mut impl FnMut(NodeRef) -> ControlFlow<()>,
+    ) {
+        let mut from = None;
+        while let Err((stopped, candidate)) = self.walk_subtree(main_thread, root, from, found) {
+            synchronize_style_attribute(main_thread, stopped);
+            from = Some(candidate);
+        }
+    }
+
+    /// One run of for_each_in_subtree(), which walks from `from`, an element under `root`, or from the start, and
+    /// borrows the nodes it reads until it returns. Where it stops, it answers the candidate it was matching, which
+    /// `found` has not been called with, and from which the walk goes on.
+    fn walk_subtree(
+        self,
+        main_thread: &MainThread<'_>,
+        root: NodeRef,
+        from: Option<NodeRef>,
+        found: &mut impl FnMut(NodeRef) -> ControlFlow<()>,
+    ) -> Result<(), (StyleAttributeIsDirty, NodeRef)> {
+        let program = self.program;
+        if program.sources.is_empty() {
+            return Ok(());
+        }
+        let root = root.read(main_thread);
+        let ignore_case = self.ids_and_classes_ignore_case;
+        let tree_names = tree_name_filter(root);
+        if program
+            .names_in_the_tree
+            .iter()
+            .all(|names| names.bits(ignore_case) & !tree_names != 0)
+        {
+            return Ok(());
+        }
+
+        let local_name = program.subject_local_name;
+        let class_name = if ignore_case { 0 } else { program.subject_class };
+        let walk_proves_match = program.covered_by_walk && (!ignore_case || program.subject_class == 0);
+        let names = program.subject_names.bits(ignore_case);
+        let next = |node| next_element_in_subtree(node, root, local_name, class_name, names);
+        let mut candidate = match from {
+            Some(from) => from.read(main_thread).as_element(),
+            None => next(root),
+        };
+        // A walk that checks the entire selector, but for an attribute, needs no evaluator.
+        let mut matcher = (!walk_proves_match).then(|| DomQuery::new(self, root, main_thread, false));
+        let covered_attribute = walk_proves_match.then(|| CoveredAttribute::of(program)).flatten();
+        while let Some(element) = candidate {
+            let matches = match &mut matcher {
+                Some(matcher) => matcher.matches(element.node()),
+                None => Ok(covered_attribute
+                    .as_ref()
+                    .is_none_or(|attribute| attribute.matches(element))),
+            };
+            match matches {
+                Ok(true) => {
+                    if found(NodeRef::from(element.node())).is_break() {
+                        return Ok(());
+                    }
+                }
+                Ok(false) => {}
+                Err(stopped) => return Err((stopped, NodeRef::from(element.node()))),
+            }
+            candidate = next(element.node());
+        }
+        Ok(())
+    }
 }
 
 /// Whether `:empty` matches the element `node`: it has no element child, and no text child holding anything.

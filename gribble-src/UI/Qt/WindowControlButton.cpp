@@ -8,6 +8,7 @@
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/OpenClankAccents.h>
+#include <UI/Qt/Icon.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WindowControlButton.h>
 
@@ -17,6 +18,7 @@
 #include <QBoxLayout>
 #include <QGuiApplication>
 #include <QEnterEvent>
+#include <QIcon>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -67,6 +69,31 @@ static char const* object_name_for_type(ControlButton type)
         return "LadybirdWindowButton";
     case ControlButton::Close:
         return "LadybirdCloseWindowButton";
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// The icon that the desktop's icon theme has for a window control. A theme without all of them gives none, so that its
+// icons never sit next to our own glyphs.
+static QIcon window_control_theme_icon(ControlButton type, bool is_maximized, QColor const& color)
+{
+    static auto const minimize = QStringLiteral("window-minimize-symbolic");
+    static auto const maximize = QStringLiteral("window-maximize-symbolic");
+    static auto const restore = QStringLiteral("window-restore-symbolic");
+    static auto const close = QStringLiteral("window-close-symbolic");
+
+    for (auto const& name : { minimize, maximize, restore, close }) {
+        if (!QIcon::hasThemeIcon(name))
+            return {};
+    }
+
+    switch (type) {
+    case ControlButton::Minimize:
+        return theme_icon_in_color(minimize, color);
+    case ControlButton::Maximize:
+        return theme_icon_in_color(is_maximized ? restore : maximize, color);
+    case ControlButton::Close:
+        return theme_icon_in_color(close, color);
     }
     VERIFY_NOT_REACHED();
 }
@@ -134,6 +161,15 @@ void WindowControlButton::paintEvent(QPaintEvent*)
     if (mac_style && !underMouse() && !hasFocus() && !isDown())
         return;
 
+    if (!mac_style) {
+        auto accent = m_type == ControlButton::Minimize ? 1 : m_type == ControlButton::Maximize ? 2 : 4;
+        if (auto icon = window_control_theme_icon(m_type, window()->isMaximized(), QColor::fromRgb(open_clank_accents[accent])); !icon.isNull()) {
+            QRect icon_rect { {}, iconSize() };
+            icon_rect.moveCenter(surface.toRect().center());
+            icon.paint(&painter, icon_rect);
+            return;
+        }
+    }
     painter.translate(surface.center());
     if (mac_style)
         painter.scale(.65, .65);

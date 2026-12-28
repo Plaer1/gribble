@@ -13,7 +13,7 @@ use libjs_jit::CompileFailure;
 
 use super::allocation::SampleSlots;
 use super::code::{CompileState, FRUITLESS_LOOP_CHECKS_AFTER_INSTALL, JitCode, SnapshotExecutable};
-use super::compile_queue::{CompileResult, Compiled};
+use super::compile_queue::{CompileQueue, CompileResult, Compiled};
 use super::data_memory::DataMemory;
 use super::executable_memory::ExecutableMemory;
 use super::snapshot::{CapturedSnapshot, capture_snapshot};
@@ -79,6 +79,16 @@ fn warmup_budget(jit: &JitState) -> i32 {
 /// keep counting so that their loops can continue in the code at an on-stack replacement entry.
 fn compile_wait_budget(options: &Options) -> i32 {
     (threshold_budget(options) / 8).max(tier_up_costs::FUNCTION_ENTRY)
+}
+
+/// Has the interpreter collect feedback for `executable`, of `function` if it has one, which warmed up until now. Its
+/// tier-up threshold counts from here.
+pub(super) fn start_profiling(vm: &Vm, executable: &Executable, function: Option<Gc<EcmascriptFunctionObject>>) {
+    executable.set_interpreter_tier(InterpreterTier::Profiling);
+    executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
+    if let Some(function) = function {
+        super::hints::note_warmed_up(vm, executable, function);
+    }
 }
 
 /// The budget of an executable whose code was discarded, or not installed. It compiles again sooner than it first did:
@@ -219,6 +229,7 @@ pub fn finish_top_level_code(vm: &Vm, executable: &Executable) {
 
 /// Called by the interpreter once the running frame's executable has used up its tier-up budget. `pc` is the entry pc
 /// for function entries and the pc of the loop back edge instruction for loops.
+#[inline]
 pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
     if vm.jit.take_stress_invalidation() {
         super::dependencies::invalidate_random_dependency(vm);
@@ -246,6 +257,16 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
         return;
     }
 
+    tier_up(vm, executable, pc, is_loop);
+}
+
+/// Moves an executable that has no installed code and waits for none to its next tier, or gives it another budget.
+// OPTIMIZATION: This is kept out of on_budget_exhausted(), whose checks for finished compiles run at every call of an
+//               executable that waits for its code.
+#[inline(never)]
+fn tier_up(vm: &Vm, executable: Gc<Executable>, pc: u32, is_loop: bool) {
+    let options = &vm.jit.options;
+
     // A warm executable starts collecting feedback, and the tier-up threshold counts from here, unless the JIT would
     // never compile it.
     if executable.interpreter_tier() == InterpreterTier::WarmingUp {
@@ -260,16 +281,19 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
             refuse_jit_compile(vm, &executable, RefusalReason::NeverCompiled);
             return;
         }
-        executable.set_interpreter_tier(InterpreterTier::Profiling);
-        executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
-        super::hints::note_warmed_up(vm, &executable);
+        let function = vm
+            .running_execution_context_ref()
+            .function
+            .get()
+            .and_then(as_ecmascript_function_object);
+        start_profiling(vm, &executable, function);
         return;
     }
 
     if let Some(feedback) = executable.feedback() {
         feedback.update_value_feedback();
     }
-    if super::hints::keep_profiling(&executable) {
+    if super::hints::keep_profiling(vm, &executable) {
         return;
     }
     if options.dump_feedback && !executable.has_dumped_feedback() {
@@ -334,6 +358,7 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
 /// a loop back edge, the running frame may continue in JIT code. Returns 0 to continue interpreting, 1 to continue
 /// interpreting the running execution context at its program counter after JIT code ran,
 /// and -1 to leave the interpreter.
+#[inline]
 pub fn tier_up_check(vm: &Vm, encoded_pc: u64) -> i64 {
     if vm.did_reach_jit_native_stack_limit() {
         let executable = vm.current_executable();
@@ -547,6 +572,11 @@ fn compile(vm: &Vm, executable: Gc<Executable>, target: CompileTarget, osr_pc: O
     vm.jit.compile_queue().submit(job_id, snapshot);
 }
 
+/// Whether the JIT compiles functions in this VM.
+pub fn compiles(vm: &Vm) -> bool {
+    vm.jit.options.enabled && !vm.debugging_enabled()
+}
+
 /// Compiles the executable of `function` right away, from the feedback it has, unless it has code, is being compiled or
 /// is never compiled. Returns whether it has code afterwards. For tests (see `jit::testing`).
 pub fn compile_now(vm: &Vm, function: Gc<EcmascriptFunctionObject>) -> bool {
@@ -574,12 +604,20 @@ pub fn compile_now(vm: &Vm, function: Gc<EcmascriptFunctionObject>) -> bool {
 }
 
 /// Installs the code of the compile jobs that finished since the last call.
+#[inline]
 pub fn install_finished_compiles(vm: &Vm) {
     let Some(queue) = vm.jit.started_compile_queue() else {
         return;
     };
-    // Most polls find no finished jobs. Let stress-install advance its countdown on
-    // empty polls too, but only defer GC and enter the installer for actual results.
+    // OPTIMIZATION: Functions that wait for their code poll at every call, and most polls find no finished jobs.
+    // NB: The "stress-install" option counts empty polls too.
+    if queue.may_have_finished() || vm.jit.options.stress_install {
+        take_and_install_finished_compiles(vm, queue);
+    }
+}
+
+#[inline(never)]
+fn take_and_install_finished_compiles(vm: &Vm, queue: &CompileQueue) {
     let results = vm.jit.compile_results_to_install(queue.take_finished());
     if !results.is_empty() {
         install_compile_results(vm, results, &DeferGc::new(vm));

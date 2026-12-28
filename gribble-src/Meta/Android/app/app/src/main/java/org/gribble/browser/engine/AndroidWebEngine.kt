@@ -463,9 +463,8 @@ class AndroidWebEngine : AutoCloseable {
 
     fun setDesktopMode(desktop: Boolean) {
         desktopMode = desktop
-        val ua = if (desktop) DESKTOP_UA else null
         for ((_, view) in webViews) {
-            applySettings(view, ua)
+            applyUserAgent(view)
         }
     }
 
@@ -962,7 +961,7 @@ class AndroidWebEngine : AutoCloseable {
         if (isPrivate) {
             view.settings.cacheMode = WebSettings.LOAD_NO_CACHE
         }
-        applySettings(view, if (desktopMode) DESKTOP_UA else null)
+        applyUserAgent(view)
         applyViewPreferences(view)
         view.setDownloadListener { url, _, disposition, mime, _ ->
             if (url.startsWith("https://")) {
@@ -1204,8 +1203,13 @@ class AndroidWebEngine : AutoCloseable {
         }
     }
 
-    private fun applySettings(view: WebView, ua: String?) {
-        view.settings.userAgentString = ua ?: WebSettings.getDefaultUserAgent(view.context)
+    private fun applyUserAgent(view: WebView) {
+        val native = WebSettings.getDefaultUserAgent(view.context)
+        view.settings.userAgentString = if (desktopMode) {
+            // Track the installed WebView without exposing its full build number.
+            val major = CHROME_MAJOR.find(native)?.groupValues?.get(1) ?: "159"
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+        } else native
     }
 
     private fun destroyWebView(view: WebView) {
@@ -1301,8 +1305,7 @@ class AndroidWebEngine : AutoCloseable {
 
     companion object {
         const val SNAPSHOT_LIMIT = 64 * 1024
-        private const val DESKTOP_UA =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private val CHROME_MAJOR = Regex("Chrome/([0-9]+)[.]")
 
         @Volatile
         private var appContext: android.content.Context? = null

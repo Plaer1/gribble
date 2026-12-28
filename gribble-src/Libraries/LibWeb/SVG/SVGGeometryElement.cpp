@@ -12,6 +12,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/SVG/SVGGeometryElement.h>
+#include <LibWeb/SVG/SVGLength.h>
 
 namespace Web::SVG {
 
@@ -51,9 +52,9 @@ void web_svg_geometry_element_measure(DOM::Node* node, void* context, void (*mea
 
     // NB: Update layout so that the viewport size is resolved correctly
     ForcedReadScope read { document };
-    document.update_layout(DOM::UpdateLayoutReason::SVGPathLength);
+    SVG::update_layout_for_viewport_size(element, DOM::UpdateLayoutReason::SVGPathLength);
 
-    auto viewport_size = element.viewport_size_for_percentage_resolution(read);
+    auto viewport_size = SVG::viewport_size_for_percentage_resolution(read, element);
 
     auto measure_with_style = [&](CSS::ComputedValues const& computed_values) {
         // NB: The groups are laid out as a style record's are, so the shape reads them as the element's style.
@@ -97,11 +98,6 @@ void web_svg_geometry_element_measure(DOM::Node* node, void* context, void (*mea
         return;
     auto view = style_computer.computed_style_record_view(style);
     measure_with_style(*view);
-}
-
-void web_svg_geometry_element_set_needs_layout_update(DOM::Node* node)
-{
-    node->set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
 }
 
 }

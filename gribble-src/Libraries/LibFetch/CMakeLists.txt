@@ -36,6 +36,7 @@ set(SOURCES
     Fetch/Infrastructure/PreflightCache.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PotentialCORSRequest.cpp
+    HTML/WorkerScriptRequests.cpp
     Loader/ContentBlocker.cpp
     Loader/GeneratedPagesLoader.cpp
     Loader/LoaderConfig.cpp
@@ -56,7 +57,24 @@ compile_ipc(ServiceWorker/ServiceWorkerFetchServer.ipc ServiceWorker/ServiceWork
 compile_ipc(ServiceWorker/ServiceWorkerResponseBodySink.ipc ServiceWorker/ServiceWorkerResponseBodySinkEndpoint.h)
 compile_ipc(ServiceWorker/ServiceWorkerResponseBodySource.ipc ServiceWorker/ServiceWorkerResponseBodySourceEndpoint.h)
 
+embed_as_string(
+    "DirectoryPageTemplate.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Loader/DirectoryPage.html"
+    "Loader/DirectoryPageTemplate.cpp"
+    "directory_page_template"
+    NAMESPACE "Web"
+)
+embed_as_string(
+    "ErrorPageTemplate.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Loader/ErrorPage.html"
+    "Loader/ErrorPageTemplate.cpp"
+    "error_page_template"
+    NAMESPACE "Web"
+)
+
 set(GENERATED_SOURCES
+    Loader/DirectoryPageTemplate.cpp
+    Loader/ErrorPageTemplate.cpp
     ServiceWorker/ServiceWorkerFetchClientEndpoint.h
     ServiceWorker/ServiceWorkerFetchServerEndpoint.h
     ServiceWorker/ServiceWorkerResponseBodySinkEndpoint.h
@@ -81,3 +99,5 @@ endif()
 
 get_target_property(_libfetch_rust_lib libfetch_rust IMPORTED_LOCATION)
 set_property(SOURCE ContentSecurityPolicy/Directives/DirectiveOperations.cpp Fetch/Fetching/Fetching.cpp Loader/ContentBlocker.cpp SRI/IntegrityPolicy.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libfetch_rust_lib})
+
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libfetch_rust LINKS_AK)

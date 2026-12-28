@@ -92,10 +92,8 @@ ForceDarkPopover::ForceDarkPopover(QWidget* parent, WebView::Settings& settings)
         auto decision = m_override->currentData().toInt();
         if (decision >= 0)
             m_settings.set_force_dark_for_host(m_host, decision == 1, m_private_window ? WebView::IsPrivate::Yes : WebView::IsPrivate::No, decision == 2);
-        else if (m_private_window)
-            m_settings.reset_private_force_dark_for_host(m_host);
         else
-            m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
+            m_settings.reset_force_dark_for_host(m_host, m_private_window ? WebView::IsPrivate::Yes : WebView::IsPrivate::No);
     });
     row_layout->addWidget(m_override);
     outer->addWidget(row);

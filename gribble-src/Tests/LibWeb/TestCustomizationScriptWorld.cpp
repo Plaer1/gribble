@@ -14,7 +14,6 @@
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Customization/ScriptWorld.h>
-#include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -798,18 +797,18 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
         unsafeWindow.__extensionObserverCallbackCount = 0;
         unsafeWindow.__extensionObserverQuotaPassed = false;
         globalThis.extensionObserver = new MutationObserver(() => ++unsafeWindow.__extensionObserverCallbackCount);
-        extensionObserver.observe(document, { childList: true });
+        extensionObserver.observe(document.documentElement, { childList: true });
         extensionObserver.disconnect();
-        extensionObserver.observe(document, { childList: true });
+        extensionObserver.observe(document.documentElement, { childList: true });
         globalThis.extensionObserverQuotaPassed = (() => {
             globalThis.quotaObservers = [];
             for (let i = 0; i < 1023; ++i) {
                 const observer = new MutationObserver(() => {});
-                observer.observe(document, { childList: true });
+                observer.observe(document.documentElement, { childList: true });
                 quotaObservers.push(observer);
             }
             let rejected = false;
-            try { new MutationObserver(() => {}).observe(document, { childList: true }); }
+            try { new MutationObserver(() => {}).observe(document.documentElement, { childList: true }); }
             catch (error) { rejected = error instanceof RangeError; }
             for (const observer of quotaObservers)
                 observer.disconnect();
@@ -817,7 +816,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
             let slotReused = false;
             try {
                 globalThis.replacementObserver = new MutationObserver(() => {});
-                replacementObserver.observe(document, { childList: true });
+                replacementObserver.observe(document.documentElement, { childList: true });
                 slotReused = true;
             } catch { }
             unsafeWindow.__extensionObserverQuotaPassed = rejected;
@@ -828,22 +827,22 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT(setup_observers.value());
 
     auto principal_observer = Web::HTML::ClassicScript::create(ByteString { "principal-observer.js"sv },
-        "window.__principalObserverCallbackCount = 0; window.__principalObserver = new MutationObserver(() => ++window.__principalObserverCallbackCount); window.__principalObserver.observe(document, { childList: true });"_utf16,
+        "window.__principalObserverCallbackCount = 0; window.__principalObserver = new MutationObserver(() => ++window.__principalObserverCallbackCount); window.__principalObserver.observe(document.documentElement, { childList: true });"_utf16,
         document->relevant_settings_object(), document->base_url());
     EXPECT(principal_observer->run());
-    MUST(document->append_child(Web::DOM::Comment::create(*document, "extension-observer-initial-mutation"_utf16)));
+    MUST(document->document_element()->append_child(MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML))));
     Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(principal_assertion_succeeds(*document,
         "window.__extensionObserverCallbackCount === 1 && window.__principalObserverCallbackCount === 1 && window.__extensionObserverQuotaPassed === true && window.__extensionObserverSlotReused === true"sv));
 
-    MUST(document->append_child(Web::DOM::Comment::create(*document, "extension-observer-queued-mutation"_utf16)));
+    MUST(document->document_element()->append_child(MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML))));
     observer_world->detach();
     Web::HTML::perform_a_microtask_checkpoint();
     // Disconnect must discard the queued extension-world record, while the principal observer still
     // receives this mutation. Split the checks to distinguish a detached callback from lost delivery.
     EXPECT(principal_assertion_succeeds(*document,
         "(window.__extensionObserverCallbackCount === 1 && window.__principalObserverCallbackCount === 2) || (() => { throw new Error('after queued-record checkpoint: extension=' + window.__extensionObserverCallbackCount + ', principal=' + window.__principalObserverCallbackCount); })()"sv));
-    MUST(document->append_child(Web::DOM::Comment::create(*document, "extension-observer-future-mutation"_utf16)));
+    MUST(document->document_element()->append_child(MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML))));
     Web::HTML::perform_a_microtask_checkpoint();
     // Future mutations remain visible to the principal observer, but no callback from the detached world runs.
     EXPECT(principal_assertion_succeeds(*document,

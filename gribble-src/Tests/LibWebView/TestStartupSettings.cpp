@@ -989,7 +989,8 @@ TEST_CASE(hibernation_site_exclusion_persists_through_an_in_memory_settings_mirr
     auto site = parse_settings_url("https://mirror.example.test/path"sv);
     size_t persist_count = 0;
     bool persisted_site = false;
-    settings.on_persist = [&](JsonValue const& candidate) {
+    settings.on_persist = [&] {
+        auto candidate = settings.serialize_json();
         ++persist_count;
         auto tabs = candidate.as_object().get_object("tabs"sv);
         VERIFY(tabs.has_value());
@@ -1148,6 +1149,14 @@ TEST_CASE(legacy_vertical_tab_setters_and_stale_webui_payloads_preserve_layout_i
         EXPECT_EQ(reloaded.tab_settings().tab_bar_position, WebView::TabBarPosition::Top);
     }
     remove_settings_file();
+}
+
+TEST_CASE(upstream_vertical_tab_position_migrates_without_gribble_position)
+{
+    auto settings = WebView::Settings::create_from_json(R"({"tabs":{"verticalTabsEnabled":true,"verticalTabsPosition":"right"}})"sv);
+    EXPECT(settings.tab_settings().vertical_tabs_enabled);
+    EXPECT_EQ(settings.tab_settings().vertical_tabs_position, WebView::VerticalTabsPosition::Right);
+    EXPECT_EQ(settings.tab_settings().tab_bar_position, WebView::TabBarPosition::Right);
 }
 
 TEST_CASE(tab_rows_default_below_address_and_persist_the_top_preference)

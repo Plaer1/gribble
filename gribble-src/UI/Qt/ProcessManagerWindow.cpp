@@ -321,6 +321,7 @@ static CanUnloadState can_unload_state(WebView::ProcessTabSnapshot const& tab)
         Description { DiscardBlockers::NotRestorable, QT_TRANSLATE_NOOP("QObject", "Its window doesn't keep its history") },
         Description { DiscardBlockers::Visible, QT_TRANSLATE_NOOP("QObject", "It's visible") },
         Description { DiscardBlockers::Pinned, QT_TRANSLATE_NOOP("QObject", "It's pinned") },
+        Description { DiscardBlockers::KeptByExtension, QT_TRANSLATE_NOOP("QObject", "An extension asked to keep it loaded") },
         Description { DiscardBlockers::CurrentTabOfWindow, QT_TRANSLATE_NOOP("QObject", "It's the current tab of its window") },
         Description { DiscardBlockers::Loading, QT_TRANSLATE_NOOP("QObject", "It's loading") },
         Description { DiscardBlockers::Crashed, QT_TRANSLATE_NOOP("QObject", "It crashed") },
@@ -1124,20 +1125,26 @@ void ProcessManagerWindow::end_selection()
         return;
 
     // Ending a site ends the processes that show it.
-    Vector<QTreeWidgetItem*> items;
+    struct Process {
+        pid_t pid { 0 };
+        u64 child_id { 0 };
+    };
+    Vector<Process> processes;
+    auto append_process = [&](QTreeWidgetItem const* item) {
+        processes.append({ static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong()), item->data(PID, ChildIDRole).toULongLong() });
+    };
     auto* selected = m_processes->currentItem();
     if (row_kind(selected) == RowKind::Site) {
         for (int i = 0; i < selected->childCount(); ++i) {
             if (row_kind(selected->child(i)) == RowKind::Process)
-                items.append(selected->child(i));
+                append_process(selected->child(i));
         }
     } else {
-        items.append(selected);
+        append_process(selected);
     }
 
-    for (auto* item : items) {
-        auto pid = static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong());
-        auto child_id = item->data(PID, ChildIDRole).toULongLong();
+    // NB: The message runs an event loop of its own, in which refresh() replaces every item.
+    for (auto const& [pid, child_id] : processes) {
         if (!m_source.end_process(child_id))
             QMessageBox::warning(this, tr("Unable to end process"), ui_formatted("Could not end process {}", pid));
     }

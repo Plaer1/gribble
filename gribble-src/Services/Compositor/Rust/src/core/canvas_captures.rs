@@ -67,13 +67,13 @@ impl CompositorCore {
         let canvas_id = match frame.content {
             CapturedContent::Canvas(canvas_id) => canvas_id,
             CapturedContent::ImageFrame(id) => {
-                if let Some(size) = raster.image_frame_size_for_capture(client, id) {
-                    capture(size, &|pixels| raster.read_image_frame_for_capture(client, id, pixels));
+                if let Some(frame) = raster.resources().image_frame(client, id.0) {
+                    capture(frame.size(), &|pixels| raster.read_image_frame(&frame, pixels));
                 }
                 return;
             }
         };
-        if let Some(surface) = raster.canvas_surfaces().drawn_into(client, canvas_id) {
+        if let Some(surface) = raster.surface_drawn_by_canvas_2d(client, canvas_id) {
             let size = surface.size();
             capture(size, &|pixels| {
                 raster.read_back_surface(

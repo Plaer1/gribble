@@ -16,14 +16,13 @@
 //! between frame memory and SSA values with `LoadSlot` and `StoreSlot`.
 
 mod dump;
-mod effects;
 mod info;
 pub mod value;
 
-pub use effects::Locations;
 pub use info::Inputs;
 pub use info::NodeProperties;
 pub use info::OpInfo;
+pub use libjs_abi::locations::Locations;
 
 pub use dump::dump;
 pub use dump::node_text;
@@ -144,13 +143,17 @@ pub enum BranchCondition {
     Object,
     /// The input is a tagged value: is it an int32 that is not negative?
     NonNegativeInt32,
-    /// The input is a tagged value: is it an object whose elements are of
-    /// this kind, like `Op::CheckElements` checks?
+    /// Input 0 is a tagged value and input 1 its `CellAddress`: is it an
+    /// object whose elements are of this kind, like `Op::CheckElements`
+    /// checks?
     ElementsKind(ElementsKind),
     /// The `Repr::Int32` input 0, as an unsigned number, is below the
     /// `Repr::Int32` input 1: is it an index within that count, like
     /// `Op::CheckBounds` checks?
     IndexInBounds,
+    /// Like `IndexInBounds`, with two counts, the `Repr::Int32` inputs 1 and
+    /// 2: is the index within both?
+    IndexInBothBounds,
     /// The input is the `Repr::Pointer` of an object: does it have a
     /// magical length, like an array?
     MagicalLength,
@@ -167,8 +170,9 @@ pub enum BranchCondition {
     /// `[[Set]]` of an element it does not have defines that element on
     /// without running any code, because it is extensible, does not
     /// interfere with indexed access, is no proxy target, and its prototype
-    /// chain is the realm's default one without indexed properties (like
-    /// `Op::CheckAppendableArray` checks, whatever its length and storage)?
+    /// is the realm's `%Array.prototype%` (like `Op::CheckAppendableArray`
+    /// checks, whatever its length and storage)? The code depends on arrays
+    /// inheriting no elements from there.
     HoleFillableArray,
     /// The input is the `Repr::Pointer` of an object: is it an array
     /// iterator over values, like `%Array.prototype.values%` makes?
@@ -229,12 +233,15 @@ pub enum BranchCondition {
     /// The input is a tagged value: is it the function object of the builtin
     /// function, of any realm?
     Builtin(Builtin),
-    /// Input 0 is an object, input 1 the address of the property iterator cache of a for-in
+    /// Input 0 is the address of an object, input 1 that of the property iterator cache of a for-in
     /// loop over it (`ObjectPropertyIteratorCacheData`): are the keys the
     /// cache holds still those of the object, because it has the shape (and
     /// packed indexed properties) the cache was made for and its prototype
     /// chain is unchanged?
     PropertyIteratorCacheValid,
+    /// The input is a tagged value: is it an accessor, whose getter is the
+    /// function `getter` if there is one?
+    Accessor { getter: Option<CellId> },
 }
 
 /// What `typeof` results in.
@@ -376,6 +383,14 @@ impl ElementsKind {
             ElementsKind::TypedArray(TypedArrayElement::Float32 | TypedArrayElement::Float64) => Repr::Float64,
             ElementsKind::TypedArray(_) => Repr::Int32,
             _ => Repr::Tagged,
+        }
+    }
+
+    /// Where the values of the elements are.
+    pub fn locations(self) -> Locations {
+        match self {
+            ElementsKind::TypedArray(_) => Locations::BUFFER_BYTES,
+            _ => Locations::ELEMENTS,
         }
     }
 }
@@ -531,9 +546,24 @@ macro_rules! define_ops {
         }
 
         impl Op<'_> {
+            /// The name of every op, in order of definition.
+            #[cfg(test)]
+            pub const NAMES: &'static [&'static str] = &[$(stringify!($variant)),*];
+
             pub fn name(&self) -> &'static str {
                 match self {
                     $(Op::$variant { .. } => stringify!($variant)),*
+                }
+            }
+
+            /// Writes the named fields of the op as `{:?}` does, each after a space: the text of an op in an IR
+            /// dump, after its name, unless the dump writes it in a form of its own (see `ir::dump`).
+            pub fn write_fields(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    $(Op::$variant { $($($field,)*)? .. } => {
+                        $($(write!(f, " {:?}", $field)?;)*)?
+                        Ok(())
+                    }),*
                 }
             }
         }
@@ -632,7 +662,7 @@ define_ops! {
         /// runtime's `to_boolean` helper. This is the slow path of `BranchTruthy`.
         ToBoolean,
         /// `String(value)` of the primitive input 0, through the runtime:
-        /// ToString, but the descriptive string of a symbol.
+        /// ToString, but the descriptive string of a symbol, or the empty value on overflow.
         PrimitiveToString,
         /// The builtin `intrinsic` of the `this` value input 0 and the
         /// arguments in the other inputs, of the kinds and representations its
@@ -643,7 +673,11 @@ define_ops! {
         /// Splices a plain packed array through the runtime, or returns the
         /// empty value without observable effects. Inputs: the tagged receiver,
         /// int32 start and delete count, and the tagged values to insert.
-        CallArraySplice,
+        /// The output is the array of the removed elements, or undefined
+        /// without `returns_removed`.
+        CallArraySplice {
+            returns_removed: bool,
+        },
         /// ToObject of input 0, a primitive other than undefined and null, as
         /// the builtin function input 1 makes it (in its realm), through the
         /// runtime, or the empty value where that is not the running realm.
@@ -682,7 +716,7 @@ define_ops! {
         /// where its slow paths materialize them.
         ///
         /// The node's inputs are the callee, the `this` value and the arguments,
-        /// in registers (see `codegen::DIRECT_CALL_MAX_INPUTS`), or with
+        /// in registers or as constants (see `codegen::DIRECT_CALL_MAX_INPUTS`), or with
         /// `stores_operands`, all of the instruction's operands (callee, `this`,
         /// arguments) anywhere, which its code stores to their frame slots before
         /// it reads them from there.
@@ -692,12 +726,18 @@ define_ops! {
         /// `Generic` node.
         ///
         /// The callee it calls is the graph's `direct_call_targets[target]`.
+        ///
+        /// With `is_proxy_get`, the callee is the `get` trap of a proxy, whose
+        /// arguments are the proxy's target, the key and the receiver. The node
+        /// checks the trap's result against the target like the proxy's
+        /// \[\[Get]] does before anything can leave the code.
         CallDirect {
             executable: u32,
             pc: u32,
             inlined_frame_bytes: u32,
             stores_operands: bool,
             target: u32,
+            is_proxy_get: bool,
         },
         /// The `Call` instruction at `pc` of `executable`, like `Generic`, but
         /// calling the graph's `native_call_targets[target]` directly, in the
@@ -724,12 +764,13 @@ define_ops! {
             through_call: bool,
             target: u32,
         },
-        /// The `GetById` or `GetLength` (for the getter) or `PutById` (for the
-        /// setter) at `pc` of `executable`, whose checks established that the
-        /// property is an accessor whose `part` is the raw native function
-        /// `target`: calls it like `CallNative` calls its target, with input 0
-        /// as the `this` value and input 1 (for the setter) as the argument.
-        /// The value is the getter's result (for the setter, its result too).
+        /// The `GetById`, `GetLength` or `GetByValue` (for the getter) or
+        /// `PutById` (for the setter) at `pc` of `executable`, whose checks
+        /// established that the property is an accessor whose `part` is the
+        /// raw native function `target`: calls it like `CallNative` calls its
+        /// target, with input 0 as the `this` value and input 1 (for the
+        /// setter) as the argument. The value is the getter's result (for the
+        /// setter, its result too).
         ///
         /// In an inlined callee, the call runs without the frames of the
         /// inlined calls it is in, with `inlined_frame_bytes` like
@@ -762,7 +803,8 @@ define_ops! {
         /// The `Call` instruction at `pc` of `executable`, `f.apply(this_arg, arguments)`
         /// with `Function.prototype.apply` as its callee and the running frame's
         /// arguments object, which was never created, as its last argument: like
-        /// a `Generic` call, but the runtime calls `f` with the frame's arguments.
+        /// a `Generic` call, but calls `f` with the frame's arguments. Or a
+        /// `CallWithArgumentArray` of the elements of that object.
         CallForwardingArguments {
             executable: u32,
             pc: u32,
@@ -813,6 +855,7 @@ define_ops! {
         /// Exits with `ExitKind::BadElements` unless input 0 is an object with
         /// elements of `kind`. An array without indexed storage qualifies
         /// as packed with zero capacity. For `ElementsKind::Holey`, packed ones qualify too.
+        /// Input 1 is the `CellAddress` of input 0.
         CheckElements {
             kind: ElementsKind,
         },
@@ -820,7 +863,8 @@ define_ops! {
         /// of any kind.
         CheckTypedArray,
         /// Exits with `ExitKind::BadType` unless input 0 is an object with
-        /// the magical length property of an array.
+        /// the magical length property of an array. Input 1 is its
+        /// `CellAddress`.
         CheckArray,
         /// Exits with `ExitKind::BadType` unless input 0 is a Date object,
         /// one with a `[[DateValue]]` internal slot, of any realm.
@@ -863,6 +907,12 @@ define_ops! {
         /// The `TypedArrayBase::Kind` of the typed array at the
         /// `Repr::Pointer` input 0, as a `Repr::Int32`, which never changes.
         LoadTypedArrayKind,
+        /// The handler of the proxy at the `Repr::Pointer` input 0, whose shape
+        /// is checked, as an object value. Exits if the proxy is revoked.
+        LoadProxyHandler,
+        /// The target of the proxy at the `Repr::Pointer` input 0, whose shape
+        /// is checked, as an object value, which never changes.
+        LoadProxyTarget,
         /// The `[[DateValue]]` of the Date object at the `Repr::Pointer` input
         /// 0, the address of what a `CheckDate` or a branch on
         /// `BranchCondition::Date` checked, as a `Repr::Float64`: a time
@@ -886,6 +936,9 @@ define_ops! {
         /// `Repr::Int32` count input 1 (as an unsigned number) from here on.
         /// Exits with `ExitKind::OutOfBounds` where it is not.
         CheckBounds,
+        /// Like `CheckBounds`, with two counts, the `Repr::Int32` inputs 1 and
+        /// 2, which the index must both be below.
+        CheckBothBounds,
         /// Element input 1 (a `Repr::Int32` index, which must be below the
         /// object's `LoadElementsLength` and `LoadElementsCapacity`, or its
         /// `LoadTypedArrayLength`) of the object at the `Repr::Pointer` input 0,
@@ -940,7 +993,7 @@ define_ops! {
         /// address of the typed array, like for `LoadElementAt`. Its value
         /// (but for stores) is the old element as a `Repr::Int32`: the bits of
         /// a Uint32, and the others sign- or zero-extended. It reads the
-        /// elements of buffers and writes `Locations::SYNCHRONIZED`, even a
+        /// bytes of buffers and writes `Locations::SYNCHRONIZED`, even a
         /// load: another thread may have written the elements and changed the
         /// time zone by the time it synchronizes with that thread.
         AtomicsAccess {
@@ -958,7 +1011,8 @@ define_ops! {
         /// is known to be initialized (not the empty value) from here on. Exits
         /// with `ExitKind::Uninitialized` where it is not.
         CheckInitialized,
-        /// The address of the cell in the tagged input 0, as a `Repr::Pointer`.
+        /// The address of the cell in the tagged input 0, as a `Repr::Pointer`,
+        /// or any address in the heap region if it holds none.
         /// Nodes accessing an object take it as an extra input, so that one
         /// decoding of the tagged value serves all of them.
         CellAddress,
@@ -978,7 +1032,8 @@ define_ops! {
         /// 0, made by an `AllocateObject` with a shape that has the property as
         /// a writable data property, and seen by nothing but the code
         /// initializing it (an object literal's own `InitObjectLiteralProperty`
-        /// instructions), so its shape is still that one.
+        /// instructions), so its shape is still that one. Input 2 may be the
+        /// `CellAddress` of input 0.
         InitializeNamed {
             offset: u32,
         },
@@ -1329,9 +1384,6 @@ define_ops! {
         /// `ExitKind::NotInt32` unless it is an int32 (and not -0): what a
         /// `CheckInt32` of its `BoxFloat64` does, without the boxing.
         CheckFloat64Int32,
-        /// `input 0 >>> input 1` of two `Repr::Int32` inputs, as the
-        /// `Repr::Int32` of the bits of the unsigned result.
-        Uint32ShiftRight,
         /// The `Repr::Float64` of the bits of the `Repr::Int32` input 0, as an
         /// unsigned integer.
         Uint32ToFloat64,
@@ -1355,8 +1407,12 @@ define_ops! {
             equal: bool,
         },
         /// `StringsEqual` for string 0 and value 1, which need not be a string.
+        /// String 0 is known to be interned if `interned`, and to be the short
+        /// string with the storage word `short_string` if that is not 0.
         StringEqualsValue {
             equal: bool,
+            interned: bool,
+            short_string: u64,
         },
         /// The concatenation of the strings 0 and 1, or the empty value where
         /// only the slow path makes it. An empty string concatenates to the
@@ -1381,9 +1437,10 @@ define_ops! {
         /// Exits with `ExitKind::SlowPath` unless input 0 is an array that
         /// `Array.prototype.push` appends to without any observable step: an
         /// extensible array with a writable length, no proxy target, with packed
-        /// indexed storage or none yet, whose prototype chain is the realm's
-        /// default one (`%Array.prototype%` and `%Object.prototype%`, without
-        /// indexed properties). The node's value is input 0, refined.
+        /// indexed storage or none yet, whose prototype is the realm's
+        /// `%Array.prototype%`. The code depends on arrays inheriting no
+        /// elements from there. Input 1 is the `CellAddress` of input 0. The
+        /// node's value is input 0, refined.
         CheckAppendableArray,
         /// The number of indexed elements of the object at the `Repr::Pointer`
         /// input 0 (its array-like size), as a `Repr::Int32`.
@@ -1473,28 +1530,34 @@ define_ops! {
         /// the executable's property key table, or `u32::MAX` if the access
         /// has none there: megamorphic caches with one also look in the VM's
         /// keyed property lookup cache, which the runtime fills for them.
-        /// For a direct getter the probe checks the actual accessor and receiver class,
-        /// then reads the field.
+        /// Where the property is an accessor whose getter is one of the raw
+        /// native functions of `native_getters` and input 0 is an object, the
+        /// probe reads the field of a direct getter after checking the
+        /// receiver's class, and returns the accessor for the others, whose
+        /// calls the graph makes.
         ProbePropertyCache {
             executable: u32,
             cache: u32,
             property: u32,
-            direct_getters: &'z [(CellId, &'static DirectGetter)],
+            native_getters: &'z [(CellId, Option<&'static DirectGetter>)],
         },
         /// The object returned by a host object's indexed getter (tagged receiver, int32 index), or
         /// the empty sentinel on a miss. An out-of-bounds index may name an inherited property.
-        ProbeDirectIndexedGetter,
-        /// The value of the own data property (or, for a missing property,
-        /// `undefined`) that the string or symbol input 1 names on the object in
-        /// input 0, where keyed property lookup cache `cache` of executable
-        /// `executable` or the VM's keyed lookup cache has it, or the empty
-        /// value. Where the key is a for-in loop's key at an index (see
-        /// `LoadPropertyIteratorKey`), inputs 2 and 3 are its property
-        /// iterator cache address and that index, and objects of the shape the cache
-        /// has read the property at the offset it has for the key first.
+        /// With `reads_past_end`, an index at or past the length the collection knows reads
+        /// `undefined` where the receiver's prototype and %Object.prototype% after it have no
+        /// indexed properties and nothing that may interfere with indexed property access.
+        ProbeDirectIndexedGetter { reads_past_end: bool },
+        /// The value of the data property (or, for a missing property, `undefined`) that the string or symbol input 1
+        /// names on the object in input 0, or on the prototype of the number or boolean there, where keyed property
+        /// lookup cache `cache` of executable `executable` or the VM's keyed lookup cache has it, or the empty value.
+        /// Accessors whose getters are among `native_getters` give what they give in `ProbePropertyCache`. Where the
+        /// key is a for-in loop's key at an index (see `LoadPropertyIteratorKey`), inputs 2 and 3 are its property
+        /// iterator cache address and that index, and objects of the shape the cache has read the property at the
+        /// offset it has for the key first.
         ProbeKeyedCache {
             executable: u32,
             cache: u32,
+            native_getters: &'z [(CellId, Option<&'static DirectGetter>)],
         },
         /// Stores input 1 into the writable own data property of the object in
         /// input 0 (or adds it) that an entry of property lookup cache `cache`
@@ -1599,98 +1662,129 @@ impl Float64UnaryOp {
     }
 }
 
-/// What `Op::CallFloat64Function` computes: the `Math` function of that
-/// name, of numbers, or the result of a `Date` builtin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Float64Function {
-    Exp,
-    Log,
-    Sin,
-    Cos,
-    Tan,
-    Pow,
-    Acos,
-    Acosh,
-    Asin,
-    Asinh,
-    Atan,
-    Atanh,
-    Atan2,
+/// Defines `Float64Function` with a row per function: the variant, how many
+/// numbers it takes and, for the `Math` functions that compiled code calls
+/// it for, the builtin.
+macro_rules! float64_functions {
+    ($($(#[$attribute:meta])* $variant:ident $(($inner:ident))?: $arguments:literal $(for $builtin:ident)?;)*) => {
+        /// What `Op::CallFloat64Function` computes: the `Math` function of that
+        /// name, of numbers, or the result of a `Date` builtin.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Float64Function {
+            $($(#[$attribute])* $variant $(($inner))?,)*
+        }
+
+        impl Float64Function {
+            /// How many numbers the function takes.
+            pub const fn argument_count(self) -> usize {
+                match self {
+                    $(Float64Function::$variant { .. } => $arguments,)*
+                }
+            }
+
+            /// The function the builder calls for `builtin`, a function of `Math`.
+            pub fn of_math_builtin(builtin: Builtin) -> Option<Float64Function> {
+                match builtin {
+                    $($(Builtin::$builtin => Some(Float64Function::$variant),)?)*
+                    _ => None,
+                }
+            }
+
+            pub fn name(self) -> &'static str {
+                if let Float64Function::DateGetter(getter) = self {
+                    return getter.name();
+                }
+                match self {
+                    $(Float64Function::$variant { .. } => stringify!($variant),)*
+                }
+            }
+        }
+    };
+}
+
+float64_functions! {
+    Exp: 1 for MathExp;
+    Log: 1 for MathLog;
+    Sin: 1 for MathSin;
+    Cos: 1 for MathCos;
+    Tan: 1 for MathTan;
+    Pow: 2 for MathPow;
+    Acos: 1 for MathAcos;
+    Acosh: 1 for MathAcosh;
+    Asin: 1 for MathAsin;
+    Asinh: 1 for MathAsinh;
+    Atan: 1 for MathAtan;
+    Atanh: 1 for MathAtanh;
+    Atan2: 2 for MathAtan2;
     /// `Math.hypot` of two, three or four numbers.
-    Hypot2,
-    Hypot3,
-    Hypot4,
-    Cbrt,
-    Cosh,
-    Expm1,
-    Log1p,
-    Log10,
-    Log2,
-    Sinh,
-    Tanh,
+    Hypot2: 2;
+    Hypot3: 3;
+    Hypot4: 4;
+    Cbrt: 1 for MathCbrt;
+    Cosh: 1 for MathCosh;
+    Expm1: 1 for MathExpm1;
+    Log1p: 1 for MathLog1p;
+    Log10: 1 for MathLog10;
+    Log2: 1 for MathLog2;
+    Sinh: 1 for MathSinh;
+    Tanh: 1 for MathTanh;
     /// `Math.random`, which takes no number and draws a new one each time,
     /// from the generator of the realm of the `Math.random` function whose
     /// address is in input 0.
-    Random,
+    Random: 0 for MathRandom;
     /// `Date.now()`, which takes no number and reads the system clock.
-    DateNow,
+    DateNow: 0;
     /// A getter of `Date.prototype` of the time value of a Date object.
-    DateGetter(DateGetter),
+    DateGetter(DateGetter): 1;
     /// TimeClip of a number: the time value `new Date(number)` and
     /// `Date.prototype.setTime` make of it.
-    TimeClip,
+    TimeClip: 1;
 }
 
-/// The getters of `Date.prototype` that compute a number from the time value
-/// of a Date object, with the same function as the builtin does. The local
-/// ones (all but the UTC ones) depend on the system time zone too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DateGetter {
-    Date,
-    Day,
-    FullYear,
+/// Defines `DateGetter` with a row per getter: the variant and its name.
+macro_rules! date_getters {
+    ($($(#[$attribute:meta])* $variant:ident: $name:literal;)*) => {
+        /// The getters of `Date.prototype` that compute a number from the time value
+        /// of a Date object, with the same function as the builtin does. The local
+        /// ones (all but the UTC ones) depend on the system time zone too.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum DateGetter {
+            $($(#[$attribute])* $variant,)*
+        }
+
+        impl DateGetter {
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(DateGetter::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+date_getters! {
+    Date: "DateGetDate";
+    Day: "DateGetDay";
+    FullYear: "DateGetFullYear";
     /// `getYear` of Annex B: the local year minus 1900.
-    Year,
-    Hours,
-    Milliseconds,
-    Minutes,
-    Month,
-    Seconds,
-    TimezoneOffset,
-    UtcDate,
-    UtcDay,
-    UtcFullYear,
-    UtcHours,
-    UtcMilliseconds,
-    UtcMinutes,
-    UtcMonth,
-    UtcSeconds,
+    Year: "DateGetYear";
+    Hours: "DateGetHours";
+    Milliseconds: "DateGetMilliseconds";
+    Minutes: "DateGetMinutes";
+    Month: "DateGetMonth";
+    Seconds: "DateGetSeconds";
+    TimezoneOffset: "DateGetTimezoneOffset";
+    UtcDate: "DateGetUTCDate";
+    UtcDay: "DateGetUTCDay";
+    UtcFullYear: "DateGetUTCFullYear";
+    UtcHours: "DateGetUTCHours";
+    UtcMilliseconds: "DateGetUTCMilliseconds";
+    UtcMinutes: "DateGetUTCMinutes";
+    UtcMonth: "DateGetUTCMonth";
+    UtcSeconds: "DateGetUTCSeconds";
 }
 
 impl DateGetter {
-    pub fn name(self) -> &'static str {
-        match self {
-            DateGetter::Date => "DateGetDate",
-            DateGetter::Day => "DateGetDay",
-            DateGetter::FullYear => "DateGetFullYear",
-            DateGetter::Year => "DateGetYear",
-            DateGetter::Hours => "DateGetHours",
-            DateGetter::Milliseconds => "DateGetMilliseconds",
-            DateGetter::Minutes => "DateGetMinutes",
-            DateGetter::Month => "DateGetMonth",
-            DateGetter::Seconds => "DateGetSeconds",
-            DateGetter::TimezoneOffset => "DateGetTimezoneOffset",
-            DateGetter::UtcDate => "DateGetUTCDate",
-            DateGetter::UtcDay => "DateGetUTCDay",
-            DateGetter::UtcFullYear => "DateGetUTCFullYear",
-            DateGetter::UtcHours => "DateGetUTCHours",
-            DateGetter::UtcMilliseconds => "DateGetUTCMilliseconds",
-            DateGetter::UtcMinutes => "DateGetUTCMinutes",
-            DateGetter::UtcMonth => "DateGetUTCMonth",
-            DateGetter::UtcSeconds => "DateGetUTCSeconds",
-        }
-    }
-
     /// Whether the result depends on the system time zone.
     pub fn is_local(self) -> bool {
         !matches!(
@@ -1704,52 +1798,6 @@ impl DateGetter {
                 | DateGetter::UtcMonth
                 | DateGetter::UtcSeconds
         )
-    }
-}
-
-impl Float64Function {
-    pub fn name(self) -> &'static str {
-        match self {
-            Float64Function::Exp => "Exp",
-            Float64Function::Log => "Log",
-            Float64Function::Sin => "Sin",
-            Float64Function::Cos => "Cos",
-            Float64Function::Tan => "Tan",
-            Float64Function::Pow => "Pow",
-            Float64Function::Acos => "Acos",
-            Float64Function::Acosh => "Acosh",
-            Float64Function::Asin => "Asin",
-            Float64Function::Asinh => "Asinh",
-            Float64Function::Atan => "Atan",
-            Float64Function::Atanh => "Atanh",
-            Float64Function::Atan2 => "Atan2",
-            Float64Function::Hypot2 => "Hypot2",
-            Float64Function::Hypot3 => "Hypot3",
-            Float64Function::Hypot4 => "Hypot4",
-            Float64Function::Cbrt => "Cbrt",
-            Float64Function::Cosh => "Cosh",
-            Float64Function::Expm1 => "Expm1",
-            Float64Function::Log1p => "Log1p",
-            Float64Function::Log10 => "Log10",
-            Float64Function::Log2 => "Log2",
-            Float64Function::Sinh => "Sinh",
-            Float64Function::Tanh => "Tanh",
-            Float64Function::Random => "Random",
-            Float64Function::DateNow => "DateNow",
-            Float64Function::DateGetter(getter) => getter.name(),
-            Float64Function::TimeClip => "TimeClip",
-        }
-    }
-
-    /// How many numbers the function takes.
-    pub fn argument_count(self) -> usize {
-        match self {
-            Float64Function::Pow | Float64Function::Atan2 | Float64Function::Hypot2 => 2,
-            Float64Function::Hypot3 => 3,
-            Float64Function::Hypot4 => 4,
-            Float64Function::Random | Float64Function::DateNow => 0,
-            _ => 1,
-        }
     }
 }
 
@@ -2063,6 +2111,8 @@ pub struct Graph<'z> {
     /// every iteration of their loop runs, which exit with
     /// `ExitKind::Hoisted` instead of their own kind of exit.
     pub speculatively_hoisted: ZoneVec<'z, NodeId>,
+    /// The slots of the compiled function's arguments, which always hold values, never the empty value.
+    pub argument_slots: core::ops::Range<u32>,
     /// The argument slots of the compiled function that its legacy
     /// `arguments` shows. Empty for functions without legacy `arguments`.
     pub legacy_arguments: core::ops::Range<u32>,
@@ -2104,6 +2154,7 @@ impl<'z> Graph<'z> {
             slow_paths_initializing_frame: ZoneVec::new_in(zone),
             exit_sites: ZoneVec::new_in(zone),
             speculatively_hoisted: ZoneVec::new_in(zone),
+            argument_slots: 0..0,
             legacy_arguments: 0..0,
             legacy_arguments_guards: ZoneVec::new_in(zone),
             unwritten_slots: ak::ZoneBitSet::new_in(0, zone),
@@ -2140,6 +2191,7 @@ impl<'z> Graph<'z> {
             slow_paths_initializing_frame,
             exit_sites,
             speculatively_hoisted,
+            argument_slots,
             legacy_arguments,
             legacy_arguments_guards,
             unwritten_slots,
@@ -2204,6 +2256,7 @@ impl<'z> Graph<'z> {
             slow_paths_initializing_frame: list(slow_paths_initializing_frame),
             exit_sites: ZoneVec::from_slice_in(exit_sites, zone),
             speculatively_hoisted: list(speculatively_hoisted),
+            argument_slots: argument_slots.clone(),
             legacy_arguments: legacy_arguments.clone(),
             legacy_arguments_guards: ZoneVec::from_iter_in(
                 legacy_arguments_guards
@@ -2261,30 +2314,48 @@ impl<'z> Graph<'z> {
         &self.nodes[id.index()]
     }
 
-    /// Whether `node` never is the empty value. `arguments` are the slots
-    /// of the compiled function's arguments, which always hold values.
-    pub fn is_known_non_empty(&self, node: NodeId, arguments: core::ops::Range<u32>, work: &Zone) -> bool {
-        // NB: Only phis lead to other nodes, so only they are kept in `seen`.
+    /// Whether `node` never is the empty value, which it or a value it refines tells alone: never of a phi, whose
+    /// inputs may not be complete while the graph is built.
+    pub fn is_never_empty(&self, mut node: NodeId) -> bool {
+        loop {
+            let data = self.node(node);
+            if data.op.never_empty() || data.repr.is_some_and(|repr| repr != Repr::Tagged) {
+                return true;
+            }
+            match data.op {
+                Op::Constant(bits) => return bits != value::EMPTY,
+                Op::LoadSlot { slot } => return self.argument_slots.contains(&slot),
+                // NB: The slow path of a value that is empty is on the other edge of such a branch.
+                Op::Refine {
+                    condition: BranchCondition::TaggedEquals { equal },
+                    holds,
+                } if equal != holds && self.constant_value(data.inputs[1]) == Some(value::EMPTY) => return true,
+                _ => {}
+            }
+            let Some(index) = data.op.refined_input() else {
+                return false;
+            };
+            node = data.inputs[index];
+        }
+    }
+
+    /// Whether `node` never is the empty value, in a graph that is built: also of phis none of whose inputs is.
+    pub fn is_known_non_empty(&self, node: NodeId, work: &Zone) -> bool {
         let mut pending = ZoneVec::new_in(work);
+        // NB: Only phis lead to other nodes, so only they are kept in `seen`.
         let mut seen = ZoneVec::new_in(work);
         let mut next = Some(node);
         while let Some(node) = next.take().or_else(|| pending.pop()) {
-            if seen.contains(&node) {
+            if self.is_never_empty(node) {
                 continue;
             }
-            let data = self.node(node);
-            if data.repr.is_some_and(|repr| repr != Repr::Tagged) {
-                continue;
+            let node = self.unrefined(node);
+            if self.node(node).op != Op::Phi {
+                return false;
             }
-            match &data.op {
-                Op::Constant(bits) if *bits != value::EMPTY => {}
-                Op::LoadSlot { slot } if arguments.contains(&crate::bytecode::Operand::from_raw(*slot).raw()) => {}
-                Op::Phi => {
-                    seen.push(node);
-                    pending.extend(data.inputs.iter().copied());
-                }
-                op if op.never_empty() => {}
-                _ => return false,
+            if !seen.contains(&node) {
+                seen.push(node);
+                pending.extend(self.node(node).inputs.iter().copied());
             }
         }
         true
@@ -2528,6 +2599,19 @@ impl<'z> Graph<'z> {
         }
     }
 
+    /// The tag that the tagged value `id` has whenever the code runs, if its node alone tells.
+    pub fn known_tag(&self, id: NodeId) -> Option<u16> {
+        let node = self.node(self.unrefined(id));
+        match node.op {
+            Op::Constant(bits) if node.repr == Some(Repr::Tagged) => Some(value::tag(bits)),
+            Op::AllocateObject { .. } | Op::AllocateArray { .. } | Op::AllocateFunction { .. } => {
+                Some(value::OBJECT_TAG)
+            }
+            Op::LoadPropertyIteratorKey => Some(value::STRING_TAG),
+            _ => None,
+        }
+    }
+
     /// The value of `id`, if it is a `Repr::Int32` constant.
     pub fn int32_constant(&self, id: NodeId) -> Option<i32> {
         let node = self.node(self.unrefined(id));
@@ -2545,6 +2629,43 @@ impl<'z> Graph<'z> {
             id = self.node(id).inputs[index];
         }
         id
+    }
+
+    /// Whether the `Repr::Int32` value `id` is never negative, whatever its inputs are.
+    pub fn is_non_negative_int32(&self, id: NodeId) -> bool {
+        if let Some(integer) = self.int32_constant(id) {
+            return integer >= 0;
+        }
+        let node = self.node(self.unrefined(id));
+        let is_unsigned = |element: TypedArrayElement| {
+            matches!(
+                element,
+                TypedArrayElement::Uint8 | TypedArrayElement::Uint8Clamped | TypedArrayElement::Uint16
+            )
+        };
+        match node.op {
+            Op::LoadElementAt {
+                kind: ElementsKind::TypedArray(element),
+            }
+            | Op::LoadDataViewValue { element } => is_unsigned(element),
+            Op::Int32Binary {
+                op: BinaryOp::BitwiseAnd,
+            } => node
+                .inputs
+                .iter()
+                .any(|input| self.int32_constant(*input).is_some_and(|mask| mask >= 0)),
+            // NB: Shifting right as an unsigned number by at least one clears the sign bit.
+            Op::Int32Binary {
+                op: BinaryOp::UnsignedRightShift,
+            }
+            | Op::Int32WrappingBinary {
+                op: BinaryOp::UnsignedRightShift,
+            } => self
+                .int32_constant(node.inputs[1])
+                .is_some_and(|amount| amount & 31 != 0),
+            Op::Int32CountLeadingZeros => true,
+            _ => false,
+        }
     }
 
     /// Whether `id` is `value`, or refines it through any number of
@@ -2752,5 +2873,31 @@ mod tests {
         );
         let empty = state(&mut graph, vec![], None);
         assert_eq!(graph.frame_state_values(empty, crate::test_zone()).count(), 0);
+    }
+
+    // NB: The op table of ARCHITECTURE.md says what each op does. Nothing else keeps it in step with the ops.
+    #[test]
+    fn op_table_of_architecture_document_names_every_op() {
+        let document = include_str!("../../../ARCHITECTURE.md");
+        let table = &document[document.find("### 3.3 Op reference").unwrap()..document.find("### 3.4").unwrap()];
+        let named: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.strip_prefix("| ")?.split(" |").next())
+            .flat_map(|ops| ops.split(", "))
+            .collect();
+        let missing: Vec<&str> = Op::NAMES.iter().copied().filter(|op| !named.contains(op)).collect();
+        assert!(
+            missing.is_empty(),
+            "ops missing from the op table of ARCHITECTURE.md: {missing:?}"
+        );
+        let unknown: Vec<&str> = named
+            .iter()
+            .copied()
+            .filter(|op| !matches!(*op, "Op" | "---") && !op.starts_with("**") && !Op::NAMES.contains(op))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "names in the op table of ARCHITECTURE.md that are no ops: {unknown:?}"
+        );
     }
 }

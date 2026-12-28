@@ -53,7 +53,6 @@ public:
     GC::Ptr<Element const> parent_element() const;
     Element* flat_tree_parent_element() const;
     Optional<AbstractElement> element_to_inherit_style_from() const;
-    GC::Ptr<Node> root();
 
     [[nodiscard]] CSS::ComputedStyleRecordView computed_style() const;
     [[nodiscard]] CSS::StyleRecordID style_record_identity() const;
@@ -70,16 +69,12 @@ public:
     }
     CSS::Parser::ValueParserFFI::DeclarationBlock const* inline_style_declarations() const;
 
-    void set_custom_property_data(RefPtr<CSS::CustomPropertyData const>);
-    void replace_custom_property_data(Badge<CSS::StyleComputer>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
     [[nodiscard]] RefPtr<CSS::CustomPropertyData const> custom_property_data() const;
     // Whether the environment `custom_property_data()` answers is the overlay of what this element's own animations
     // sample. A child that inherits all of its parent's custom properties holds its parent's overlay itself, which is
     // not an animation of the child's.
     [[nodiscard]] bool custom_property_data_is_animation_overlay() const;
     RefPtr<CSS::StyleValue const> get_custom_property(Utf16FlyString const& name) const;
-
-    void visit(GC::Cell::Visitor& visitor) const;
 
     Utf16String debug_description() const;
     bool operator==(AbstractElement const&) const = default;

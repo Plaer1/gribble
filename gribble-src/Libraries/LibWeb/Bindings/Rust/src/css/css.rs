@@ -11,32 +11,26 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
+use libweb_rust::custom_property_registration;
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::typed_om::{self, RegisteredSyntax, RetainedStyleValue};
 
 use super::css_rule::RuleText;
 use super::css_unit_value::CSSUnitValue;
 use super::highlight_registry::HighlightRegistry;
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::global_object::realm_window_associated_document;
-use crate::bindings::interface::{Ref, cell_from_abi};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::interface::Ref;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 
 unsafe extern "C" {
-    fn web_css_namespace_highlight_registry(document: *mut c_void) -> *mut c_void;
-    fn web_css_namespace_is_registered(document: *mut c_void, name: usize) -> bool;
     fn web_css_namespace_parse_initial_value_descriptor(document: *mut c_void, value: usize) -> *const c_void;
     fn web_css_namespace_parse_with_a_syntax(
         document: *mut c_void,
         value: usize,
         syntax: *const c_void,
     ) -> *const c_void;
-    fn web_css_namespace_register(
-        document: *mut c_void,
-        name: usize,
-        syntax: *const c_void,
-        inherits: bool,
-        initial_value: *const c_void,
-    );
 }
 
 // https://drafts.css-houdini.org/css-properties-values-api-1/#dictdef-propertydefinition
@@ -98,9 +92,9 @@ pub(crate) enum ScrollIntoViewContainer {
 /// https://drafts.csswg.org/cssom-view/#dictdef-scrollintoviewoptions
 pub(crate) struct ScrollIntoViewOptions {
     pub(crate) parent: ScrollOptions,
-    pub(crate) block: ScrollLogicalPosition,
+    pub(crate) block: Option<ScrollLogicalPosition>,
     pub(crate) container: ScrollIntoViewContainer,
-    pub(crate) inline: ScrollLogicalPosition,
+    pub(crate) inline: Option<ScrollLogicalPosition>,
 }
 
 /// https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
@@ -145,7 +139,7 @@ impl CSS {
         let Some((_, property_id)) = typed_om::property_from_name(&property) else {
             return Ok(false);
         };
-        Ok(typed_om::parse_value_for_property(property_id, &value).is_some())
+        Ok(typed_om::parse_declaration_value(property_id, &property, &value, false).is_some())
     }
 
     // https://www.w3.org/TR/css-conditional-3/#dom-css-supports
@@ -181,8 +175,9 @@ impl CSS {
 
         // If property set already contains an entry with name as its property name (compared codepoint-wise),
         // throw an InvalidModificationError and exit this algorithm.
-        // SAFETY: The document is live, and this hands over a reference to the string.
-        if unsafe { web_css_namespace_is_registered(document, definition.name.clone().into_raw()) } {
+        // SAFETY: The document is live.
+        let document_node = unsafe { &*document.cast::<NodeCell>() };
+        if custom_property_registration::is_registered(on_main_thread(cx.vm()), document_node, &definition.name) {
             return Err(Exception::Dom(
                 "InvalidModificationError",
                 Utf16String::from_ascii(b"Property already registered"),
@@ -251,16 +246,14 @@ impl CSS {
         // 6. Let registered property be a struct with a property name of name, a syntax of syntax definition,
         //    an initial value of parsed initial value, and an inherit flag of inherit flag.
         //    Append registered property to property set.
-        // SAFETY: The document is live, and this hands over references to the string, the syntax and the value.
-        unsafe {
-            web_css_namespace_register(
-                document,
-                definition.name.into_raw(),
-                syntax_definition.into_raw(),
-                definition.inherits,
-                parsed_initial_value.map_or(core::ptr::null(), RetainedStyleValue::into_raw),
-            );
-        }
+        custom_property_registration::register(
+            on_main_thread(cx.vm()),
+            document_node,
+            &definition.name,
+            syntax_definition,
+            definition.inherits,
+            parsed_initial_value,
+        );
         Ok(())
     }
 
@@ -268,8 +261,9 @@ impl CSS {
     pub(crate) fn highlights(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HighlightRegistry>> {
         // The highlight registry is accessed via the highlights attribute of the CSS namespace, and represents all the
         // custom highlights registered for the current global object’s associated Document.
-        // SAFETY: The document is live, and it returns its live registry.
-        Ok(unsafe { cell_from_abi::<HighlightRegistry>(web_css_namespace_highlight_registry(Self::document(cx))) })
+        // SAFETY: The document is live.
+        let document = unsafe { CppCell::from_raw(Self::document(cx)) };
+        Ok(HighlightRegistry::of_document(cx, document))
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#numeric-factory

@@ -9,7 +9,6 @@
 #include <AK/Weakable.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/Element.h>
@@ -133,12 +132,12 @@ static Rect get_the_origin_rectangle(DOM::Document& document, StringView origin)
     // 1. If origin is "viewport":
     if (origin == "viewport"sv) {
         // 1. Let viewport be document's visual viewport.
-        auto viewport = document.visual_viewport();
+        auto viewport = DOM::RustFFI::rust_dom_visual_viewport_metrics(&document);
 
         // 2. Let viewport rect be a DOMRectReadOnly with x coordinate viewport page left, y coordinate viewport page top,
         //    width dimension viewport width, and height dimension viewport height.
         // 3. Return success with data viewport rect.
-        return { viewport->page_left(), viewport->page_top(), viewport->width(), viewport->height() };
+        return { viewport.page_left, viewport.page_top, viewport.width, viewport.height };
     }
 
     // 2. Assert: origin is "document".
@@ -315,6 +314,11 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, Co
 
         // NB: A viewport change can leave layout stale when the animation frame callback runs.
         document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+        // NB: What is outside the viewport may have skipped its contents, which the screenshot shows.
+        if (origin == "document"sv) {
+            DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(document.ptr());
+            document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+        }
 
         // 7. Let origin rect be the result of trying to get the origin rectangle given origin and document.
         auto origin_rect = get_the_origin_rectangle(document, origin);

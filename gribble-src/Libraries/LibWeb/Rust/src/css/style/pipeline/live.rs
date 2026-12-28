@@ -25,14 +25,16 @@ use super::invalidation::{
 };
 use super::projection::ProjectionEvaluator;
 use super::projection::{ElementChange, FactListsIdentity, Projection, ProjectionRow, StructuralFlags};
-use super::records::{BoxlessPseudoReads, ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords};
+use super::records::{
+    BoxlessPseudoReads, ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords, are_displayed,
+};
 use super::rule_changes::Restyled;
 use super::rule_store::RuleChanges;
 use super::rules::{IndexChanges, RuleIndex};
 use super::traversal::{
-    self, CONTAINERS_MOVED, DIRTY_DESCENDANTS, HintBits, InitialStyle, MATCH_SELF, PARENT_CHANGED, PassContext,
-    RECOMPUTE_SELF, REMATCH_SUBTREE, RESTYLE_DESCENDANTS, RESTYLE_PSEUDO_ELEMENTS, RESTYLE_SELF, RESTYLES_SELF,
-    STYLES_SOMETHING,
+    self, CONTAINERS_MOVED, DIRTY_DESCENDANTS, HintBits, InitialStyle, MATCH_DESCENDANTS, MATCH_SELF, PARENT_CHANGED,
+    PassContext, RECOMPUTE_SELF, REMATCH_SUBTREE, RESTYLE_DESCENDANTS, RESTYLE_PSEUDO_ELEMENTS, RESTYLE_SELF,
+    RESTYLES_SELF, STYLES_SOMETHING,
 };
 use crate::cow_column::CowColumn;
 use crate::css::style::custom_property_cascade::{
@@ -134,6 +136,9 @@ pub(in super::super) struct Live {
     /// what its composition moved from that view, not from the uncomposed record installed
     /// between.
     released_compositions: ForkReset<Vec<(StyleNodeID, HeldComposition)>>,
+    /// The elements whose record is not displayed, and which the composition of their animations displays no more: the
+    /// next installation clears the styles of their descendants.
+    pub(super) hidden_by_composition: Vec<StyleNodeID>,
     /// How many passes in a row left children for the next, to inherit the composition of the
     /// animations of their parents: one per level of elements composing below one another.
     deferring_passes: u32,
@@ -141,6 +146,8 @@ pub(in super::super) struct Live {
     /// composition the children inherit. The records computed on demand are those of one
     /// generation.
     pub(super) generation: u64,
+    /// What moves whenever the rules do, or what every computation may read of the document.
+    pub(super) rules_generation: u64,
     /// The records computed on demand in the current generation.
     pub(super) demanded: ForkReset<super::demand::DemandOverlay>,
     /// The elements whose installed record a read demanded below an element that is not displayed, which says so. A
@@ -170,6 +177,8 @@ struct LiveScratch {
     /// The inputs of the document the entries of the matched declarations cache read, as they
     /// were when the last pass started.
     matched_declarations_inputs: Option<MatchedDeclarationsInputs>,
+    /// Which base URLs a `url()` resolved against when the last pass started.
+    base_urls_version: u64,
     /// The DOM order version of the tree the memos measured where siblings stand in, where the
     /// transaction they measured it for moved no element, so the tree before it was the same.
     memos_dom_order_version: Option<u64>,
@@ -411,8 +420,8 @@ impl InitialStyleInputs {
 
 /// What every computation may read of the document, which the elements reading it are restyled for
 /// as it moves, and the entries of the matched declarations cache do not hold on to: what the
-/// initial style computes from, the viewport, the color schemes, the custom property registrations
-/// and what a `url()` resolves against.
+/// initial style computes from, the viewport, the color schemes and the custom property
+/// registrations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MatchedDeclarationsInputs {
     initial_style: InitialStyleInputs,
@@ -421,7 +430,6 @@ struct MatchedDeclarationsInputs {
     preferred_color_scheme: u8,
     supported_color_schemes: Option<(u8, [u8; 4])>,
     custom_property_registration_generation: u64,
-    style_sheet_resource_contexts_version: u64,
 }
 
 impl MatchedDeclarationsInputs {
@@ -445,9 +453,40 @@ impl MatchedDeclarationsInputs {
                 inputs.document_supported_scheme_codes,
             )),
             custom_property_registration_generation: inputs.custom_property_registration_generation,
-            style_sheet_resource_contexts_version: inputs.style_sheet_resource_contexts_version,
         }
     }
+}
+
+/// Follows `items` in tasks of `task_size`, each of which returns how many elements it visited and tested, and returns
+/// the sums of those.
+// OPTIMIZATION: Waking the threads of the pool and waiting for them takes longer than following hundreds of items that
+//               reach nothing, but a single one can also reach many elements. So this thread starts on its own, and the
+//               pool only gets the rest of the items once those before them were enough work.
+fn follow_in_tasks<T: Sync>(
+    pool: Option<&rayon::ThreadPool>,
+    items: &[T],
+    task_size: usize,
+    follow: impl Fn(&[T]) -> (u64, u64) + Sync,
+) -> (u64, u64) {
+    use rayon::prelude::*;
+    const VISITS_AND_TESTS_WORTH_THE_POOL: u64 = 128;
+
+    let add = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
+    let mut followed = (0, 0);
+    let mut rest = items;
+    while !rest.is_empty() {
+        if let Some(pool) = pool
+            && followed.0 + followed.1 >= VISITS_AND_TESTS_WORTH_THE_POOL
+            && rest.len() > task_size
+        {
+            let followed_by_pool = pool.install(|| rest.par_chunks(task_size).map(&follow).reduce(|| (0, 0), add));
+            return add(followed, followed_by_pool);
+        }
+        let (task, later) = rest.split_at(task_size.min(rest.len()));
+        followed = add(followed, follow(task));
+        rest = later;
+    }
+    followed
 }
 
 impl Live {
@@ -517,6 +556,7 @@ impl Live {
             vec_bytes(&self.uninstalled)
                 + vec_bytes(&self.plans_owed)
                 + vec_bytes(&self.compositions_owed)
+                + vec_bytes(&self.hidden_by_composition)
                 + vec_bytes(&self.kept_hidden),
         );
         self.scratch.matched_declarations.report_memory(report);
@@ -583,16 +623,13 @@ impl Live {
     /// they were.
     pub(in super::super) fn note_transaction(&mut self, state: &RetainedState, transaction: &StyleUpdate) {
         #[cfg(test)]
-        let _section = super::allocation_count::StyleSection::enter();
+        let _section = libweb_test_allocations::StyleSection::enter();
         self.generation += 1;
         // NB: An environment change or a restart can move how any element computes.
         if transaction.restyles_everything {
             self.pending_everything = true;
         }
-        if transaction.restyles_everything
-            || !transaction.environment.is_empty()
-            || !transaction.rule_changes.is_empty()
-        {
+        if transaction.restyles_everything || !transaction.environment.is_empty() {
             self.scratch.matched_declarations.forget();
         }
         let changes = state.projection.changes();
@@ -801,8 +838,15 @@ impl Live {
             ChildImpact::ResetReaders => BoxlessPseudoReads::PARENT_RESET_VALUES,
             _ => BoxlessPseudoReads::PARENT_RESET_VALUES | BoxlessPseudoReads::CUSTOM_PROPERTIES,
         };
+        // NB: A list item whose marker shows nothing holds no record for it, and the composition may show one.
+        let may_show_marker = impact == ChildImpact::All
+            && self
+                .records
+                .get(node)
+                .is_some_and(|record| record.facts().display().is_list_item());
         if !self.records.pseudo_element_records(node).is_empty()
             || self.records.boxless_pseudo_reads(node, boxless_reads)
+            || may_show_marker
         {
             self.hints.mark(node, RESTYLE_PSEUDO_ELEMENTS);
         }
@@ -1931,49 +1975,15 @@ impl Live {
             (follower.visits, follower.tests)
         };
 
-        let needs_pool = moves.len() > MOVES_PER_TASK
-            || new_previous_siblings.len() > MOVES_PER_TASK
-            || changes.len() > CHANGES_PER_TASK;
-        let (followed_visits, followed_tests) = match pool.as_deref() {
-            Some(pool) if needs_pool => {
-                use rayon::prelude::*;
-                pool.install(|| {
-                    let m = if moves.len() > MOVES_PER_TASK {
-                        moves
-                            .par_chunks(MOVES_PER_TASK)
-                            .map(follow_moves)
-                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-                    } else {
-                        follow_moves(moves)
-                    };
-                    let n = if new_previous_siblings.len() > MOVES_PER_TASK {
-                        new_previous_siblings
-                            .par_chunks(MOVES_PER_TASK)
-                            .map(follow_new_previous)
-                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-                    } else {
-                        follow_new_previous(new_previous_siblings)
-                    };
-                    let c = if changes.len() > CHANGES_PER_TASK {
-                        changes
-                            .par_chunks(CHANGES_PER_TASK)
-                            .map(follow_all)
-                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-                    } else {
-                        follow_all(changes)
-                    };
-                    (m.0 + n.0 + c.0, m.1 + n.1 + c.1)
-                })
-            }
-            _ => {
-                let m = follow_moves(moves);
-                let n = follow_new_previous(new_previous_siblings);
-                let c = follow_all(changes);
-                (m.0 + n.0 + c.0, m.1 + n.1 + c.1)
-            }
-        };
-        visits += followed_visits;
-        tests += followed_tests;
+        let pool = pool.as_deref();
+        for (followed_visits, followed_tests) in [
+            follow_in_tasks(pool, moves, MOVES_PER_TASK, follow_moves),
+            follow_in_tasks(pool, new_previous_siblings, MOVES_PER_TASK, follow_new_previous),
+            follow_in_tasks(pool, changes, CHANGES_PER_TASK, follow_all),
+        ] {
+            visits += followed_visits;
+            tests += followed_tests;
+        }
         // NB: Each thread's followers add to the memo of the thread.
         for memo in self.scratch.memos.made() {
             let mut memo = memo.lock().expect("no invalidation panicked");
@@ -2237,6 +2247,7 @@ impl Live {
         let index = RuleIndex::build(&state.rules, state.process_rule_indexes());
         self.counts.note_index_build(&index);
         self.kept_hidden_records.forget();
+        self.scratch.matched_declarations.forget();
         let renumbering = index.renumbering_from(&self.index);
         self.records.renumber_matches(&renumbering);
         self.hints.renumber_reasons(&renumbering);
@@ -2283,7 +2294,13 @@ impl Live {
         let reordered_scopes = std::mem::take(&mut self.reordered_scopes);
         let layered_scopes = std::mem::take(&mut self.layered_scopes);
         let matched_declarations_inputs = MatchedDeclarationsInputs::of(&state.document_style_computation_inputs);
+        let base_urls_version = state
+            .document_style_computation_inputs
+            .style_sheet_resource_contexts_version;
+        let base_urls_moved =
+            std::mem::replace(&mut self.scratch.base_urls_version, base_urls_version) != base_urls_version;
         if keyframes_moved.is_some()
+            || base_urls_moved
             || self
                 .scratch
                 .matched_declarations_inputs
@@ -2293,10 +2310,19 @@ impl Live {
         }
         if rebuilds_index
             || updates_index
+            || base_urls_moved
             || self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs)
         {
+            self.rules_generation += 1;
+        }
+        if self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs) {
             self.scratch.matched_declarations.forget();
             self.scratch.matched_declarations_inputs = Some(matched_declarations_inputs);
+        } else if base_urls_moved {
+            // NB: Every history.pushState() moves them in a document without a <base>.
+            self.scratch
+                .matched_declarations
+                .forget_reading(StyleEnvironment::BASE_URLS);
         }
         self.scratch.matched_declarations.prepare(slot_count);
         if rebuilds_index {
@@ -2319,6 +2345,7 @@ impl Live {
             self.counts.note_index_update(&self.index, changes.arrived_entries);
             self.kept_hidden_records
                 .note_rule_index_update(state, &self.index, &self.records, &changes);
+            self.scratch.matched_declarations.note_rule_index_update(&changes);
             if hinted && !changes.is_empty() {
                 let roots = rule_change_roots(state, root, &changes.scopes, &self.records, &self.hints);
                 let hints = &mut self.hints;
@@ -2421,7 +2448,11 @@ impl Live {
                 let styled = parent.is_none_or(|parent| self.records.get(parent).is_some())
                     && (state.held_style_records.contains(root)
                         || std::iter::successors(parent, |&ancestor| state.projection.inheritance_parent(ancestor))
-                            .all(|ancestor| self.records.get(ancestor).is_some_and(|record| record.is_displayed())));
+                            .all(|ancestor| {
+                                self.records
+                                    .get(ancestor)
+                                    .is_some_and(|record| state.displays_descendants(ancestor, record))
+                            }));
                 if !styled {
                     for node in state.projection.style_preorder(root) {
                         self.records.forget(node);
@@ -2626,13 +2657,12 @@ impl Live {
             .note_moved(statistics.children_moved.iter().copied());
         // NB: A pass tells nothing of the children of an element that is not displayed, as it walks none of them.
         let records = &self.records;
-        self.kept_hidden_records.note_moved(
-            statistics
-                .styled
-                .iter()
-                .copied()
-                .filter(|&node| records.get(node).is_none_or(|record| !record.is_displayed())),
-        );
+        self.kept_hidden_records
+            .note_moved(statistics.styled.iter().copied().filter(|&node| {
+                records
+                    .get(node)
+                    .is_none_or(|record| !state.displays_descendants(node, record))
+            }));
         self.kept_hidden_records
             .note_moved(statistics.moved_custom_properties.iter().copied());
         self.bump(LiveField::Passes, 1);
@@ -3861,7 +3891,10 @@ impl<'a> Follower<'a> {
         let entry = self.map.relative(query);
         let entry_number = self.map.relative_entry(query);
         let in_shadow_tree = entry.in_shadow_tree;
-        let shadow_root = self.scope_shadow_root(entry_number, anchor)?;
+        let shadow_root = match entry.in_host_context_argument {
+            true => self.shadow_root_around(anchor),
+            false => self.scope_shadow_root(entry_number, anchor)?,
+        };
         let selector = self.index.entry_selector(entry_number);
         let argument = entry.argument(selector);
         let document = self.document;
@@ -3882,6 +3915,12 @@ impl<'a> Follower<'a> {
         evaluator
             .matches_relative_query(selector, argument, in_shadow_tree, anchor, document)
             .ok()
+    }
+
+    fn shadow_root_around(&self, element: StyleNodeID) -> Option<StyleNodeID> {
+        self.projection
+            .shadow_host_of(element)
+            .and_then(|host| self.projection.shadow_root_of(host))
     }
 
     /// The shadow root of the tree the sheet of the rule index entry `entry` is attached to,
@@ -4455,7 +4494,10 @@ impl<'a> Follower<'a> {
         if before && !self.projection.is_connected_on(TransactionFactSide::Before, element) {
             return Some(false);
         }
-        let shadow_root = self.scope_shadow_root(compound.entry, element)?;
+        let shadow_root = match self.map.is_in_host_context_argument(compound) {
+            true => self.shadow_root_around(element),
+            false => self.scope_shadow_root(compound.entry, element)?,
+        };
         // NB: A compound testing names alone is answered by the element's facts, but on the host of
         //     the shadow tree its rule decides in, which is featureless there.
         let names = self.map.operand_names(compound);
@@ -4582,8 +4624,10 @@ impl StyleEngine {
             compositions_owed: Vec::new(),
             installation: Default::default(),
             released_compositions: Default::default(),
+            hidden_by_composition: Vec::new(),
             deferring_passes: 0,
             generation: 0,
+            rules_generation: 0,
             demanded: Default::default(),
             kept_hidden: self
                 .retained
@@ -4660,6 +4704,15 @@ impl StyleEngine {
         }
     }
 
+    /// Note that the host kept `record` as the style of `node`, which the installation told it to clear: `node` is
+    /// below an element whose record is not displayed, and which the animations composed over that record display.
+    pub(in super::super) fn keep_descendant_style(&mut self, node: StyleNodeID, record: Option<Arc<Record>>) {
+        // NB: One the host has yet to swap in is noted already.
+        if !self.retained.held_style_records.contains(node) {
+            self.retained.set_held_style_record(node, record);
+        }
+    }
+
     /// Restyle the children of `node` that compute from what the composition of its animations
     /// moved since `held`, in the next pass of the engine.
     pub(in super::super) fn note_composition_moved(&mut self, node: StyleNodeID, held: HeldComposition) {
@@ -4685,6 +4738,9 @@ impl StyleEngine {
         let display = |payloads: &crate::css::computed_values::StyleGroups| {
             crate::css::computed_value_views::ComputedValuesView::of(payloads).display()
         };
+        // An element whose record is not displayed has styled descendants just while a composition displays it.
+        let is_displayed = are_displayed(view.payloads);
+        let display_flips = !are_displayed(view.base_payloads) && is_displayed != are_displayed(&held.payloads);
         let font_size_animated = HeldComposition::animates_font_size(&view);
         let impact =
             match custom_properties == held.custom_properties && display(view.payloads) == display(&held.payloads) {
@@ -4703,7 +4759,19 @@ impl StyleEngine {
                 .is_some_and(|kept| kept != root_font);
         if let Some(mut live) = self.retained.live_style.take() {
             live.generation += 1;
-            live.note_composition_moved(&self.retained, node, impact);
+            match display_flips && !is_displayed {
+                true => {
+                    live.hints.reserve(self.retained.projection.element_slot_count());
+                    live.hints.mark(node, RESTYLE_SELF);
+                    live.hidden_by_composition.push(node);
+                    live.uninstalled.push(node);
+                }
+                false => live.note_composition_moved(&self.retained, node, impact),
+            }
+            if display_flips && is_displayed {
+                live.hints
+                    .mark(node, RESTYLE_PSEUDO_ELEMENTS | RESTYLE_DESCENDANTS | MATCH_DESCENDANTS);
+            }
             if font_size_animated != held.font_size_animated {
                 live.note_animated_font_size_came_or_went(&self.retained, node);
             }
@@ -4748,7 +4816,7 @@ impl StyleEngine {
     /// document, and answer the rows installing the records that replaced the ones the host has.
     pub(in super::super) fn install_restyled(&mut self, root: StyleNodeID) -> Vec<PublishedStyleDeltaRecord> {
         #[cfg(test)]
-        let _section = super::allocation_count::StyleSection::enter();
+        let _section = libweb_test_allocations::StyleSection::enter();
         self.live_restyle(root);
         let kept_hidden = self.demand_kept_hidden();
         let Some(mut live) = self.retained.live_style.take() else {
@@ -4773,6 +4841,7 @@ impl StyleEngine {
         recycle(&mut live.uninstalled);
         recycle(&mut live.plans_owed);
         recycle(&mut live.compositions_owed);
+        recycle(&mut live.hidden_by_composition);
         // NB: An installation no one took, such as one a hover on a fork of the render state made,
         //     lets go of the records it pinned as the next takes its place.
         for record in std::mem::replace(&mut *live.installation, installation).pinned_records {

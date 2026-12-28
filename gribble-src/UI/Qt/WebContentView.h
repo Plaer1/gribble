@@ -207,6 +207,8 @@ public:
     // the window.
     void set_suggestions_over_page(bool);
     void finish_window_move();
+    void show_select_dropdown(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem>, Optional<IPC::Reply<Optional<u32>>>);
+    void close_select_dropdown();
     void close_select_dropdown_after_crash();
     void cancel_mouse_press();
     void leave_report_review();
@@ -254,6 +256,7 @@ signals:
     void tab_preview_changed();
     void frame_presented();
     void crash_overlay_changed();
+    void view_opened_on_retry();
     void image_overlay_needs_update();
     void urls_dropped(QList<QUrl> const&);
 
@@ -263,7 +266,6 @@ private:
     virtual Optional<ScreenRects> screen_rects() const override;
     virtual void update_zoom() override;
     virtual void did_open_view() override;
-    virtual void did_accept_presented_backing_store(i32, Gfx::IntRect) override;
 
     Web::DevicePixelSize viewport_size() const;
 
@@ -408,7 +410,7 @@ private:
     QPointer<DataListPopup> m_data_list_popup;
     QPointer<SelectDropdown> m_select_dropdown;
     u64 m_select_dropdown_crash_count { 0 };
-    u64 m_select_dropdown_closes_queued { 0 };
+    u64 m_select_dropdown_request_id { 0 };
     QPointer<QMenu> m_context_menu;
     OwnPtr<RadialMenuController> m_radial_menu_controller;
 
@@ -509,6 +511,9 @@ private:
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     virtual void release_backing_store(u64 page_id, i32 bitmap_id) override;
     virtual void let_go_of_backing_stores() override;
+    virtual void did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect) override;
+
+    Gfx::IntRect m_damage_since_page_surface_showed_a_frame;
 #    endif
 
     // The pixels of the frame on screen, read back from GPU memory once for each frame that Qt paints itself.

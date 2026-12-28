@@ -11,6 +11,46 @@ use libgfx_rust::font::FontHandle;
 use libgfx_rust::text_layout::{ShapingLanguage, SharedShape};
 use std::sync::Arc;
 
+/// Lines at the widths for which every item makes the same fit decision.
+/// A weak reference lets the last fragment using them free their contents.
+pub(super) struct KeptLines {
+    pub(super) widths: std::ops::Range<CssPixels>,
+    pub(super) marker: Option<block_formatting_context::OutsideMarkerLine>,
+    pub(super) baselines: formatting_context::DerivedBaselines,
+    pub(super) content: std::sync::Weak<inline_content::InlineContent>,
+}
+
+/// Only text with plain inline boxes needs these metrics and retained lines.
+pub(super) struct PreparedLineLayout {
+    /// The widest unbreakable word, which can span several text nodes.
+    pub(super) minimum_width: Option<CssPixels>,
+    /// The block's metrics followed by any differing inline subtrees,
+    /// ordered by node index for lookup after line breaking.
+    pub(super) metrics: Option<Box<[InlineTextMetrics]>>,
+    pub(super) kept_lines: std::sync::Mutex<Option<KeptLines>>,
+}
+
+impl PreparedLineLayout {
+    pub(super) fn lines_at(
+        &self,
+        available: CssPixels,
+        marker: Option<block_formatting_context::OutsideMarkerLine>,
+    ) -> Option<(Arc<inline_content::InlineContent>, formatting_context::DerivedBaselines)> {
+        let lines = self.kept_lines();
+        let kept = lines.as_ref()?;
+        if kept.marker != marker || !kept.widths.contains(&available) {
+            return None;
+        }
+        Some((kept.content.upgrade()?, kept.baselines))
+    }
+
+    pub(super) fn kept_lines(&self) -> std::sync::MutexGuard<'_, Option<KeptLines>> {
+        self.kept_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pub(crate) struct PreparedInlineContent {
     pub(super) validity: FcRunCacheValidity,
     pub(super) items: Box<[PreparedItem]>,
@@ -24,9 +64,62 @@ pub(crate) struct PreparedInlineContent {
     /// ordered by item and then UTF-16 offset.
     pub(super) soft_wraps: Box<[(u32, std::ops::Range<u32>)]>,
     pub(super) has_soft_hyphen: bool,
+    pub(super) can_resolve_text_directly: bool,
+    pub(super) line_layout: Option<Box<PreparedLineLayout>>,
     pub(super) bidi: Option<Box<PreparedBidi>>,
     /// The spaces that text-autospace inserts before text items, ordered by item.
     pub(super) autospace_gaps: Box<[AutospaceGap]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct InlineTextMetrics {
+    pub(super) node: Node,
+    pub(super) shift: CssPixels,
+    pub(super) font_baseline: CssPixels,
+    pub(super) font_box_size: CssPixels,
+    pub(super) normal_line_height: bool,
+    /// How far this box and its ancestors reach from the line's baseline.
+    pub(super) above: CssPixels,
+    pub(super) below: CssPixels,
+}
+
+impl InlineTextMetrics {
+    pub(super) fn new(node: Node, style: StyleValues, shift: CssPixels, enclosing: Option<Self>) -> Option<Self> {
+        if text_emphasis::text_is_marked(*style) {
+            return None;
+        }
+        let font = style.font().first_available_font_metrics();
+        let font_baseline = line_builder::font_metric_in_whole_pixels(font.ascent);
+        let font_descent = line_builder::font_metric_in_whole_pixels(font.descent);
+        let font_box_size = font_baseline + font_descent;
+        let bounds =
+            line_builder::TextLayoutBounds::from_rounded_metrics(font_baseline, font_descent, style.line_height());
+        // Accumulating baseline shifts outside-in instead of inside-out
+        // must not change the result through saturation. Allow half the
+        // coordinate range for the line's origin and the rest for the
+        // extents, font metrics and differences of accumulated shifts.
+        if [bounds.ascent, bounds.descent, font_baseline, font_box_size, shift]
+            .into_iter()
+            .any(|value| value.raw_value().unsigned_abs() > i32::MAX as u32 / 16)
+        {
+            return None;
+        }
+        let mut above = bounds.ascent - shift;
+        let mut below = bounds.descent + shift;
+        if let Some(parent) = enclosing {
+            above = above.max(parent.above);
+            below = below.max(parent.below);
+        }
+        Some(Self {
+            node,
+            shift,
+            font_baseline,
+            font_box_size,
+            normal_line_height: style.line_height_is_normal(),
+            above,
+            below,
+        })
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -142,9 +235,21 @@ impl PreparedItem {
         self.node
     }
 
+    pub(super) fn font_index(&self) -> u16 {
+        self.font_index
+    }
+
     pub(super) fn at_offset(&self, offset_in_node: u32) -> Self {
         Self {
             offset_in_node,
+            ..self.clone()
+        }
+    }
+
+    /// The same item with a shape that shares no reference count with others (see `SharedShape`).
+    pub(super) fn with_own_shape_reference_count(&self) -> Self {
+        Self {
+            shape: self.shape.as_ref().map(SharedShape::with_own_reference_count),
             ..self.clone()
         }
     }
@@ -233,6 +338,10 @@ impl InlineBoxEvent {
         self.position & !Self::LEAVES_BEFORE_ITEM
     }
 
+    pub(super) fn item_index(&self) -> usize {
+        (self.position() >> 1) as usize
+    }
+
     /// Whether the box ended before the item at this position began, instead of with that item.
     pub(super) fn leaves_before_item(&self) -> bool {
         self.position & Self::LEAVES_BEFORE_ITEM != 0
@@ -240,6 +349,54 @@ impl InlineBoxEvent {
 
     pub(super) fn entered_box(&self) -> Option<Node> {
         (!self.entered_box.is_invalid()).then_some(self.entered_box)
+    }
+}
+
+/// The words and spaces of a text node that would make one fragment.
+pub(super) struct JoinedText {
+    pub(super) glyphs: libgfx_rust::text_layout::GlyphBuffer,
+    pub(super) length: usize,
+    pub(super) width: CssPixels,
+    pub(super) first_space: Option<CssPixels>,
+    pub(super) trailing_whitespace: line_box_fragment::TrailingWhitespace,
+}
+
+impl JoinedText {
+    pub(super) fn from_items(items: &[PreparedItem]) -> Option<Self> {
+        let first = &items[0];
+        let mut length = 0;
+        let mut width = CssPixels::default();
+        let mut first_space = None;
+        let mut trailing_whitespace = line_box_fragment::TrailingWhitespace::default();
+        for text in items {
+            // The caller grouped these by node, so they share a language.
+            // A simple run puts one glyph at each UTF-16 code unit. Offsets
+            // in the joined run must agree with the text at every boundary.
+            if first.font_index != text.font_index
+                || first.offset_in_node() + length != text.offset_in_node()
+                || text.text_type() == line_box_fragment::GLYPH_TEXT_TYPE_RTL
+                || text.has(PreparedItem::UPRIGHT)
+                || text.shape().glyphs().len() != text.length_in_node()
+            {
+                return None;
+            }
+            if first_space.is_none() && text.has(PreparedItem::COLLAPSIBLE_WHITESPACE) {
+                first_space = Some(width);
+            }
+            let size = CssPixels::nearest_value_for_f32(text.shape().width());
+            trailing_whitespace.append_text(text.length_in_node(), text.trailing_whitespace(size));
+            length += text.length_in_node();
+            width += size;
+        }
+        let glyphs =
+            libgfx_rust::text_layout::GlyphBuffer::join_simple_shapes(items.iter().map(PreparedItem::shape), length)?;
+        Some(Self {
+            glyphs,
+            length,
+            width,
+            first_space,
+            trailing_whitespace,
+        })
     }
 }
 
@@ -314,6 +471,8 @@ impl InlineContentPreparationBuffers {
             tab_stops: self.tab_stops.drain(..).collect(),
             soft_wraps: self.soft_wraps.drain(..).collect(),
             has_soft_hyphen: std::mem::take(&mut self.has_soft_hyphen),
+            can_resolve_text_directly: false,
+            line_layout: None,
             bidi: None,
             autospace_gaps: self.autospace_gaps.drain(..).collect(),
         }
@@ -321,6 +480,35 @@ impl InlineContentPreparationBuffers {
 }
 
 impl PreparedInlineContent {
+    /// An empty inline box or one with padding may need the full item resolver.
+    /// Both can still be measured outside a column when the lines stay together.
+    /// Absolutely positioned children only leave their static positions on the lines.
+    pub(super) fn can_measure_as_unbroken_text(&self, pass: &LayoutPass<'_>) -> bool {
+        self.items
+            .iter()
+            .all(|item| matches!(item.type_(), ItemType::Text | ItemType::AbsolutelyPositionedElement))
+            && self
+                .box_events
+                .iter()
+                .filter_map(InlineBoxEvent::entered_box)
+                .all(|node| {
+                    let facts = NodeFacts::new(pass, node);
+                    let style = facts.style();
+                    style.display() == FfiDisplay::inline()
+                        && style.position() == crate::css::css_enums::positioning::STATIC
+                        && !facts.insets_use_anchor_functions()
+                        && !crate::painting::style_queries::references_svg_resource(style.mask())
+                })
+    }
+
+    pub(super) fn minimum_width_for_prepared_lines(&self) -> Option<CssPixels> {
+        self.line_layout.as_deref()?.minimum_width
+    }
+
+    pub(super) fn inline_text_metrics(&self) -> Option<&[InlineTextMetrics]> {
+        self.line_layout.as_deref()?.metrics.as_deref()
+    }
+
     pub(super) fn bidi_position(&self, item_index: usize) -> Option<bidi::Position> {
         self.bidi.as_ref()?.positions.get(item_index).copied().flatten()
     }
@@ -499,7 +687,7 @@ impl PreparedInlineContent {
     ) -> Arc<Self> {
         let Some(memos) = pass
             .prepared_inline_content_memos()
-            .filter(|_| !pass.lays_out_with_position_option())
+            .filter(|_| !pass.lays_out_with_position_option() && !pass.reads_first_line_styles())
         else {
             return Arc::new(Self::prepare(pass, block_container, inline_basis));
         };
@@ -547,6 +735,18 @@ impl PreparedInlineContent {
             .or_else(|| {
                 (self.has_soft_hyphen != fresh.has_soft_hyphen).then(|| "different soft hyphen presence".to_owned())
             })
+            .or_else(|| {
+                (self.can_resolve_text_directly != fresh.can_resolve_text_directly)
+                    .then(|| "different text item resolution".to_owned())
+            })
+            .or_else(|| {
+                (self.minimum_width_for_prepared_lines() != fresh.minimum_width_for_prepared_lines())
+                    .then(|| "different item breaks".to_owned())
+            })
+            .or_else(|| {
+                (self.inline_text_metrics() != fresh.inline_text_metrics())
+                    .then(|| "different inline alignment".to_owned())
+            })
             .or_else(|| (self.bidi != fresh.bidi).then(|| "different paragraph bidi data".to_owned()))
     }
 }
@@ -566,8 +766,10 @@ impl PreparedInlineContentMemos {
                     return 0;
                 }
                 shallow
+                    + content.line_layout.as_deref().map_or(0, size_of_val)
                     + size_of_val(&*content.items)
                     + size_of_val(&*content.box_events)
+                    + content.inline_text_metrics().map_or(0, size_of_val)
                     + crate::heap_size::small_vec_bytes(&content.fonts)
                     + size_of_val(&*content.tab_stops)
                     + size_of_val(&*content.soft_wraps)

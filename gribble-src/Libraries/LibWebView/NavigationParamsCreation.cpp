@@ -22,6 +22,7 @@
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
 #include <LibWebCommon/Loader/DocumentIdentity.h>
+#include <LibWebCommon/HTML/URLLength.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
@@ -183,11 +184,6 @@ NavigationParamsCreation::~NavigationParamsCreation()
     cancel();
 }
 
-HTTP::Cookie::SameSiteContext NavigationParamsCreation::same_site_context() const
-{
-    return m_request ? m_request->same_site_context() : HTTP::Cookie::SameSiteContext {};
-}
-
 RefPtr<Requests::Request> NavigationParamsCreation::response_body_request() const
 {
     if (!m_response || !m_response->network_transport().has_value())
@@ -217,7 +213,7 @@ void NavigationParamsCreation::cancel_the_prompt_for_credentials()
 void NavigationParamsCreation::cancel_fetch()
 {
     if (auto fetch_event = exchange(m_navigation_fetch_event, {}); fetch_event.has_value())
-        m_session->service_worker_registry->cancel_fetch_event_of_navigation(*fetch_event);
+        m_session->service_worker_registry->cancel_hub_fetch_event(*fetch_event);
     if (auto preload = exchange(m_navigation_preload, {}); preload.has_value())
         m_session->service_worker_registry->cancel_navigation_preload(*preload);
     m_service_worker_response_body = nullptr;
@@ -407,6 +403,8 @@ void NavigationParamsCreation::fetch_the_next_response()
     else {
         m_fetch_controller->process_the_next_manual_redirect();
     }
+    if (auto view = m_navigable.top_level_traversable().view(); view.has_value() && m_navigable.is_top_level_traversable())
+        view->did_change_which_server_navigation_waits_for({});
 
     // 7. Wait until either response is non-null, or navigable's ongoing navigation changes to no longer equal
     //    navigationId. If the latter condition occurs, then abort fetchController, and return.
@@ -466,58 +464,34 @@ void NavigationParamsCreation::handle_fetch(NonnullRefPtr<Web::Fetch::Infrastruc
         m_session->service_worker_registry->cancel_navigation_preload(*preload);
 }
 
-// https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
 RefPtr<Web::Fetch::Infrastructure::Response> NavigationParamsCreation::response_from_fetch_event_result(Web::ServiceWorker::FetchEventResult result)
 {
-    return result.visit(
-        // 21.4. Return null.
-        [](Web::ServiceWorker::FetchEventFallback) -> RefPtr<Web::Fetch::Infrastructure::Response> { return nullptr; },
-        // 21.1.2. Return networkError.
-        // 22.2. Return networkError.
-        [](Web::ServiceWorker::FetchEventNetworkError) -> RefPtr<Web::Fetch::Infrastructure::Response> {
-            return Web::Fetch::Infrastructure::Response::network_error("The service worker did not respond to the fetch event with a response"_string);
-        },
-        // 24. Return response.
-        [&](Web::ServiceWorker::FetchEventResponseWithBody& response_with_body) -> RefPtr<Web::Fetch::Infrastructure::Response> {
-            auto& descriptor = response_with_body.response;
+    auto const* response_with_body = result.get_pointer<Web::ServiceWorker::FetchEventResponseWithBody>();
 
-            // https://fetch.spec.whatwg.org/#concept-http-fetch
-            // 3.5.7. If one of the following is true
-            //        [...]
-            //        - request's redirect mode is not "follow" and response's URL list has more than one item
-            //        then return a network error.
-            // NB: A navigation request's redirect mode is "manual". The steps below can empty the URL list, so the
-            //     check of this condition is made here.
-            if (descriptor.url_list.size() > 1)
-                return Web::Fetch::Infrastructure::Response::network_error("The service worker responded with a redirected response"_string);
+    // https://fetch.spec.whatwg.org/#concept-http-fetch
+    // 3.5.7. If one of the following is true
+    //        [...]
+    //        - request's redirect mode is not "follow" and response's URL list has more than one item
+    //        then return a network error.
+    // NB: A navigation request's redirect mode is "manual". The steps below can empty the URL list, so the check of this
+    //     condition is made here.
+    if (response_with_body && response_with_body->response.url_list.size() > 1)
+        return Web::Fetch::Infrastructure::Response::network_error("The service worker responded with a redirected response"_string);
 
-            // AD-HOC: The response's URL decides the origin of the navigation's document, so a URL list from the
-            //         service worker's process is used only if every URL in it is of the origin of the request's
-            //         current URL. Main fetch sets an empty URL list to a clone of the request's URL list.
-            for (auto& url : descriptor.url_list)
-                (void)rebind_blob_url_entry(m_session->blob_url_store.ptr(), url);
-            auto const& served_origin = m_request->current_url().origin();
-            if (any_of(descriptor.url_list, [&](URL::URL const& url) { return !url.origin().is_same_origin(served_origin); }))
-                descriptor.url_list.clear();
-            m_service_worker_response_has_no_url = descriptor.url_list.is_empty();
-
-            if (descriptor.type == Web::Fetch::Infrastructure::Response::Type::Error)
-                return Web::Fetch::Infrastructure::Response::network_error("The service worker responded with a network error"_string);
-
-            // https://w3c.github.io/ServiceWorker/#fetch-event-respondwith
-            // 10.2.5.7. Set potentialResponse's body to a new body whose stream is newStream.
-            // NB: The process that creates the navigation's document has newStream. The response has no body here.
-            if (response_with_body.body.has_value()) {
-                auto body = ServiceWorkerNavigationBody::create(*response_with_body.body);
-                if (body.is_error()) {
-                    dbgln("Unable to take up the channel of a service worker's response body: {}", body.error());
-                    return Web::Fetch::Infrastructure::Response::network_error("The body of the service worker's response could not be read"_string);
-                }
-                m_service_worker_response_body = body.release_value();
+    auto response = WebView::response_from_fetch_event_result(result, m_request->current_url().origin(), m_session->blob_url_store.ptr());
+    if (response_with_body) {
+        m_service_worker_response_has_no_url = response_with_body->response.url_list.is_empty();
+        m_service_worker_response_has_a_null_body = !response_with_body->body.has_value();
+        if (response_with_body->body.has_value() && !response->is_network_error()) {
+            auto body = ServiceWorkerNavigationBody::create(*response_with_body->body);
+            if (body.is_error()) {
+                dbgln("Unable to take up the channel of a service worker's response body: {}", body.error());
+                return Web::Fetch::Infrastructure::Response::network_error("The body of the service worker's response could not be read"_string);
             }
-            m_service_worker_response_has_a_null_body = !response_with_body.body.has_value();
-            return Web::ServiceWorker::response_of_type(descriptor.type, Web::ServiceWorker::internal_response_from(descriptor));
-        });
+            m_service_worker_response_body = body.release_value();
+        }
+    }
+    return response;
 }
 
 void NavigationParamsCreation::set_entry_url(URL::URL const& url, bool replaces_fragment)
@@ -634,6 +608,10 @@ void NavigationParamsCreation::continue_after_response()
     auto redirect_response = response->type() == Web::Fetch::Infrastructure::Response::Type::OpaqueRedirect ? response->unsafe_response() : response;
     m_location_url = redirect_response->location_url(m_current_url.fragment());
 
+    // AD-HOC: A URL that's too long counts as failure.
+    if (!m_location_url.is_error() && m_location_url.value().has_value() && Web::HTML::is_url_too_long_to_navigate_to(*m_location_url.value()))
+        m_location_url = Error::from_string_literal("URL is too long");
+
     // 15. If locationURL is failure or null, then break.
     if (m_location_url.is_error() || !m_location_url.value().has_value()) {
         finish();
@@ -659,7 +637,8 @@ void NavigationParamsCreation::continue_after_response()
     // NB: A fragment that the redirect names itself replaces the entry's fragment directive, which a fragment
     //     inherited from currentURL keeps.
     auto own_location_url = redirect_response->location_url({});
-    bool replaces_fragment = !own_location_url.is_error() && own_location_url.value().has_value() && own_location_url.value()->fragment().has_value();
+    bool replaces_fragment = redirect_response->redirected_by_extension()
+        || (!own_location_url.is_error() && own_location_url.value().has_value() && own_location_url.value()->fragment().has_value());
 
     // 17. Set entry's classic history API state to StructuredSerializeForStorage(null).
     entry.classic_history_api_state = Web::HTML::storage_serialization_record_for_null();

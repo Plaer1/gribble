@@ -10,6 +10,9 @@
 //! An HTML style element keeps its state in its payload, and an SVG style element with the state it keeps of its element
 //! instances, see svg/use_element.rs.
 
+use crate::dom::entry_node::EntryNode;
+use crate::dom::hooks;
+use crate::dom::hooks::InlineType;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -21,6 +24,7 @@ use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_input;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::css::style_sheet::NativeStyleSheetFlag;
+use crate::dom::attributes::changed_attribute_value;
 use crate::dom::bindings::OnMainThread;
 use crate::dom::bindings::OnMainThreadByContract;
 use crate::dom::bindings::node;
@@ -30,6 +34,9 @@ use crate::dom::dispatch::fire_an_event;
 use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
+use crate::dom::element::block_rendering;
+use crate::dom::element::is_render_blocking;
+use crate::dom::element::unblock_rendering;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
@@ -42,39 +49,28 @@ use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::child_text_content;
 use crate::dom::strings::BorrowedString;
 use crate::editing::document_editing::WeakNode;
-use crate::html::body::changed_attribute_value;
+use crate::html::event_loop::task::TaskSource;
+use crate::html::event_loop::task::queue_an_element_task;
 use crate::html::link::HeldSheet;
+use crate::html::link::is_potentially_render_blocking;
 use crate::html::presentational_hints::attribute;
 use crate::html::script;
 use crate::stage::MainThread;
 use crate::svg::use_element::ensure_svg_style_state;
 use crate::svg::use_element::svg_style_state;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 unsafe extern "C" {
-    /// Whether the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
-    /// for `element`, "style" and `source_text`.
-    fn web_html_style_element_inline_behavior_is_blocked_by_csp(element: NonNull<NodeCell>, source_text: usize)
-    -> bool;
     /// The NativeStyleSheet of a new CSS style sheet parsed from `text` in the node document of `element`, whose
     /// reference to the state of the sheet passes to the caller.
     fn web_html_style_element_parse_a_style_sheet(element: NonNull<NodeCell>, text: usize) -> NonNull<c_void>;
     /// The CSS::StyleSheetState::LoadingState of the critical subresources of the state `companion`.
     fn web_html_style_element_sheet_loading_state(companion: *const c_void) -> u8;
-    /// Queues an element task on the networking task source given `element` that runs
-    /// rust_html_style_element_critical_subresources_task() with `success` and `generation`.
-    fn web_html_style_element_queue_critical_subresources_task(
-        element: NonNull<NodeCell>,
-        success: bool,
-        generation: u64,
-    );
 }
 
 /// The CSS::StyleSheetState::LoadingState values that the steps tell apart.
-const LOADING_STATE_LOADING: u8 = 1;
-const LOADING_STATE_LOADED: u8 = 2;
-const LOADING_STATE_ERROR: u8 = 3;
+pub(super) const LOADING_STATE_LOADING: u8 = 1;
+pub(super) const LOADING_STATE_LOADED: u8 = 2;
+pub(super) const LOADING_STATE_ERROR: u8 = 3;
 
 /// The state of a style element.
 #[derive(Default)]
@@ -197,17 +193,7 @@ impl StyleCore {
     }
 }
 
-fn is_render_blocking(element: NodeRef) -> bool {
-    // SAFETY: The element is live.
-    unsafe { script::web_dom_element_is_render_blocking(element.cell().into()) }
-}
-
-fn unblock_rendering(element: NodeRef) {
-    // SAFETY: The element is live.
-    unsafe { script::web_dom_element_unblock_rendering(element.cell().into()) };
-}
-
-fn loading_state(sheet: &NativeStyleSheet) -> u8 {
+pub(super) fn loading_state(sheet: &NativeStyleSheet) -> u8 {
     // SAFETY: The element holds the state of its sheet.
     unsafe { web_html_style_element_sheet_loading_state(sheet.companion()) }
 }
@@ -276,7 +262,7 @@ fn update_a_style_block(main_thread: &mut MainThread<'_>, element: NodeRef, upda
     let keep_render_blocking =
         create_the_associated_css_style_sheet(main_thread, element, core, update_source, replaced_sheet_and_scope);
     if !keep_render_blocking && is_render_blocking(element) {
-        unblock_rendering(element);
+        unblock_rendering(main_thread, element);
     }
 }
 
@@ -319,11 +305,9 @@ fn create_the_associated_css_style_sheet(
     //          one updates, as they do not in other browsers: such script has its own policy. Once script of the main
     //          world changes the element, the block is checked again.
     let child_text = child_text_content(main_thread, element);
-    // SAFETY: The element is live, and the string lives for the calls.
+    // SAFETY: The call has no preconditions.
     if !unsafe { script::web_html_script_element_running_script_is_of_other_world() }
-        && unsafe {
-            web_html_style_element_inline_behavior_is_blocked_by_csp(element.cell().into(), child_text.raw_identity())
-        }
+        && hooks::inline_behavior_is_blocked(main_thread, element, InlineType::Style, child_text.raw_identity())
     {
         record_deferred_detachment();
         return false;
@@ -394,25 +378,26 @@ fn create_the_associated_css_style_sheet(
     // 8. If element's media attribute's value matches the environment and element is potentially render-blocking, then
     //    block rendering on element.
     let mut keep_render_blocking = false;
-    // SAFETY: The element is live.
-    if core.has(STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT)
-        && unsafe { script::web_dom_element_is_potentially_render_blocking(element.cell().into()) }
-    {
-        // SAFETY: As above.
-        unsafe { script::web_dom_element_block_rendering(element.cell().into()) };
+    if core.has(STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT) && is_potentially_render_blocking(main_thread, element) {
+        block_rendering(element);
         keep_render_blocking = true;
     }
 
     // AD-HOC: Check if we have already loaded the sheet's resources.
     let loading_state = loading_state(&sheet_ref);
     if loading_state == LOADING_STATE_LOADED || loading_state == LOADING_STATE_ERROR {
-        finished_loading_critical_subresources(element, core, loading_state == LOADING_STATE_ERROR);
+        finished_loading_critical_subresources(main_thread, element, core, loading_state == LOADING_STATE_ERROR);
     }
     keep_render_blocking
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element:critical-subresources
-fn finished_loading_critical_subresources(element: NodeRef, core: &StyleCore, any_failed: bool) {
+fn finished_loading_critical_subresources(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    core: &StyleCore,
+    any_failed: bool,
+) {
     // 1. Let element be the style element associated with the style sheet in question.
     let style_sheet_update_generation = core.style_sheet_update_generation.get();
 
@@ -428,15 +413,14 @@ fn finished_loading_critical_subresources(element: NodeRef, core: &StyleCore, an
     }
 
     // 4. Queue an element task on the networking task source given element and the following steps:
-    // NB: rust_html_style_element_critical_subresources_task() runs the steps.
-    // SAFETY: The element is live.
-    unsafe {
-        web_html_style_element_queue_critical_subresources_task(
-            element.cell().into(),
-            success,
-            style_sheet_update_generation,
-        );
-    }
+    queue_an_element_task(
+        main_thread,
+        element,
+        TaskSource::Networking,
+        move |main_thread, element| {
+            critical_subresources_task(main_thread, element, success, style_sheet_update_generation);
+        },
+    );
     core.stop_delaying_document_load_event();
 }
 
@@ -474,7 +458,7 @@ fn critical_subresources_task(
         core.set(STYLE_SHEET_IS_BLOCKING_SCRIPTS, false);
     }
     // 4. Unblock rendering on element.
-    unblock_rendering(element);
+    unblock_rendering(main_thread, element);
     core.set(STYLE_SHEET_LOAD_IS_PENDING_FOR_SCRIPT_BLOCKING, false);
 }
 
@@ -609,6 +593,7 @@ pub(crate) fn children_changed_steps(
     element: NodeRef,
     _kind: ChildrenChangeKind,
     _removed_child: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     update_a_style_block_for_dynamic_change(main_thread, element);
 }
@@ -667,49 +652,19 @@ pub unsafe extern "C" fn rust_html_style_element_associated_css_style_sheet(elem
 
 /// Runs the steps for the critical subresources of the associated CSS style sheet of `element`, a style element,
 /// having finished loading, where `any_failed` says whether any failed.
-///
-/// # Safety
-///
-/// As for [`rust_html_style_element_associated_css_style_sheet`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_style_element_finished_loading_critical_subresources(
-    element: &NodeCell,
+pub extern "C" fn rust_html_style_element_finished_loading_critical_subresources(
+    element: EntryNode<'_>,
     any_failed: bool,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let (mut main_thread, element) = element.enter();
     let core = style_core(&mut main_thread, element);
-    finished_loading_critical_subresources(element, core, any_failed);
+    finished_loading_critical_subresources(&mut main_thread, element, core, any_failed);
 }
 
-/// Runs the steps of the element task that
-/// web_html_style_element_queue_critical_subresources_task() queued for `element`.
-///
-/// # Safety
-///
-/// As for [`rust_html_style_element_associated_css_style_sheet`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_style_element_critical_subresources_task(
-    element: &NodeCell,
-    success: bool,
-    style_sheet_update_generation: u64,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    critical_subresources_task(&mut main_thread, element, success, style_sheet_update_generation);
-}
-
-/// Whether `element`, an HTML style element, is implicitly potentially render-blocking.
 /// https://html.spec.whatwg.org/multipage/semantics.html#the-style-element
-///
-/// # Safety
-///
-/// The element must be a live HTML style element, and the call made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_style_is_implicitly_potentially_render_blocking(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub(super) fn is_implicitly_potentially_render_blocking(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // A style element is implicitly potentially render-blocking if the element was created by its node document's
     // parser.
-    style_core(&mut main_thread, element).parser_document() == Some(element.document())
+    style_core(main_thread, element).parser_document() == Some(element.document())
 }

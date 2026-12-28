@@ -14,6 +14,7 @@ use super::vm::Vm;
 use crate::ast::FunctionKind;
 use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::root::Root;
 use crate::jit::code::EntryStatus;
 use crate::layout::cell::Gc;
@@ -37,6 +38,16 @@ use libjs_abi::register;
 unsafe extern "C" {
     /// Defined in the assembly flapc generates from interpreter.flap.
     fn js_interpreter(bytecode: *const u8, entry_point: u32, values: *mut Value, vm: *const c_void);
+}
+
+/// What the interpreter left in the registers of `frame` when it returned from it: the exception that the frame's code
+/// threw, or the value it returned.
+fn result_of_interpreted_frame(frame: &ExecutionContext) -> Result<Value, Value> {
+    let exception = frame.register(register::EXCEPTION).get();
+    if exception != Value::EMPTY {
+        return Err(exception);
+    }
+    Ok(frame.register(register::RETURN_VALUE).get())
 }
 
 impl Vm {
@@ -80,22 +91,23 @@ impl Vm {
             this_register.set(context_ref.this_value.get());
         }
 
-        if self.interrupt_requested() {
-            context_ref
-                .register(register::EXCEPTION)
-                .set(self.interrupt_exception());
+        let result = if self.interrupt_requested() {
+            Err(self.interrupt_exception())
         } else if self.interpreter_stack().is_exhausted() || self.did_reach_stack_space_limit() {
-            let Err(throw) =
-                self.throw_completion::<()>(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[])
-            else {
-                unreachable!("throw_completion always throws");
-            };
-            context_ref.register(register::EXCEPTION).set(throw.value());
+            self.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[])
+                .map_err(Throw::value)
         } else if let Some(result) = self.enter_jit_code_at(context, executable_ref, entry_point) {
             match result.status {
-                EntryStatus::Returned => self.return_from_running_frame(Value::from_bits(result.value)),
-                EntryStatus::Resume => self.run_running_frame_in_interpreter(),
-                EntryStatus::ExitInterpreter => {}
+                EntryStatus::Returned => {
+                    assert!(context_ref.caller_frame.get().is_null());
+                    let value = Value::from_bits(result.value);
+                    Ok(if value.is_empty() { Value::UNDEFINED } else { value })
+                }
+                EntryStatus::Resume => {
+                    self.run_running_frame_in_interpreter();
+                    result_of_interpreted_frame(context_ref)
+                }
+                EntryStatus::ExitInterpreter => result_of_interpreted_frame(context_ref),
             }
         } else {
             // SAFETY: The interpreter runs the executable in the context, whose slots follow it.
@@ -107,7 +119,8 @@ impl Vm {
                     core::ptr::from_ref(self).cast(),
                 );
             }
-        }
+            result_of_interpreted_frame(context_ref)
+        };
 
         if is_outermost_bytecode_execution && self.debugging_enabled() {
             self.finish_bytecode_execution_with_debugger();
@@ -115,23 +128,21 @@ impl Vm {
 
         if is_outermost_bytecode_execution && !self.is_executing_module() {
             self.run_queued_promise_jobs();
+            // NB: A promise job can run code more than once, and ends in run_queued_promise_jobs().
+            if !self.is_running_promise_jobs() {
+                self.clear_kept_objects_after_synchronous_run();
+            }
         }
-        self.head.finish_execution_generation();
 
-        let exception = context_ref.register(register::EXCEPTION).get();
-        if exception != Value::EMPTY {
+        if let Err(exception) = result {
             crate::embedding::completion::log_exception_if_enabled(self, exception);
         }
-        let return_value = context_ref.register(register::RETURN_VALUE).get();
         self.head
             .running_execution_context
             .set(previous_running_execution_context);
         self.head.current_realm.set(previous_realm);
         self.run_executable_depth().set(run_executable_depth);
-        if exception != Value::EMPTY {
-            return Err(exception);
-        }
-        Ok(return_value)
+        result
     }
 
     /// Runs the running `context` from `entry_point` in the JIT code of its executable, if it has code with an entry
@@ -201,11 +212,17 @@ impl Vm {
     }
 
     /// Leaves the running frame, an inline frame, for its caller, which continues at its return pc with
-    /// `return_value` as the value of the call.
+    /// `return_value` as the value of the call. A frame that returns in place stays the running one, with the value in
+    /// its return value register.
     fn return_to_caller_frame(&self, return_value: Value) {
         let frame_pointer = self.running_execution_context().expect("a frame is running");
         // SAFETY: The running context is live until it is deallocated below.
         let frame = unsafe { frame_pointer.as_ref() };
+        if frame.returns_in_place() {
+            frame.register(register::RETURN_VALUE).set(return_value);
+            frame.register(register::EXCEPTION).set(Value::EMPTY);
+            return;
+        }
         let caller_frame = frame.caller_frame.get();
         // SAFETY: A frame's caller outlives it.
         let caller = unsafe { &*caller_frame };
@@ -213,7 +230,6 @@ impl Vm {
         caller.slots()[frame.caller_dst_raw.get() as usize].set(return_value);
         self.set_running_frame_in_current_realm(caller_frame);
         self.interpreter_stack().deallocate(frame_pointer.as_ptr().cast());
-        self.head.finish_execution_generation();
     }
 
     /// Ends the call of the async function in the running frame, an inline frame, whose code returned, threw or
@@ -224,6 +240,9 @@ impl Vm {
         // SAFETY: The running context is live until return_to_caller_frame() deallocates it.
         let frame = unsafe { frame_pointer.as_ref() };
         debug_assert!(frame.returns_promise_to_caller.get());
+        // NB: JIT code calls async functions only with the frames of all inlined calls written. Returning in place would
+        //     leave the memory of frames that an exception unwound allocated.
+        assert!(!frame.returns_in_place());
         let realm = self.current_realm().expect("a function runs in a realm");
         if !frame.is_suspended() {
             let promise = AsyncFunctionDriverWrapper::start(self, realm, result);
@@ -344,7 +363,7 @@ impl Vm {
         }
 
         let registers_and_locals_count = executable.registers_and_locals_count();
-        let constant_count = u32::try_from(executable.constants().len()).expect("constant count fits in u32");
+        let constant_count = executable.constant_count();
 
         // 2. Let scriptContext be a new ECMAScript code execution context.
         let stack = vm.interpreter_stack();
@@ -411,8 +430,6 @@ impl Vm {
         assert!(!vm.execution_context_stack_is_empty());
 
         // FIXME: 16. Resume the context that is now on the top of the execution context stack as the running execution context.
-
-        vm.head.finish_execution_generation();
 
         // 17. Return ? result.
         result
@@ -590,8 +607,7 @@ impl Vm {
         let stack = self.interpreter_stack();
 
         let registers_and_locals_count = callee_executable.registers_and_locals_count();
-        let constant_count =
-            u32::try_from(callee_executable.constants().len()).expect("the constant count fits in u32");
+        let constant_count = callee_executable.constant_count();
         let argument_count = passed_argument_count.max(formal_parameter_count);
 
         let callee_context_pointer = stack.allocate(registers_and_locals_count, constant_count, argument_count)?;
@@ -599,14 +615,7 @@ impl Vm {
         // unwinds it.
         let callee_context = unsafe { callee_context_pointer.as_ref() };
 
-        // Copy the supplied arguments into the callee's argument slots.
-        let callee_argument_values = callee_context.arguments();
-        for (slot, argument) in callee_argument_values.iter().zip(arguments) {
-            slot.set(*argument);
-        }
-        for slot in &callee_argument_values[arguments.len()..] {
-            slot.set(Value::UNDEFINED);
-        }
+        callee_context.set_arguments(arguments);
         callee_context.passed_argument_count.set(passed_argument_count);
 
         // Set up caller linkage so Return can restore the caller frame.
@@ -707,15 +716,25 @@ impl Vm {
             );
         }
 
+        // NB: The frames stay in place until it is clear where the exception goes, as logging it may run code.
+        let mut context_pointer = self
+            .running_execution_context()
+            .expect("an exception is thrown in a running frame");
+        let mut last_frame_to_unwind = None;
+        let unwind_to = |frame: NonNull<ExecutionContext>, last_frame_to_unwind: Option<NonNull<ExecutionContext>>| {
+            if let Some(last_frame_to_unwind) = last_frame_to_unwind {
+                self.interpreter_stack()
+                    .deallocate(last_frame_to_unwind.as_ptr().cast());
+                self.set_running_frame_in_current_realm(frame.as_ptr());
+            }
+        };
         loop {
-            let context_pointer = self
-                .running_execution_context()
-                .expect("an exception is thrown in a running frame");
-            // SAFETY: The running context is live until it is deallocated below.
+            // SAFETY: The frames are live until they are unwound below.
             let context = unsafe { context_pointer.as_ref() };
             let executable = context.executable.get().expect("a running frame has an executable");
             let executable = Executable::from_head(executable);
             if let Some(handler) = executable.exception_handlers_for_offset(program_counter) {
+                unwind_to(context_pointer, last_frame_to_unwind);
                 context.register(register::EXCEPTION).set(exception);
                 context.program_counter.set(handler.handler_offset);
                 if handler.catches_exception {
@@ -731,7 +750,12 @@ impl Vm {
             if context.returns_promise_to_caller.get() {
                 let returns_to_native_caller = context.returns_to_native_caller.get();
                 crate::embedding::completion::log_exception_if_enabled(self, exception);
+                // NB: JIT code still returns through the unwound frames. Keep them and what they use in place until it
+                //     has, which allocates nothing. Returning the promise frees the memory of them all.
+                let defer_gc = DeferGc::new(self);
+                self.set_running_frame_in_current_realm(context_pointer.as_ptr());
                 self.return_promise_from_running_frame(Err(exception));
+                defer_gc.end_without_collecting();
                 if returns_to_native_caller {
                     return HandleExceptionResponse::ExitFromExecutable;
                 }
@@ -741,23 +765,22 @@ impl Vm {
             // A caller waiting in native code for this frame handles the exception there, after leaving the
             // interpreter.
             if context.returns_to_native_caller.get() {
+                unwind_to(context_pointer, last_frame_to_unwind);
                 context.register(register::EXCEPTION).set(exception);
                 return HandleExceptionResponse::ExitFromExecutable;
             }
 
             // If we're in an inline frame, unwind to the caller and try its handlers.
-            let caller_frame = context.caller_frame.get();
-            if !caller_frame.is_null() {
-                let caller_pc = context.caller_return_pc.get();
-                self.interpreter_stack().deallocate(context_pointer.as_ptr().cast());
-                self.set_running_frame_in_current_realm(caller_frame);
-
+            if let Some(caller_frame) = NonNull::new(context.caller_frame.get()) {
                 // The caller's return address is one past the Call instruction, and handler ranges exclude their end
                 // offset, so look up the handler for an offset inside the Call.
-                program_counter = caller_pc - 1;
+                program_counter = context.caller_return_pc.get() - 1;
+                last_frame_to_unwind = Some(context_pointer);
+                context_pointer = caller_frame;
                 continue;
             }
 
+            unwind_to(context_pointer, last_frame_to_unwind);
             context.register(register::EXCEPTION).set(exception);
             if self.run_executable_depth().get() == 1
                 && let Some(debugger) = self.debugger()

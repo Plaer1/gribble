@@ -12,8 +12,10 @@ use super::bridge::{
     FfiCustomFunctionEntry, FfiDocumentStyleComputationInputs, FfiHostHandle, FfiStyleSheetResourceContextEntry,
     StyleUpdateOutput, run_style_update,
 };
+use super::computation_inputs::LentComputationInputs;
 use super::tree::StyleNodeID;
 use crate::css::custom_properties::{CustomPropertyRegistry, retain_custom_property_registry};
+use crate::css::ffi_support::OwnedBox;
 use crate::css::media_features::MediaFeatureEnvironment;
 use crate::css::rule::CompiledFunction;
 use crate::painting::ffi::FfiFlightBlocker;
@@ -204,11 +206,7 @@ impl StyleJobAnswer {
 
     /// The record the render side installed in the box `slot`, if it styled it.
     pub(crate) fn render_state_installed_box(&self, slot: crate::layout::node_data::NodeSlotId) -> Option<u64> {
-        let boxes = &self.styled_rows.boxes;
-        let index = boxes
-            .binary_search_by_key(&slot.slot_index(), |styled| styled.slot.slot_index())
-            .ok()?;
-        (boxes[index].slot == slot).then_some(boxes[index].style_record)
+        self.styled_rows.record_for_box(slot)
     }
 
     /// Takes the records the render side pinned for the host as it installed the transaction's rows, which the host
@@ -243,11 +241,7 @@ impl StyleJob {
         } = unsafe { run_style_update(engine, self.root, self.computation_inputs.inputs) };
         engine.defer_atom_sweep(false);
         // Decide transitions here when the old and new records provide all the inputs.
-        let mut decided_transition_steps: Vec<_> = rows
-            .iter()
-            .filter(|row| row.owes_a_transition_step)
-            .filter_map(|row| crate::css::transition::DecidedTransitionStep::of_row(&mut *engine, row))
-            .collect();
+        let mut decided_transition_steps = crate::css::transition::DecidedTransitionStep::of_rows(engine, &rows);
         let mut installation_for_host = engine.take_installation();
         // Before sorting the decisions for lookup, both lists are in the order of the style rows.
         // Mark the corresponding effects so the host can collect independent samples in one pass.
@@ -310,22 +304,23 @@ fn verify_installed_styles(
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, and the buffers `computation_inputs` names must be
-/// live for this call.
+/// `host` must be a live document host, on its document's thread, and the document must not have changed since
+/// `computation_inputs`, null for none, were gathered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_run_style_update(
     host: &DocumentHost,
     read: &BegunRead,
     root: u32,
-    computation_inputs: FfiDocumentStyleComputationInputs,
+    computation_inputs: OwnedBox<LentComputationInputs>,
 ) {
     let Some(root) = StyleNodeID::from_raw(root) else {
         return;
     };
+    let lent = computation_inputs.as_ref().map(|lent| lent.inputs).unwrap_or_default();
     let job = StyleJob {
         root,
         // SAFETY: Guaranteed by the caller.
-        computation_inputs: Arc::new(unsafe { SealedStyleInputs::seal(computation_inputs) }),
+        computation_inputs: Arc::new(unsafe { SealedStyleInputs::seal(lent) }),
         flies: false,
     };
     host.keep_style_inputs(root, Arc::clone(&job.computation_inputs));
@@ -349,13 +344,13 @@ pub unsafe extern "C" fn style_engine_run_style_update(
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, and the buffers `computation_inputs` names must be
-/// live for this call.
+/// `host` must be a live document host, on its document's thread, and the document must not have changed since
+/// `computation_inputs` were gathered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_let_style_update_fly(
     host: &DocumentHost,
     root: u32,
-    computation_inputs: FfiDocumentStyleComputationInputs,
+    computation_inputs: OwnedBox<LentComputationInputs>,
     blocker: FfiFlightBlocker,
 ) -> bool {
     let (Some(root), Some(license)) = (StyleNodeID::from_raw(root), FlightLicense::for_blocker(blocker)) else {
@@ -364,10 +359,11 @@ pub unsafe extern "C" fn style_engine_let_style_update_fly(
     if host.has_flown_style() {
         return false;
     }
+    let lent = computation_inputs.as_ref().map(|lent| lent.inputs).unwrap_or_default();
     let job = StyleJob {
         root,
         // SAFETY: Guaranteed by the caller.
-        computation_inputs: Arc::new(unsafe { SealedStyleInputs::seal(computation_inputs) }),
+        computation_inputs: Arc::new(unsafe { SealedStyleInputs::seal(lent) }),
         flies: true,
     };
     host.keep_style_inputs(root, Arc::clone(&job.computation_inputs));
@@ -386,20 +382,24 @@ pub extern "C" fn style_engine_drain_flown_style_update(host: &DocumentHost, rea
 }
 
 /// Ends the drain of the style update of `host`'s document that flew, behind which the writes the host made beside
-/// it reach the render state.
+/// it reach the render state. Answers whether they are queued, rather than held until the host queues those it set aside.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_flown_style_drain(host: &DocumentHost) {
-    host.end_style_drain();
+pub extern "C" fn style_engine_end_flown_style_drain(host: &DocumentHost) -> bool {
+    let queued = host.end_style_drain();
     let memo = host.engine_memo();
     memo.flown_update_awaits_self_check
         .set(memo.style_self_check.is_enabled());
+    if !queued {
+        memo.changes_wait_for_writes_set_aside.set(true);
+    }
+    queued
 }
 
-/// Whether the render state installed the record `style_record` of the element `style_node` names in its box ahead of
-/// the host, and marked the relayout the move asks for: the host's install of the row marks none then.
+/// Whether what waited for the drain of a style update that flew waited for the writes `host` set aside, which it queued
+/// again.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_render_state_installed(host: &DocumentHost, style_node: u32, style_record: u64) -> bool {
-    StyleNodeID::from_raw(style_node).is_some_and(|style_node| host.render_state_installed(style_node, style_record))
+pub extern "C" fn style_engine_take_changes_wait_for_writes_set_aside(host: &DocumentHost) -> bool {
+    host.engine_memo().changes_wait_for_writes_set_aside.take()
 }
 
 /// Whether the style update of `host`'s document the host let fly still flies; one that has landed is taken in.

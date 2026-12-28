@@ -32,7 +32,12 @@ namespace Ladybird {
 
 QIcon load_icon_from_uri(StringView uri)
 {
-    auto resource = MUST(Core::Resource::load_from_uri(uri));
+    auto resource_or_error = Core::Resource::load_from_uri(uri);
+    if (resource_or_error.is_error()) {
+        warnln("Unable to load the icon at '{}': {}", uri, resource_or_error.error());
+        return {};
+    }
+    auto resource = resource_or_error.release_value();
     auto path = resource->filesystem_path();
     auto name = QFile::decodeName(path.characters());
     if (QFile::encodeName(name) == path.characters())
@@ -172,6 +177,15 @@ QIcon favicon_in_color(QIcon const& favicon, QColor const& color)
             return favicon;
     }
     return QIcon(new RecoloredIconEngine(favicon, color));
+}
+
+QIcon theme_icon_in_color(QString const& name, QColor const& color)
+{
+    // Qt falls back from a symbolic icon to one with a shorter name, which can be a full-color drawing that would be a
+    // blob in one color. Such an icon does not count as the theme's own.
+    if (!QIcon::hasThemeIcon(name))
+        return {};
+    return QIcon(new RecoloredIconEngine(QIcon::fromTheme(name), color));
 }
 
 // Parses the path data of an SVG <path> element. Only the commands used by the icons below are understood: moveto,
@@ -412,6 +426,10 @@ static constexpr auto HUB_ICON_PATH = "M7.5 5.5a2 2 0 1 1 0 4a2 2 0 1 1 0-4zM7.5
 static constexpr auto IMAGE_ICON_PATH = "M2.5 2.5h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM1.5 11.5l3.5-3.5 5.5 5.5M9.5 9.5l2-2 3 3M10.5 5.5v.01"sv;
 static constexpr auto FOLDER_ICON_PATH = "M2.5 2.5h3l2 2h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"sv;
 static constexpr auto FEEDBACK_ICON_PATH = "M4 1.5h7a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5H7l-2.5 2.5v-2.5H4a2.5 2.5 0 0 1-2.5-2.5V4a2.5 2.5 0 0 1 2.5-2.5zM7.5 4.25v1.6M7.5 8.75v.01"sv;
+// A folded domino mask. The eye openings wind opposite the silhouette.
+static constexpr auto IDENTITY_MASK_ICON_PATH = "M.5 3.5C3.5 5 5.7 3.2 8 5.4C10.3 3.2 12.5 5 15.5 3.5C15.1 8.8 14.6 12 11.6 12C9.8 12 9.2 10.1 8 10.1C6.8 10.1 6.2 12 4.4 12C1.4 12 .9 8.8 .5 3.5Z"
+                                               "M2.5 6.6Q3.3 10.6 6.8 8.7Q5.8 6.4 2.5 6.6Z"
+                                               "M13.5 6.6Q10.2 6.4 9.2 8.7Q12.7 10.6 13.5 6.6Z"sv;
 // A puzzle piece, with a knob on its top and its right.
 static constexpr auto EXTENSIONS_ICON_PATH = "M2.5 4.5h3a1.5 1.5 0 1 1 3 0h3v3a1.5 1.5 0 1 1 0 3v3h-9z"sv;
 static constexpr auto EXTERNAL_LINK_ICON_PATH = "M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3M9.5 1.5h4v4M13.5 1.5l-6 6"sv;
@@ -521,6 +539,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return FEEDBACK_ICON_PATH;
     case ChromeIcon::Extensions:
         return EXTENSIONS_ICON_PATH;
+    case ChromeIcon::IdentityMask:
+        return IDENTITY_MASK_ICON_PATH;
     case ChromeIcon::ExternalLink:
         return EXTERNAL_LINK_ICON_PATH;
     case ChromeIcon::ZoomOut:
@@ -910,6 +930,8 @@ static QPixmap create_chrome_icon_pixmap(ChromeIcon icon, QPainterPath const& pa
 {
     return create_chrome_icon_pixmap(color, device_pixel_ratio, logical_size, [&](qreal scale, int stroke_width, int canvas_size) {
         auto fitted_path = fit_icon_path_to_pixels(path, scale, stroke_width, canvas_size);
+        if (icon == ChromeIcon::IdentityMask)
+            return fitted_path;
         auto outline = icon_outline(fitted_path, stroke_width);
         if (icon == ChromeIcon::StarFilled)
             outline.addPath(fitted_path);

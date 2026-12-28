@@ -16,6 +16,7 @@ use super::Gpr;
 use super::GprSet;
 use super::PortableMacroAssembler;
 use super::Scale;
+use super::StoreAddress;
 use super::Width;
 use super::executable_code::ExecutableCode;
 use super::x86_64::*;
@@ -169,7 +170,7 @@ fn integer_arithmetic_and_logic() {
     );
 }
 
-const IMMEDIATES: [i64; 13] = [
+const IMMEDIATES: [i64; 15] = [
     0,
     1,
     -1,
@@ -179,7 +180,9 @@ const IMMEDIATES: [i64; 13] = [
     -0x8000_0000,
     0xffff_ffff,
     0x1_0000_0000,
+    0x1_0000_0075,
     0x7_ffff_ffff,
+    0x7ffe << 48,
     0x1234_5678_9abc,
     i64::MAX,
     i64::MIN,
@@ -189,7 +192,7 @@ const IMMEDIATES: [i64; 13] = [
 fn integer_operations_with_immediates() {
     type Emit = fn(&mut MacroAssembler, Gpr, Gpr, i64);
     type Reference = fn(u64, i64) -> u64;
-    let operations: [(&str, Emit, Reference); 22] = [
+    let operations: [(&str, Emit, Reference); 23] = [
         (
             "add32_imm",
             |m, d, l, i| m.add32_imm(d, l, i as i32),
@@ -267,6 +270,11 @@ fn integer_operations_with_immediates() {
             |a, i| u64::from(((low32(a) as i32) >> (i & 31)) as u32),
         ),
         (
+            "sar64_imm",
+            |m, d, l, i| m.sar64_imm(d, l, i as u8),
+            |a, i| (a.cast_signed() >> (i & 63)).cast_unsigned(),
+        ),
+        (
             "move_imm32",
             |m, d, _, i| m.move_imm32(d, i as u32),
             |_, i| u64::from(i as u32),
@@ -306,7 +314,7 @@ fn integer_operations_with_immediates() {
 fn overflow_checking_arithmetic() {
     type Emit = fn(&mut MacroAssembler, Gpr, Gpr, Gpr, super::Label);
     type Reference = fn(u64, u64) -> Option<u64>;
-    let operations: [(&str, Emit, Reference); 5] = [
+    let operations: [(&str, Emit, Reference); 7] = [
         (
             "branch_add32_overflow",
             |m, d, l, r, o| m.branch_add32_overflow(d, l, r, o),
@@ -333,6 +341,16 @@ fn overflow_checking_arithmetic() {
                     .checked_mul(low32(b) as i32)
                     .map(|v| u64::from(v as u32))
             },
+        ),
+        (
+            "branch_mul32_imm_overflow(4)",
+            |m, d, l, _, o| m.branch_mul32_imm_overflow(d, l, 4, o),
+            |a, _| (low32(a) as i32).checked_mul(4).map(|v| u64::from(v as u32)),
+        ),
+        (
+            "branch_mul32_imm_overflow(-1000)",
+            |m, d, l, _, o| m.branch_mul32_imm_overflow(d, l, -1000, o),
+            |a, _| (low32(a) as i32).checked_mul(-1000).map(|v| u64::from(v as u32)),
         ),
         (
             "branch_add32_imm_overflow(-7)",
@@ -449,9 +467,29 @@ fn evaluate_comparison(condition: Condition, width: Width, lhs: u64, rhs: u64) -
 }
 
 #[test]
+fn replaces_high_bits() {
+    const LOW_MASK: u64 = 0x7_ffff_ffff;
+    for high in [0, 0x7f00_0000_0000, 0xfff9 << 48] {
+        for (dst, value) in [(RAX, RDI), (RAX, RAX), (R9, RAX)] {
+            let code = assemble(|masm| {
+                masm.move64(value, RDI);
+                masm.replace_high_bits64(dst, value, LOW_MASK, high);
+                masm.move64(RAX, dst);
+                masm.ret();
+            });
+            // SAFETY: The function implements `Binary`.
+            let replace: Binary = unsafe { code.function() };
+            for value in [0, 1, LOW_MASK, LOW_MASK + 1, 0xfff9_0001_2345_6788, u64::MAX] {
+                assert_eq!(replace(value, 0), high | (value & LOW_MASK));
+            }
+        }
+    }
+}
+
+#[test]
 fn branches_on_the_high_word() {
     for condition in [Condition::Equal, Condition::NotEqual] {
-        for tag in [0u16, 0x7ff9, 0xfffa, 0xffff] {
+        for tag in [0u16, 0xff80, 0xfff9, 0xfffa, 0xffff] {
             for temp in [RAX, RDI] {
                 let code = assemble(|masm| {
                     let taken = masm.new_label();
@@ -471,6 +509,32 @@ fn branches_on_the_high_word() {
                     (u64::from(tag) << 48) | 0xffff_ffff_ffff,
                 ] {
                     let expected = evaluate_comparison(condition, Width::W64, bits >> 48, u64::from(tag));
+                    assert_eq!(branch(bits, 0), u64::from(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn branches_on_the_high_half() {
+    for condition in [Condition::Equal, Condition::NotEqual] {
+        for high in [1u32, 0x7ffa_0000, 0xfffa_0000, u32::MAX] {
+            for temp in [RAX, RDI] {
+                let code = assemble(|masm| {
+                    let taken = masm.new_label();
+                    masm.branch_high32(condition, RDI, high, temp, taken);
+                    masm.move_imm32(RAX, 0);
+                    masm.ret();
+                    masm.bind(taken);
+                    masm.move_imm32(RAX, 1);
+                    masm.ret();
+                });
+                // SAFETY: The function implements `Binary`.
+                let branch: Binary = unsafe { code.function() };
+                let bits = u64::from(high) << 32;
+                for bits in [0, u64::MAX, bits, bits | 0xffff_ffff, bits ^ 1 << 32, bits ^ 1 << 63] {
+                    let expected = evaluate_comparison(condition, Width::W64, bits >> 32, u64::from(high));
                     assert_eq!(branch(bits, 0), u64::from(expected));
                 }
             }
@@ -661,8 +725,8 @@ fn additions_to_memory() {
     type Add = extern "sysv64" fn(*mut u64);
     for imm in IMMEDIATES.map(|imm| imm as i32) {
         let code = assemble(|masm| {
-            masm.add32_to_memory_imm(&Address::new(RDI, 8), imm);
-            masm.add64_to_memory_imm(&Address::new(RDI, 16), imm);
+            masm.add32_to_memory_imm(&StoreAddress::outside_heap(Address::new(RDI, 8)), imm);
+            masm.add64_to_memory_imm(&StoreAddress::outside_heap(Address::new(RDI, 16)), imm);
             masm.ret();
         });
         // SAFETY: The code implements `Add`.
@@ -683,18 +747,55 @@ fn additions_to_memory() {
 }
 
 #[test]
+fn sums_stored_to_memory() {
+    type Store = extern "sysv64" fn(*mut u64, u64, u64);
+    let code = assemble(|masm| {
+        masm.store_sum64(&StoreAddress::outside_heap(Address::new(RDI, 8)), RSI, RDX);
+        masm.ret();
+    });
+    // SAFETY: The code implements `Store`.
+    let function: Store = unsafe { code.function() };
+    for lhs in VALUES {
+        for rhs in VALUES {
+            let mut memory = [1u64, 2, 3];
+            function(memory.as_mut_ptr(), lhs, rhs);
+            assert_eq!(memory, [1, lhs.wrapping_add(rhs), 3], "{lhs:#x} {rhs:#x}");
+        }
+    }
+}
+
+#[test]
+fn flipped_bits_of_48_bit_values() {
+    type Flip = extern "sysv64" fn(u64) -> u64;
+    for imm in [0xfff9_0100_0000_0000, 0xfff9 << 48, 0xfff9_0500_0000_0000, 0] {
+        for output in [RAX, RDI] {
+            let code = assemble(|masm| {
+                masm.xor64_imm_of_u48(output, RDI, imm);
+                masm.move64(RAX, output);
+                masm.ret();
+            });
+            // SAFETY: The code implements `Flip`.
+            let function: Flip = unsafe { code.function() };
+            for value in VALUES.map(|value| value & 0xffff_ffff_ffff) {
+                assert_eq!(function(value), value ^ imm, "{value:#x} {imm:#x}");
+            }
+        }
+    }
+}
+
+#[test]
 fn loads_and_stores_of_128_bit_constants() {
     type Store = extern "sysv64" fn(*mut u64);
     let first = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
     let second = u128::MAX - 7;
     let code = assemble(|masm| {
         masm.load_imm128(XMM0, first);
-        masm.store128(&Address::new(RDI, 8), XMM0);
+        masm.store128(&StoreAddress::outside_heap(Address::new(RDI, 8)), XMM0);
         masm.load_imm128(XMM15, second);
-        masm.store128(&Address::new(RDI, 24), XMM15);
+        masm.store128(&StoreAddress::outside_heap(Address::new(RDI, 24)), XMM15);
         // The same constant again, from the same pool entry.
         masm.load_imm128(XMM1, first);
-        masm.store128(&Address::new(RDI, 40), XMM1);
+        masm.store128(&StoreAddress::outside_heap(Address::new(RDI, 40)), XMM1);
         masm.ret();
     });
     // SAFETY: The code implements `Store`.
@@ -822,6 +923,33 @@ fn bit_tests_and_select() {
 }
 
 #[test]
+fn branch_unless_below_both() {
+    let code = assemble(|masm| {
+        let outside = masm.new_label();
+        masm.branch32_unless_below_both(RDI, RSI, RDX, outside);
+        masm.move_imm32(RAX, 1);
+        masm.ret();
+        masm.bind(outside);
+        masm.move_imm32(RAX, 0);
+        masm.ret();
+    });
+    // SAFETY: The code takes three arguments and returns an integer.
+    let function: extern "sysv64" fn(u64, u64, u64) -> u64 = unsafe { code.function() };
+    for value in VALUES {
+        for first in VALUES {
+            for second in VALUES {
+                let below = |count| evaluate_comparison(Condition::Below, Width::W32, value, count);
+                assert_eq!(
+                    function(value, first, second),
+                    u64::from(below(first) && below(second)),
+                    "{value:#x} {first:#x} {second:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn loads_and_stores() {
     type Access = extern "sysv64" fn(*mut u8, u64) -> u64;
     let mut memory = [0u8; 64];
@@ -857,8 +985,9 @@ fn loads_and_stores() {
                     let offset = (16 + index as i64 * scale_bytes + i64::from(displacement)) as usize;
                     let mut expected = read(&memory, offset, size);
                     if sign_extend {
-                        let shift = 64 - 8 * size;
-                        expected = (((expected << shift) as i64) >> shift) as u64;
+                        // NB: These loads extend to 32 bits, with zeros above.
+                        let shift = 32 - 8 * size;
+                        expected = u64::from((((expected as u32) << shift).cast_signed() >> shift).cast_unsigned());
                     }
                     // SAFETY: Offsets stay inside `memory`.
                     let base = unsafe { memory.as_mut_ptr().add(16) };
@@ -872,7 +1001,7 @@ fn loads_and_stores() {
         }
     }
 
-    type Store = fn(&mut MacroAssembler, &Address, Gpr);
+    type Store = fn(&mut MacroAssembler, &StoreAddress, Gpr);
     let stores: [(Store, usize); 4] = [
         (|m, a, s| m.store8(a, s), 1),
         (|m, a, s| m.store16(a, s), 2),
@@ -883,7 +1012,7 @@ fn loads_and_stores() {
         // Use a value register that needs a REX prefix for byte stores.
         let code = assemble(|masm| {
             masm.move64(RSI, RSI);
-            store(masm, &Address::new(RDI, 5), RSI);
+            store(masm, &StoreAddress::outside_heap(Address::new(RDI, 5)), RSI);
             masm.ret();
         });
         // SAFETY: The code implements `Access`.
@@ -897,10 +1026,10 @@ fn loads_and_stores() {
 
     for imm in [0u64, 7, 0xffff_ffff_ffff_fff0, 0x1234_5678_9abc_def0] {
         let code = assemble(|masm| {
-            masm.store_imm64(&Address::new(RDI, 0), imm);
-            masm.store_imm32(&Address::new(RDI, 8), imm as u32);
-            masm.store_imm16(&Address::new(RDI, 12), imm as u16);
-            masm.store_imm8(&Address::new(RDI, 14), imm as u8);
+            masm.store_imm64(&StoreAddress::outside_heap(Address::new(RDI, 0)), imm);
+            masm.store_imm32(&StoreAddress::outside_heap(Address::new(RDI, 8)), imm as u32);
+            masm.store_imm16(&StoreAddress::outside_heap(Address::new(RDI, 12)), imm as u16);
+            masm.store_imm8(&StoreAddress::outside_heap(Address::new(RDI, 14)), imm as u8);
             masm.ret();
         });
         // SAFETY: The code implements `Access`.
@@ -917,7 +1046,7 @@ fn loads_and_stores() {
     let code = assemble(|masm| {
         masm.load_double(XMM3, &Address::indexed(RDI, RSI, Scale::Eight, 0));
         masm.add_double(XMM3, XMM3, XMM3);
-        masm.store_double(&Address::new(RDI, 0), XMM3);
+        masm.store_double(&StoreAddress::outside_heap(Address::new(RDI, 0)), XMM3);
         masm.ret();
     });
     // SAFETY: The code implements `Access`.
@@ -929,9 +1058,9 @@ fn loads_and_stores() {
     // Floats widened to doubles and doubles rounded to floats.
     let code = assemble(|masm| {
         masm.load_float_as_double(XMM3, &Address::indexed(RDI, RSI, Scale::Four, 0));
-        masm.store_double(&Address::new(RDI, 8), XMM3);
+        masm.store_double(&StoreAddress::outside_heap(Address::new(RDI, 8)), XMM3);
         masm.move_double_imm(XMM4, 0.1);
-        masm.store_double_as_float(&Address::new(RDI, 0), XMM4);
+        masm.store_double_as_float(&StoreAddress::outside_heap(Address::new(RDI, 0)), XMM4);
         masm.ret();
     });
     // SAFETY: The code implements `Access`.
@@ -1201,6 +1330,40 @@ fn double_conversions() {
         }
     }
 
+    let code = assemble(|masm| {
+        let large = masm.new_label();
+        let may_branch = masm.branch_double_to_int32_modular(RAX, XMM0, large);
+        masm.move_imm64(RDX, 0);
+        masm.ret();
+        assert!(may_branch);
+        masm.bind(large);
+        masm.move_imm64(RAX, 0);
+        masm.move_imm64(RDX, 1);
+        masm.ret();
+    });
+    // SAFETY: The code implements `FromDoublePair`.
+    let to_int32: FromDoublePair = unsafe { code.function() };
+    let int64_end = 2f64.powi(63);
+    let ends = [
+        int64_end,
+        -int64_end,
+        int64_end.next_down(),
+        -int64_end.next_down(),
+        int64_end * 2.0,
+    ];
+    for value in DOUBLES.iter().copied().chain(ends) {
+        let result = to_int32(value);
+        if value.abs() < int64_end {
+            assert_eq!(
+                (result.value, result.status),
+                (u64::from(value as i64 as u32), 0),
+                "{value}"
+            );
+        } else {
+            assert_eq!(result.status, 1, "{value}");
+        }
+    }
+
     let from_float_bits = assemble(|masm| {
         masm.move_float_bits_to_double(XMM3, RDI);
         masm.move_double(XMM0, XMM3);
@@ -1240,6 +1403,32 @@ fn double_conversions() {
         } else {
             assert_eq!(bits, u64::from(expected.to_bits()), "{value}");
         }
+    }
+
+    let code = assemble(|masm| {
+        let (fail, nan) = (masm.new_label(), masm.new_label());
+        masm.branch_convert_double_to_int32_or_nan(RAX, XMM0, fail, nan);
+        masm.move_imm64(RDX, 0);
+        masm.ret();
+        for (label, status) in [(fail, 1), (nan, 2)] {
+            masm.bind(label);
+            masm.move_imm64(RAX, 0);
+            masm.move_imm64(RDX, status);
+            masm.ret();
+        }
+    });
+    // SAFETY: The code implements `FromDoublePair`.
+    let function: FromDoublePair = unsafe { code.function() };
+    for (value, status) in [
+        (7.0, 0),
+        (0.0, 0),
+        (-0.0, 1),
+        (0.5, 1),
+        (4e9, 1),
+        (f64::NAN, 2),
+        (-f64::NAN, 2),
+    ] {
+        assert_eq!(function(value).status, status, "{value}");
     }
 
     let code = assemble(|masm| {
@@ -1339,7 +1528,7 @@ fn calls_with_frames() {
         masm.emit_prologue(&frame);
         // Keep the argument in a callee-saved register across the call.
         masm.move64(RBX, RDI);
-        masm.store64(&frame.local(RSP, 8), RDI);
+        masm.store64(&StoreAddress::outside_heap(frame.local(RSP, 8)), RDI);
         let arguments = <MacroAssembler as PortableMacroAssembler>::ARGUMENT_GPRS;
         for (i, register) in arguments.iter().enumerate() {
             masm.move_imm64(*register, i as u64 + 1);
@@ -1434,8 +1623,11 @@ fn prologue_and_epilogue_preserve_callee_saved_registers() {
                     masm.move_double_imm(register, 13.0);
                 }
                 if locals > 0 {
-                    masm.store_imm64(&frame.local(RSP, 0), 0xbad);
-                    masm.store_imm64(&frame.local(RSP, frame.locals_size - 8), 0xbad);
+                    masm.store_imm64(&StoreAddress::outside_heap(frame.local(RSP, 0)), 0xbad);
+                    masm.store_imm64(
+                        &StoreAddress::outside_heap(frame.local(RSP, frame.locals_size - 8)),
+                        0xbad,
+                    );
                 }
                 masm.move64(RAX, RSP);
                 masm.and64_imm(RAX, RAX, 15);
@@ -1538,7 +1730,7 @@ fn atomic_accesses() {
                     masm.move_imm32(index, 1);
                     masm.move64(operand, R11);
                     masm.move64(replacement, R11);
-                    let address = Address::indexed(base, index, scale, 0);
+                    let address = StoreAddress::outside_heap(Address::indexed(base, index, scale, 0));
                     match op {
                         Some(op) => masm.atomic_rmw32(op, size, old, &address, operand, index),
                         None => masm.atomic_compare_exchange32(size, old, &address, expected, replacement, index),
@@ -1587,4 +1779,61 @@ fn atomic_accesses() {
     // SAFETY: The code implements `Binary`.
     let function: Binary = unsafe { code.function() };
     assert_eq!(function(7, 0), 7);
+}
+
+#[test]
+fn jumps_pass_their_indices() {
+    const FIRST_INDEX: u32 = 1000;
+    // NB: Tables have up to 21 jumps, and the last ones here are too few for one.
+    for count in [1, 3, 4, 21, 22, 44, 60] {
+        let code = assemble(|masm| {
+            let labels: Vec<_> = (0..count).map(|_| masm.new_label()).collect();
+            for (index, label) in labels.iter().enumerate() {
+                masm.branch64_imm(Condition::Equal, RDI, index as i64, *label);
+            }
+            masm.unreachable();
+            let target = masm.new_label();
+            let mut bound = Vec::new();
+            masm.jumps_passing_indices(&labels, FIRST_INDEX, target, &mut |_, position| bound.push(position));
+            assert!(bound.iter().copied().eq(0..count));
+            masm.bind(target);
+            masm.store_passed_index(&StoreAddress::outside_heap(Address::new(RSI, 0)));
+            masm.ret();
+        });
+        // SAFETY: The code implements `Binary`, with a pointer to a `u32` as the second argument.
+        let function: Binary = unsafe { code.function() };
+        for index in 0..count {
+            let mut passed = 0u32;
+            function(index as u64, &raw mut passed as u64);
+            assert_eq!(passed, FIRST_INDEX + index as u32, "{index} of {count}");
+        }
+    }
+}
+
+#[test]
+fn stores_in_tables() {
+    let mut table = [0u8; 16];
+    let address = table.as_mut_ptr() as u64;
+    for index in [RDI, RSI, RAX, R8, R13] {
+        let code = assemble(|masm| {
+            masm.move64(R9, index);
+            masm.move64(index, RDI);
+            masm.store_imm8_in_table(address, index, 1);
+            masm.move64(index, R9);
+            masm.ret();
+        });
+        // SAFETY: The code implements `Binary`, and stores to the table.
+        let function: Binary = unsafe { code.function() };
+        table.fill(0);
+        function(5, 0);
+        // SAFETY: The table is alive. The compiler does not know that the code wrote to it.
+        let stored = unsafe { (&raw const table).read_volatile() };
+        assert!(
+            stored
+                .iter()
+                .enumerate()
+                .all(|(position, byte)| *byte == u8::from(position == 5)),
+            "{index:?}: {stored:?}"
+        );
+    }
 }

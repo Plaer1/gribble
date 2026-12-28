@@ -5,6 +5,7 @@
  */
 
 #include "HeadlessTest.h"
+#include "PageServer.h"
 #include <AK/Array.h>
 #include <AK/Atomic.h>
 #include <AK/Base64.h>
@@ -16,6 +17,7 @@
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/SystemTheme.h>
+#include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
@@ -24,6 +26,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/CookieJar.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Utilities.h>
@@ -772,6 +775,16 @@ void expect_hyperlink_download_of_an_error_fails(Core::AnonymousBuffer const& th
     EXPECT_EQ(finished_download("a link to a 404 response"sv, recorder).status, WebView::FileDownloader::DownloadStatus::Failed);
 }
 
+void expect_navigation_to_an_error_shows_a_page(Core::AnonymousBuffer const& theme, StringView headers)
+{
+    TestHttpServer server { headers, make_body(100), {}, AfterPause::SendRest, "404 Not Found" };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+
+    FinishedDownloadRecorder recorder;
+    load_page(*view, server.url());
+    EXPECT(!recorder.has_started());
+}
+
 void expect_hyperlink_download_of_a_null_body_status_downloads_nothing(Core::AnonymousBuffer const& theme)
 {
     {
@@ -876,7 +889,7 @@ Web::HTML::SerializedEnvironmentSettingsObject claimed_settings(Web::HTML::Envir
         .agent_cluster_cross_origin_isolation_mode = Web::HTML::CrossOriginIsolationMode::None,
         .time_origin = 0,
         .global = Web::HTML::SerializedWindow {
-            .associated_document = { .url = claimed_url, .site_for_cookies = claimed_origin, .relevant_settings_object_is_secure_context = false, .relevant_settings_object_policy_container = {} },
+            .associated_document = { .url = claimed_url, .fallback_base_url = claimed_url, .site_for_cookies = claimed_origin, .relevant_settings_object_is_secure_context = false, .relevant_settings_object_policy_container = {} },
             .navigable_is_top_level = true,
         },
     };
@@ -965,6 +978,17 @@ WebView::ContextMenuRequest open_context_menu(WebView::HeadlessWebView& view, We
     return request.release_value();
 }
 
+void wait_for_title(WebView::HeadlessWebView& view, StringView title)
+{
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return view.title() == title || !deadline->is_active(); });
+    if (view.title() != title) {
+        warnln("FAIL: the page did not set its title to {} within 30 seconds", title);
+        VERIFY_NOT_REACHED();
+    }
+}
+
 void expect_context_menu_actions_take_the_navigations_of_their_menu(Core::AnonymousBuffer const& theme)
 {
     auto first_body = make_body(100);
@@ -980,8 +1004,11 @@ void expect_context_menu_actions_take_the_navigations_of_their_menu(Core::Anonym
             link.style = `position: absolute; left: 0; top: ${{top}}px; width: 100px; height: 100px; display: block`;
             document.body.append(link);
         }}
+        document.title = "links ready";
     }})",
         first_server.url(), second_server.url())));
+    // The mouse event can reach the renderer through the compositor before the script does.
+    wait_for_title(*view, "links ready"sv);
 
     auto first_menu = open_context_menu(*view, { 50, 50 });
     EXPECT(first_menu.link_url == first_server.url());
@@ -1034,13 +1061,7 @@ void show_image(WebView::HeadlessWebView& view, StringView set_source)
     }})",
         loaded_title, set_source)));
 
-    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
-    deadline->start();
-    Core::EventLoop::current().spin_until([&] { return view.title() == loaded_title.view() || !deadline->is_active(); });
-    if (view.title() != loaded_title.view()) {
-        warnln("FAIL: the image did not load within 30 seconds");
-        VERIFY_NOT_REACHED();
-    }
+    wait_for_title(view, loaded_title.view());
 }
 
 void expect_context_menu_saves_local_images(Core::AnonymousBuffer const& theme)
@@ -1158,8 +1179,10 @@ void show_link(WebView::HeadlessWebView& view, URL::URL const& url, StringView s
         link.style = "position: absolute; left: 0; top: 0; width: 100px; height: 100px; display: block";
         {}
         document.body.append(link);
+        document.title = "link ready";
     }})",
         url, set_attributes)));
+    wait_for_title(view, "link ready"sv);
 }
 
 void expect_context_menu_saves_a_cross_origin_link_with_credentials(Core::AnonymousBuffer const& theme)
@@ -1378,6 +1401,72 @@ TEST_CASE(old_private_views_cannot_start_downloads_after_reset)
     EXPECT_EQ(server.request_count(), 1uz);
 }
 
+TEST_CASE(own_requests_of_a_navigation_download_use_the_cookies_of_a_navigation)
+{
+    Test::HeadlessTestEnvironment environment { "TestNavigationDownloadCookies"sv };
+    VERIFY(setenv("XDG_DOWNLOAD_DIR", environment.directory().characters(), 1) == 0);
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+
+    struct Case {
+        StringView name;
+        StringView page_headers;
+        StringView page;
+        bool redirects_to_another_site;
+        StringView expected_cookies;
+        bool saves_link { false };
+    };
+    for (auto const& test : {
+             Case { "top-level"sv, {}, "<!DOCTYPE html><script>location.href = '/file'</script>"sv, false, "strict=1; lax=1; none=1"sv },
+             Case { "redirected top-level"sv, {}, "<!DOCTYPE html><script>location.href = '/file'</script>"sv, true, "lax=1; none=1"sv },
+             Case { "redirected frame"sv, {}, "<!DOCTYPE html><iframe src='/file'></iframe>"sv, true, ""sv },
+             Case { "frame in a sandboxed page"sv, "Content-Security-Policy: sandbox allow-scripts allow-downloads\r\n"sv, "<!DOCTYPE html><iframe src='/file'></iframe>"sv, false, ""sv },
+             Case { "saved link"sv, {}, "<!DOCTYPE html><a style='position: fixed; inset: 0'>link</a><script>document.querySelector('a').href = `http://localhost:${location.port}/file`</script>"sv, false, "lax=1; none=1"sv, true },
+             Case { "saved link of a credentialless page"sv, "Cross-Origin-Embedder-Policy: credentialless\r\n"sv, "<!DOCTYPE html><a style='position: fixed; inset: 0'>link</a><script>document.querySelector('a').href = `http://localhost:${location.port}/file`</script>"sv, false, ""sv, true },
+         }) {
+        ByteString redirect;
+        size_t request_count = 0;
+        Optional<ByteString> cookies;
+        Test::PageServer server { [&](StringView path, StringView request_head) -> Test::PageResponse {
+            if (path == "/page"sv)
+                return { .headers = test.page_headers, .body = test.page };
+            if (path != "/file"sv && path != "/other"sv)
+                return { .status = "404 Not Found"sv };
+            if (++request_count == 1)
+                return { .status = "503 Service Unavailable"sv, .headers = "Content-Disposition: attachment\r\nRetry-After: 0\r\n"sv };
+            if (test.redirects_to_another_site && path == "/file"sv)
+                return { .status = "302 Found"sv, .headers = redirect };
+            cookies = ByteString {};
+            for (auto line : request_head.split_view("\r\n"sv)) {
+                if (line.starts_with("Cookie:"sv, CaseSensitivity::CaseInsensitive))
+                    cookies = ByteString { line.substring_view(7).trim_whitespace() };
+            }
+            return { .content_type = "application/octet-stream"sv, .body = "contents"sv };
+        } };
+        redirect = ByteString::formatted("Location: {}\r\n", server.url("localhost"sv, "/other"sv));
+
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+        for (auto host : { "127.0.0.1"sv, "localhost"sv }) {
+            auto url = server.url(host, "/"sv);
+            for (auto cookie : { "strict=1; SameSite=Strict"sv, "lax=1; SameSite=Lax"sv, "none=1; SameSite=None; Secure"sv })
+                view->session().cookie_jar->set_cookie(url, *HTTP::Cookie::parse_cookie(url, cookie), HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
+        }
+
+        FinishedDownloadRecorder recorder;
+        if (test.saves_link) {
+            load_page(*view, server.url("127.0.0.1"sv, "/page"sv));
+            auto menu = open_context_menu(*view, { 50, 50 });
+            view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download);
+        } else {
+            view->load_from_browser_ui(server.url("127.0.0.1"sv, "/page"sv));
+        }
+        EXPECT(Test::spin_until([&] { return recorder.finished().has_value(); }));
+        auto sent_cookies = cookies.value_or("no request");
+        if (sent_cookies != test.expected_cookies)
+            FAIL(ByteString::formatted("{}: \"{}\" instead of \"{}\"", test.name, sent_cookies, test.expected_cookies));
+    }
+}
+
 TEST_CASE(navigation_downloads)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationDownloads"sv, 120 };
@@ -1397,6 +1486,8 @@ TEST_CASE(navigation_downloads)
     expect_navigation_downloads_body(theme, "a response of an unrenderable type"sv, "Content-Type: application/octet-stream\r\n"sv, body);
     expect_navigation_downloads_body(theme, "a response of an unrenderable type whose bytes arrive in parts"sv, "Content-Type: application/octet-stream\r\n"sv, body, 500);
     expect_navigation_downloads_cached_body(theme, "a response of an unrenderable type from the disk cache"sv, "Cache-Control: max-age=3600\r\nContent-Type: application/octet-stream\r\n"sv, body);
+    expect_navigation_downloads_body(theme, "a response of an XML type that is not rendered"sv, "Content-Type: application/vnd.apple.installer+xml\r\n"sv, body);
+    expect_navigation_downloads_body(theme, "a response of an XML image type that is not rendered"sv, "Content-Type: image/example+xml\r\n"sv, body);
     expect_navigation_downloads_body(theme, "a response sniffed as unrenderable"sv, {}, body);
     expect_navigation_downloads_body(theme, "a response sniffed from bytes that arrive in parts"sv, {}, body, 500);
     expect_navigation_downloads_cached_body(theme, "a response sniffed from the disk cache"sv, "Cache-Control: max-age=3600\r\n"sv, body);
@@ -1432,6 +1523,7 @@ TEST_CASE(navigation_downloads)
     expect_hyperlink_downloads_are_named(theme);
     expect_cross_origin_hyperlink_download_makes_one_request_without_credentials(theme);
     expect_hyperlink_download_of_an_error_fails(theme);
+    expect_navigation_to_an_error_shows_a_page(theme, "Content-Type: application/octet-stream\r\n"sv);
     expect_hyperlink_download_of_a_null_body_status_downloads_nothing(theme);
     expect_hyperlink_downloads_local_bodies(theme);
     expect_sandboxed_frame_does_not_download_hyperlink(theme);

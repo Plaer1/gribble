@@ -13,7 +13,13 @@
     // NB: The page is in a frame of the tab of the test, whose IDs differ from run to run.
     const echoed = send({ kind: "echo", value: { b: 1, a: [2, null] } }).then(({ message, sender }) => ({
         message,
-        sender: { ...sender, windowId: typeof sender.windowId, tab: typeof sender.tab, frameId: typeof sender.frameId },
+        sender: {
+            ...sender,
+            documentId: typeof sender.documentId,
+            windowId: typeof sender.windowId,
+            tab: typeof sender.tab,
+            frameId: typeof sender.frameId,
+        },
     }));
     report(`echo: ${await describe(echoed)}`);
     // NB: Blobs and files cross as other browsers clone them, as the message and in the answer.
@@ -46,6 +52,7 @@
     report(`later: ${await describe(send({ kind: "later" }))}`);
     report(`reject: ${await describe(send({ kind: "reject" }))}`);
     report(`second listener: ${await describe(send({ kind: "second" }))}`);
+    report(`late callback: ${await describe(send({ kind: "late callback" }))}`);
     report(`no answer: ${await describe(send({ kind: "none" }))}`);
     report(`own ID: ${await describe(browser.runtime.sendMessage(browser.runtime.id, { kind: "promise" }))}`);
     report(`other ID: ${await describe(browser.runtime.sendMessage("other@example.org", { kind: "promise" }))}`);
@@ -101,6 +108,7 @@
         }
     }
     report(`response too long: ${await describe(send({ kind: "too long" }))}`);
+    report(`read then: ${await describe(send({ kind: "read then" }))}`);
     report(`throwing then: ${await describe(send({ kind: "throwing then" }))}`);
     report(`throwing message: ${await describe(send({ kind: "throwing message" }))}`);
 

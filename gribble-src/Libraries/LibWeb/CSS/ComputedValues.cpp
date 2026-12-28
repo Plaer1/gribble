@@ -102,8 +102,8 @@ static_assert(to_underlying(MathStyle::Compact) == 1);
 void const* ComputedValues::style_group_payload(StyleGroupIndex group) const
 {
     switch (group) {
-#define LIBWEB_STYLE_GROUP_PAYLOAD_CASE(name, path, sharing_name) \
-    case StyleGroupIndex::name:                                   \
+#define LIBWEB_STYLE_GROUP_PAYLOAD_CASE(name, path) \
+    case StyleGroupIndex::name:                     \
         return &*path;
         LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(LIBWEB_STYLE_GROUP_PAYLOAD_CASE)
 #undef LIBWEB_STYLE_GROUP_PAYLOAD_CASE
@@ -116,33 +116,12 @@ void const* ComputedValues::style_group_payload(StyleGroupIndex group) const
 void ComputedValues::borrow_style_record_groups(ComputedValuesFFI::StyleRecordGroups const* groups)
 {
     VERIFY(groups);
-#define LIBWEB_BORROW_STYLE_GROUP(name, path, sharing_name) \
+#define LIBWEB_BORROW_STYLE_GROUP(name, path) \
     path.borrow(style_record_group_payload<to_underlying(StyleGroupIndex::name)>(groups));
     LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(LIBWEB_BORROW_STYLE_GROUP)
 #undef LIBWEB_BORROW_STYLE_GROUP
     m_inherited.values = style_record_inherited_values(groups);
     m_noninherited.reset_bits = style_record_reset_bits(groups);
-}
-
-bool InstalledStyle::display_is_none_ignoring_animations() const
-{
-    if (!m_record)
-        return false;
-    auto view = this->view();
-    return StyleEngineFFI::style_engine_view_display_is_none_ignoring_animations(&view);
-}
-
-bool InstalledStyle::display_is_none() const
-{
-    if (!m_record)
-        return false;
-    // The record's base payloads are the ones an animation overlay was layered on top of, matching
-    // what ComputedValues::base_values() exposes.
-    auto view = this->view();
-    auto const* groups = StyleEngineFFI::style_engine_view_base_groups(&view);
-    if (!groups)
-        return false;
-    return display_from_ffi_display(style_record_group<ComputedValues::BoxValues>(groups).display).is_none();
 }
 
 // NB: Out of line, as what other libraries link against does not include the engine's calls the destructor makes.
@@ -281,29 +260,6 @@ bool ComputedValues::BackgroundValues::has_background_image() const
             return true;
     }
     return false;
-}
-
-static Optional<URL> resource_url(void const* pointer)
-{
-    auto const* value_data = static_cast<StyleValueFFI::StyleValueData const*>(pointer);
-    VERIFY(value_data);
-    if (value_data->tag == StyleValueFFI::StyleValueData::Tag::Url)
-        return url_from_rust_data(value_data->url._0->url, value_data->url._0->url_type, value_data->url._0->modifiers);
-    return {};
-}
-
-Optional<URL> ComputedValues::MaskValues::mask_source_url() const
-{
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(mask_image.pointer);
-    VERIFY(value);
-    if (value->tag == StyleValueFFI::StyleValueData::Tag::ValueList && value->value_list.values.length() == 1)
-        return resource_url(value->value_list.values.pointer[0].pointer);
-    return resource_url(value);
-}
-
-Optional<URL> ComputedValues::MaskValues::clip_path_value() const
-{
-    return resource_url(clip_path.pointer);
 }
 
 ComputedValues::ComputedValues() = default;

@@ -40,7 +40,6 @@ extern "C" {
 FlatPtr web_html_resolve_a_module_integrity_metadata(URL::FFI::RustUrl const&, EnvironmentSettingsObject const&);
 void web_html_fetch_a_classic_script(URL::FFI::RustUrl const&, EnvironmentSettingsObject&, RawScriptFetchOptions, u8 cors_setting, FlatPtr character_encoding, GC::Cell& on_complete);
 void web_html_fetch_a_classic_worker_script(URL::FFI::RustUrl const&, RawFetchClient, u8 destination, EnvironmentSettingsObject&, GC::Cell* perform_fetch, GC::Cell& on_complete);
-ClassicScript* web_html_fetch_a_classic_worker_imported_script(URL::FFI::RustUrl const&, EnvironmentSettingsObject&, GC::Cell* perform_fetch);
 bool web_html_classic_worker_imported_script_has_response(GC::Cell& fetch);
 void web_html_fetch_a_worklet_module_worker_script_graph(URL::FFI::RustUrl const&, RawFetchClient, u8 destination, u8 credentials_mode, EnvironmentSettingsObject&, GC::Cell* perform_fetch, GC::Cell& on_complete);
 void web_html_fetch_an_external_module_script_graph(URL::FFI::RustUrl const&, EnvironmentSettingsObject&, RawScriptFetchOptions, GC::Cell& on_complete);
@@ -59,9 +58,6 @@ bool web_html_compiled_script_cache_partition(Fetch::Infrastructure::Request con
 // Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/fetch_client.rs.
 void web_html_remote_environment_settings_ref(RemoteEnvironmentSettings const&);
 void web_html_remote_environment_settings_unref(RemoteEnvironmentSettings const&);
-
-// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/module_loading.rs.
-bool web_html_global_object_is_worklet_or_service_worker_global_scope(EnvironmentSettingsObject&);
 }
 
 static RawFetchClient raw_fetch_client(FetchClient const& fetch_client)
@@ -108,13 +104,6 @@ void web_html_script_base_url(Script& script, void* base_url, void (*on_url)(voi
         return;
     auto rust_url = script.base_url()->to_rust();
     on_url(base_url, &rust_url);
-}
-
-// Whether the global object of the settings object implements WorkletGlobalScope or ServiceWorkerGlobalScope.
-bool web_html_global_object_is_worklet_or_service_worker_global_scope(EnvironmentSettingsObject& settings_object)
-{
-    auto const& global_object = settings_object.global_object_impl();
-    return global_object.implements_interface("WorkletGlobalScope"_string) || global_object.implements_interface("ServiceWorkerGlobalScope"_string);
 }
 
 void web_html_run_on_fetch_script_complete(GC::Function<void(GC::Ptr<Script>)>& on_complete, Script* script)
@@ -201,15 +190,6 @@ void fetch_classic_script(URL::URL const& url, EnvironmentSettingsObject& settin
 void fetch_classic_worker_script(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete)
 {
     web_html_fetch_a_classic_worker_script(url.to_rust(), raw_fetch_client(fetch_client), static_cast<u8>(destination), settings_object, perform_fetch.ptr(), on_complete);
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
-WebIDL::ExceptionOr<GC::Ref<ClassicScript>> fetch_a_classic_worker_imported_script(URL::URL const& url, HTML::EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch)
-{
-    auto* script = web_html_fetch_a_classic_worker_imported_script(url.to_rust(), settings_object, perform_fetch.ptr());
-    if (!script)
-        return WebIDL::NetworkError::create("Network error"_utf16);
-    return GC::Ref { *script };
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-worker-script-tree

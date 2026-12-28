@@ -128,7 +128,6 @@ public:
     }
 
     bool is_anonymous() const { return has_identity_flag<RustFFI::NodeFlag::Anonymous>(); }
-    bool is_body() const { return has_identity_flag<RustFFI::NodeFlag::IsBody>(); }
     DOM::Node const* dom_node() const;
     DOM::Node* dom_node();
     // The identity of the DOM node this row belongs to, which names nothing for an anonymous row
@@ -151,9 +150,6 @@ public:
             return {};
         return static_cast<CSS::PseudoElement>(generated_for() - 1);
     }
-    bool is_generated_for_before_pseudo_element() const { return generated_for() == encode_generated_for(CSS::PseudoElement::Before); }
-    bool is_generated_for_after_pseudo_element() const { return generated_for() == encode_generated_for(CSS::PseudoElement::After); }
-    bool is_generated_for_backdrop_pseudo_element() const { return generated_for() == encode_generated_for(CSS::PseudoElement::Backdrop); }
     static constexpr u8 encode_generated_for(CSS::PseudoElement pseudo_element)
     {
         static_assert(static_cast<u8>(CSS::PseudoElement::UnknownWebKit) < 0xff);
@@ -163,9 +159,6 @@ public:
     // The StyleNodeID of the element or text node this row is bound to, or of the element it is
     // generated for, or 0.
     CSS::StyleNodeID style_node_id() const;
-    // The StyleNodeID a row bound to this DOM node records, or 0 for a node that has none.
-    static CSS::StyleNodeID style_node_of(DOM::Node const*);
-    static void dom_node_style_node_changed(DOM::Node&, CSS::StyleNodeID old_style_node);
 
     DOM::Document& document();
     DOM::Document const& document() const;
@@ -180,7 +173,6 @@ public:
     virtual bool is_node_with_style() const { return false; }
 
     bool is_inline_node() const { return kind() == RustFFI::NodeKind::InlineNode; }
-    bool is_table_wrapper() const { return kind() == RustFFI::NodeKind::TableWrapper; }
 
     template<typename T>
     bool fast_is() const = delete;
@@ -296,36 +288,28 @@ public:
     Optional<Utf16FlyString> view_transition_name() const { return style_group<CSS::ComputedValues::MiscInteractionValues>().view_transition_name_value(); }
     Color background_color() const { return style_group<CSS::ComputedValues::BackgroundValues>().background_color_value(color()); }
     bool has_background_image() const { return style_group<CSS::ComputedValues::BackgroundValues>().has_background_image(); }
-    // The computed backdrop-filter list, or a null handle for none.
-    CSS::RustStyleValueHandle backdrop_filter() const
-    {
-        auto const* list = static_cast<CSS::StyleValueFFI::StyleValueData const*>(style_group<CSS::ComputedValues::EffectsValues>().backdrop_filter.filter_list.pointer);
-        return list ? CSS::RustStyleValueHandle::retained(list) : CSS::RustStyleValueHandle {};
-    }
     CSS::MixBlendMode mix_blend_mode() const { return style_group<CSS::ComputedValues::EffectsValues>().mix_blend_mode_value(); }
     float opacity() const { return style_group<CSS::ComputedValues::EffectsValues>().opacity; }
     Color color() const { return style_group<CSS::ComputedValues::InheritedTextValues>().color_value(); }
     Gfx::FontCascadeList const& font_list() const { return style_group<CSS::ComputedValues::FontValues>().font_list_value(); }
 
     bool is_positioned() const;
-    bool is_absolutely_positioned() const;
     bool is_fixed_position() const;
-    bool is_sticky_position() const;
 
     void apply_style(CSS::InstalledStyle const&);
     void apply_animated_style(CSS::InstalledStyle const&, CSS::StyleEngineFFI::FfiAnimationInvalidation const&);
     void attach_style_resources();
-    // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values.
-    void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues);
+    // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values, and the
+    // caller knows the dom_node().
+    void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues, DOM::Node* dom_node);
 
     Gfx::Font const& first_available_font() const;
 
     bool is_scroll_container() const;
 
-    void set_computed_values(Layout::BegunRead const& read, NonnullRefPtr<CSS::ComputedValues const>);
     // Takes the record its DOM target installed, where it followed the target's record. The target still holds the
     // record it held before until the engine takes the new one in, so the render state compares the two.
-    void set_style_record_identity(CSS::InstalledStyle const&);
+    void set_style_record_identity(CSS::InstalledStyle const&, DOM::Element const& originating_element);
     // Whether the row shows a style the arena derived from its node's record, such as a body whose overflow went to
     // the viewport. set_style_record_identity() leaves such a row as it is, and only apply_style() derives it again.
     bool has_layout_derived_style() const { return m_has_layout_derived_style; }
@@ -348,7 +332,7 @@ private:
 
     void publish_style_record_to_node_data(CSS::InstalledStyle const&);
     void adopt_style_record_installed_by_render_state(CSS::InstalledStyle const&);
-    void did_update_style_record();
+    void did_update_style_record(DOM::Element const*);
 
     void clear_style_value_caches();
     CSS::ComputedValuesFFI::StyleRecordGroups const* m_style_record { nullptr };

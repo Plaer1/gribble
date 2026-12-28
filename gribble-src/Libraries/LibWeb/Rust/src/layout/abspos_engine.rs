@@ -219,6 +219,34 @@ pub(crate) struct AbsposEngine<'pass> {
     sees_scrolled_anchors: core::cell::Cell<bool>,
 }
 
+/// https://drafts.csswg.org/css-sizing-3/#definite
+/// "Additionally, the size of the containing block of an absolutely positioned element is always definite with respect
+///  to that element."
+const PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS: bool = true;
+
+/// Pending children laid out before any of them was placed, with the inputs each was laid out with, in the order they
+/// are placed in.
+#[derive(Default)]
+pub(crate) struct PendingChildrenLaidOutAhead {
+    children: std::collections::VecDeque<(usize, Node, std::sync::Arc<abspos_inputs::AbsposLayoutInputs>)>,
+    runs: formatting_context::ChildRunsLaidOutAhead,
+}
+
+impl PendingChildrenLaidOutAhead {
+    /// The layout of `node`, if it was laid out ahead with the inputs `inputs`.
+    fn take(
+        &mut self,
+        run: &FormattingContextRun,
+        node: Node,
+        inputs: &abspos_inputs::AbsposLayoutInputs,
+    ) -> Option<formatting_context::ChildLayout> {
+        let (index, _, inputs_laid_out_with) = self.children.pop_front_if(|(_, child, _)| *child == node)?;
+        (*inputs_laid_out_with == *inputs)
+            .then(|| self.runs.take(run, index))
+            .flatten()
+    }
+}
+
 impl<'pass> AbsposEngine<'pass> {
     pub(crate) fn for_run(run: &FormattingContextRun<'pass>) -> Self {
         Self {
@@ -291,34 +319,40 @@ impl<'pass> AbsposEngine<'pass> {
         }
     }
 
-    fn translation_between_payload_resting_spaces(&self, from_space: Node, to_space: Node) -> FfiCssPixelPoint {
-        if from_space == to_space || from_space.is_invalid() || to_space.is_invalid() {
-            return FfiCssPixelPoint::default();
+    fn payload_rect_in_entry_space(&self, mut rect: CssPixelRect, mut from: Node, mut to: Node) -> CssPixelRect {
+        if from.is_invalid() || to.is_invalid() {
+            return rect;
         }
-        let mut merge_point = from_space;
-        while merge_point != to_space && !self.pass.is_ancestor(merge_point, to_space, self.state.root()) {
-            merge_point = self.placement_containing_block(merge_point);
-            assert!(!merge_point.is_invalid());
+        // A pending fragment still holds its rects in its own writing mode until placement propagates them.
+        let frame = formatting_context::frame_established_by(&self.pass, from);
+        if frame != self.pass.frame
+            && let Some(cells) = self
+                .placed_box_fragments()
+                .cells_of_placed_containing_block(from, frame)
+        {
+            let size = frame.size_to_physical(cells.content_inline_size, cells.content_block_size);
+            rect = frame.rect_in(rect, self.pass.frame, size);
         }
-        let offset_relative_to_merge_point = |descendant: Node| {
-            let mut offset = FfiCssPixelPoint::default();
-            let mut current = descendant;
-            while current != merge_point {
-                let content_offset = self
-                    .placement_of(current)
-                    .map_or(FfiCssPixelPoint::default(), |placement| {
-                        placement.content_offset_in_containing_block
-                    });
-                offset = formatting_context::point_add(offset, content_offset);
-                current = self.placement_containing_block(current);
-                assert!(!current.is_invalid());
+        let mut from_offset = FfiCssPixelPoint::default();
+        let mut to_offset = FfiCssPixelPoint::default();
+        // Each containing block precedes the box it contains in tree order. Advancing the later box can't skip
+        // a common containing block, even when a fixed box skips a positioned ancestor.
+        while from != to {
+            let (space, offset) = if self.pass.is_before(from, to) {
+                (&mut to, &mut to_offset)
+            } else {
+                (&mut from, &mut from_offset)
+            };
+            if let Some(placement) = self.placement_of(*space) {
+                *offset = formatting_context::point_add(*offset, placement.content_offset_in_containing_block);
             }
-            offset
-        };
-        formatting_context::point_sub(
-            offset_relative_to_merge_point(from_space),
-            offset_relative_to_merge_point(to_space),
-        )
+            *space = self.placement_containing_block(*space);
+            assert!(!space.is_invalid());
+        }
+        let translation = formatting_context::point_sub(from_offset, to_offset);
+        rect.x += translation.x;
+        rect.y += translation.y;
+        rect
     }
 
     /// The fragments of the run this engine lays out boxes in, where its placements are kept.
@@ -695,8 +729,7 @@ impl AbsposEngine<'_> {
             .fragments
             .and_then(|fragments| fragments.find_anchor_candidate(anchor_box))
             .expect("an accepted anchor is placed in the draining subtree and propagated here");
-        let fold_into_entry_space =
-            self.translation_between_payload_resting_spaces(coordinate_space_box, entry_coordinate_space_box);
+        let rect = self.payload_rect_in_entry_space(rect, coordinate_space_box, entry_coordinate_space_box);
         // NB: Placement compensates only for the scroll of the default anchor, and shifts the anchors in its scroll
         //     container along with it, so only those are moved here, each by what moves the default anchor. The others
         //     stay where placement sees them.
@@ -715,10 +748,10 @@ impl AbsposEngine<'_> {
             CssPixelPoint::default()
         };
         CssPixelRect {
-            x: rect.x + fold_into_entry_space.x - entry_containing_block_geometry.content_origin_in_entry_space.x
+            x: rect.x - entry_containing_block_geometry.content_origin_in_entry_space.x
                 + entry_containing_block_geometry.padding_left
                 - scroll_offset.x,
-            y: rect.y + fold_into_entry_space.y - entry_containing_block_geometry.content_origin_in_entry_space.y
+            y: rect.y - entry_containing_block_geometry.content_origin_in_entry_space.y
                 + entry_containing_block_geometry.padding_top
                 - scroll_offset.y,
             width: rect.width,
@@ -3464,30 +3497,24 @@ impl<'pass> AbsposEngine<'pass> {
         node: Node,
         inputs: abspos_inputs::AbsposLayoutInputs,
         default_scroll_shift: Option<abspos_inputs::DefaultScrollShift>,
+        laid_out_ahead: &mut PendingChildrenLaidOutAhead,
     ) -> CssPixels {
         assert!(!self.facts(node).is_svg_box());
-        let (available_space, constraints) = out_of_flow_root_space(&inputs);
-        let cells = used_values::cells_before_sizing(&self.pass, node, constraints);
         let inputs = std::sync::Arc::new(inputs);
-
-        let laid_out = formatting_context::layout_inside_child_with_input_cells(
-            run,
-            None,
-            None,
-            node,
-            LayoutInput::new(
-                available_space,
-                constraints,
-                ParticipationInParentFormattingContext::AbsolutelyPositioned(inputs.clone()),
-            ),
-            cells,
-            None,
-            false,
-            // https://drafts.csswg.org/css-sizing-3/#definite
-            // "Additionally, the size of the containing block of an absolutely positioned element is always definite
-            //  with respect to that element."
-            true,
-        );
+        let laid_out = laid_out_ahead.take(run, node, &inputs).unwrap_or_else(|| {
+            let (cells, input) = self.run_request(node, inputs.clone());
+            formatting_context::layout_inside_child_with_input_cells(
+                run,
+                None,
+                None,
+                node,
+                input,
+                cells,
+                None,
+                false,
+                PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS,
+            )
+        });
         laid_out.report_percentage_block_size_dependency_of(run, node);
         let mut used_insets = laid_out
             .out_of_flow_root_used_insets()
@@ -3522,9 +3549,18 @@ impl<'pass> AbsposEngine<'pass> {
         // If the box overflows its inset-modified containing block even after applying position-try, the box's
         // visibility property computes to force-hidden.
         let anchor_style = StyleValues::for_node(&self.pass, node).anchor();
-        let hidden_by_position_visibility = anchor_style.position_visibility_no_overflow
-            && !anchor_style.position_visibility_always
-            && !self.margin_box_is_within_inset_modified_containing_block(node, &inputs, &metrics, used_insets);
+        // https://drafts.csswg.org/css-anchor-position-1/#valdef-position-visibility-anchor-visible
+        // If the box has a default anchor box but that anchor box is invisible or clipped by intervening boxes, the
+        // box's visibility property computes to force-hidden.
+        // FIXME: Hide the box where its default anchor box is clipped by intervening boxes too.
+        let default_anchor_is_invisible = || {
+            self.default_anchor(node)
+                .is_some_and(|anchor| self.style(anchor).visibility() != crate::css::css_enums::visibility::VISIBLE)
+        };
+        let hidden_by_position_visibility = !anchor_style.position_visibility_always
+            && ((anchor_style.position_visibility_no_overflow
+                && !self.margin_box_is_within_inset_modified_containing_block(node, &inputs, &metrics, used_insets))
+                || (anchor_style.position_visibility_anchors_visible && default_anchor_is_invisible()));
         // https://drafts.csswg.org/css-anchor-position-1/#position-area
         // The used value of any auto inset properties and auto margin properties resolves to 0.
         // https://drafts.csswg.org/css-anchor-position-1/#anchor-center
@@ -3582,11 +3618,85 @@ impl<'pass> AbsposEngine<'pass> {
         used_offset.block_offset + metrics.content_block_size() + metrics.border_box_bottom(collapsed)
     }
 
-    /// Lays out and places `child`, and returns the block end of its border box in its containing block.
+    /// The cells and the input of the run that lays out `node` with the inputs `inputs`.
+    fn run_request(
+        &self,
+        node: Node,
+        inputs: std::sync::Arc<abspos_inputs::AbsposLayoutInputs>,
+    ) -> (used_values::RootInputCells, LayoutInput) {
+        let (available_space, constraints) = out_of_flow_root_space(&inputs);
+        (
+            used_values::cells_before_sizing(&self.pass, node, constraints),
+            LayoutInput::new(
+                available_space,
+                constraints,
+                ParticipationInParentFormattingContext::AbsolutelyPositioned(inputs),
+            ),
+        )
+    }
+
+    /// Lays out those of the pending children `children` on several threads that find no stored layout, if they have
+    /// enough to lay out, without placing them. Leaves out the ones whose layout may depend on where others are placed,
+    /// and those whose containing block lays out its contents in another frame than this engine's.
+    pub(crate) fn lay_out_pending_children_ahead(
+        &self,
+        run: &FormattingContextRun<'pass>,
+        children: &[abspos_inputs::PendingAbsposChild],
+    ) -> PendingChildrenLaidOutAhead {
+        let mut requests =
+            parallel_layout::fork_candidates(&self.pass, children.iter().copied().enumerate(), |(_, child)| {
+                child.child_box
+            })
+            .into_iter()
+            .filter(|(_, child)| {
+                let style = StyleValues::for_node(&self.pass, child.child_box);
+                formatting_context::frame_established_by(&self.pass, child.containing_block()) == self.pass.frame
+                    && style.anchor().position_try_fallbacks.length == 0
+                    && !super::node_facts::node_uses_anchor_positioning(self.pass.arena().data(child.child_box))
+                    && !super::node_facts::style_sizes_use_anchor_functions(*style)
+            })
+            .map(|(index, mut child)| {
+                let node = child.child_box;
+                let inputs = std::sync::Arc::new(self.pending_child_layout_inputs(&mut child).0);
+                let (cells, input) = self.run_request(node, inputs.clone());
+                (index, node, inputs, cells, input)
+            });
+        let mut laid_out_ahead = PendingChildrenLaidOutAhead::default();
+        while let Some((index, node, inputs, cells, input)) = requests.next() {
+            let planned = formatting_context::plan_child_run(
+                run,
+                node,
+                input,
+                cells,
+                PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS,
+            );
+            if let formatting_context::PlannedChildRun::Job(job) = planned
+                && !job.reuses_stored_run()
+            {
+                let mut children = vec![(index, node, inputs)];
+                laid_out_ahead.runs = formatting_context::ChildRunsLaidOutAhead::lay_out_from_first_miss(
+                    run,
+                    (index, job),
+                    requests.map(|(index, node, inputs, cells, input)| {
+                        children.push((index, node, inputs));
+                        (index, node, cells, input)
+                    }),
+                    PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS,
+                );
+                laid_out_ahead.children = children.into();
+                break;
+            }
+        }
+        laid_out_ahead
+    }
+
+    /// Places `child`, with its layout in `laid_out_ahead` or else laid out here, and returns the block end of its
+    /// border box in its containing block.
     pub(crate) fn layout_pending_child(
         &self,
         run: &FormattingContextRun<'pass>,
         mut child: abspos_inputs::PendingAbsposChild,
+        laid_out_ahead: &mut PendingChildrenLaidOutAhead,
     ) -> CssPixels {
         let child_box = child.child_box;
         let position_option = self.determine_position_fallback_styles(&child);
@@ -3594,7 +3704,7 @@ impl<'pass> AbsposEngine<'pass> {
             let run = run.with_pass(engine.pass);
             let (mut inputs, default_scroll_shift) = engine.pending_child_layout_inputs(&mut child);
             inputs.position_option = position_option.choice;
-            engine.layout_element(&run, child_box, inputs, Some(default_scroll_shift))
+            engine.layout_element(&run, child_box, inputs, Some(default_scroll_shift), laid_out_ahead)
         })
     }
 
@@ -4095,11 +4205,10 @@ impl<'pass> AbsposEngine<'pass> {
         }
         let fragments = self.fragments?;
         let (rect, payload_space) = fragments.find_inline_containing_block_rect(child.inline_containing_block())?;
-        let fold_into_entry_space =
-            self.translation_between_payload_resting_spaces(payload_space, child.coordinate_space_box);
+        let rect = self.payload_rect_in_entry_space(rect, payload_space, child.coordinate_space_box);
         Some(CssPixelRect {
-            x: rect.x + fold_into_entry_space.x - containing_block_geometry.content_origin_in_entry_space.x,
-            y: rect.y + fold_into_entry_space.y - containing_block_geometry.content_origin_in_entry_space.y,
+            x: rect.x - containing_block_geometry.content_origin_in_entry_space.x,
+            y: rect.y - containing_block_geometry.content_origin_in_entry_space.y,
             width: rect.width,
             height: rect.height,
         })
@@ -4124,7 +4233,7 @@ impl<'pass> AbsposEngine<'pass> {
             .pass
             .committed_fragment_link(node)
             .and_then(|link| link.placement.default_scroll_shift());
-        self.layout_element(run, node, inputs, default_scroll_shift);
+        self.layout_element(run, node, inputs, default_scroll_shift, &mut Default::default());
     }
 
     fn compute_inset(
@@ -4227,8 +4336,9 @@ pub(crate) fn drain_abspos_with_placed_containing_blocks(
         if batch.is_empty() {
             break;
         }
+        let mut laid_out_ahead = formatting_context::lay_out_pending_abspos_children_ahead(&run, &batch);
         for entry in batch {
-            formatting_context::lay_out_pending_abspos_child(&run, entry);
+            formatting_context::lay_out_pending_abspos_child(&run, entry, &mut laid_out_ahead);
         }
     }
 }

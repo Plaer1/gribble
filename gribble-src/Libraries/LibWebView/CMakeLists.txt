@@ -5,8 +5,6 @@ set(SOURCES
     AudioServerActivity.cpp
     AudioServerControlClient.cpp
     AuthenticationStore.cpp
-    Authenticator.cpp
-    AuthenticatorManager.cpp
     BluetoothAdvertScanner.cpp
     Autocomplete.cpp
     AutocompleteMuxer.cpp
@@ -34,7 +32,6 @@ set(SOURCES
     ContentBlocking/ScriptletAdmission.cpp
     CookieJar.cpp
     CrashReport.cpp
-    CrashReportDiagnostics.cpp
     CrashReportOutbox.cpp
     CrashReportReview.cpp
     CrashReportStore.cpp
@@ -55,6 +52,7 @@ set(SOURCES
     DashboardStore.cpp
     Customization/UserscriptMetadata.cpp
     DisplayCaptureManager.cpp
+    DownloadRequestContext.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
     Extension.cpp
@@ -64,6 +62,7 @@ set(SOURCES
     ExtensionCookies.cpp
     ExtensionDownloads.cpp
     ExtensionIdentity.cpp
+    ExtensionIdle.cpp
     ExtensionPlaces.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
@@ -85,8 +84,6 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
-    HostDisplay.cpp
-    HybridSession.cpp
     HSTSStore.cpp
     Identity/Profile.cpp
     Identity/Policy.cpp
@@ -118,6 +115,7 @@ set(SOURCES
     PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
+    Passkeys.cpp
     PermissionManager.cpp
     PlatformAuthenticatorBackend.cpp
     PlatformFeatureDecisions.cpp
@@ -125,7 +123,6 @@ set(SOURCES
     ProcessManager.cpp
     ProcessResponsiveness.cpp
     ProcessSnapshot.cpp
-    SecurityKey.cpp
     TabDiscarder.cpp
     TabIndicators.cpp
     TabPerformanceStats.cpp
@@ -161,6 +158,7 @@ set(SOURCES
     SessionHistory.cpp
     SessionHistoryTraversalQueue.cpp
     Settings.cpp
+    SharedWorkerScriptFetch.cpp
     SiteCompatibility.cpp
     IndexedDBRegistry.cpp
     IndexedDBStore.cpp
@@ -227,7 +225,7 @@ elseif (LINUX)
 endif()
 
 if (NOT WIN32)
-    list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
+    list(APPEND SOURCES TerminalWebView.cpp)
 else()
     list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp ZoneIdentifierWindows.cpp)
 endif()
@@ -314,13 +312,25 @@ if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
     #     copies in the process bind to this one.
     target_link_options(LibWebView PRIVATE LINKER:--exclude-libs=liblibwebview_rust.a)
 endif()
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust LINKS_AK)
 
 get_target_property(_libwebview_rust_lib libwebview_rust IMPORTED_LOCATION)
-set_property(SOURCE Authenticator.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
-set_property(SOURCE AuthenticatorManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
-set_property(SOURCE HybridSession.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
-set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE AuthenticationStore.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE CrashReport.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE CrashReportReview.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE CrashReportSubmission.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE FileDownloader.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE Passkeys.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE PermissionManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE ReportSubmission.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE Settings.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE SystemDescription.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE TerminalWebView.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE UpdateCheck.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE Utilities.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE WebCompatReport.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE WebUI/CrashReportsUI.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE WebUI/SettingsUI.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 if (LINUX)
     set_property(SOURCE PlatformAuthenticatorBackendLinux.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 endif()

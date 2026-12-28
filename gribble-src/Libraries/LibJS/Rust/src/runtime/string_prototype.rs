@@ -11,16 +11,14 @@ use libjs_abi::Builtin;
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
-use crate::interpreter::vm::Vm;
+use crate::interpreter::vm::{StringReplacementSlot, Vm};
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
-#[cfg(feature = "jit")]
-use crate::runtime::abstract_operations::max_js_string_length;
 use crate::runtime::abstract_operations::{
     TemplateMatch, append_replacement_part, call, call_function_object, checked_js_string_length_product,
-    checked_js_string_length_sum, construct, replace_with_template, require_object_coercible,
+    checked_js_string_length_sum, construct, max_js_string_length, replace_with_template, require_object_coercible,
 };
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
@@ -362,29 +360,35 @@ impl StringPrototype {
     }
 
     /// `S.toLowerCase()` of the string `S`, which runs no code.
-    pub fn to_lowercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> Value {
+    pub fn to_lowercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> ThrowCompletionOr<Value> {
         let utf16_string = string.utf16_string();
         let view = Utf16View::of_string(&utf16_string);
         // OPTIMIZATION: An ASCII string without uppercase letters is its own lowercase form.
         if let Utf16View::Ascii(units) = view
             && !units.iter().any(u8::is_ascii_uppercase)
         {
-            return Value::from_string(string);
+            return Ok(Value::from_string(string));
         }
-        string_value(vm, view.to_lowercase())
+        let Some(mapped) = view.to_lowercase() else {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+        };
+        Ok(string_value(vm, mapped))
     }
 
     /// `S.toUpperCase()` of the string `S`, which runs no code.
-    pub fn to_uppercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> Value {
+    pub fn to_uppercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> ThrowCompletionOr<Value> {
         let utf16_string = string.utf16_string();
         let view = Utf16View::of_string(&utf16_string);
         // OPTIMIZATION: An ASCII string without lowercase letters is its own uppercase form.
         if let Utf16View::Ascii(units) = view
             && !units.iter().any(u8::is_ascii_lowercase)
         {
-            return Value::from_string(string);
+            return Ok(Value::from_string(string));
         }
-        string_value(vm, view.to_uppercase())
+        let Some(mapped) = view.to_uppercase() else {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+        };
+        Ok(string_value(vm, mapped))
     }
 
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<StringPrototype> {
@@ -1118,7 +1122,9 @@ impl StringPrototype {
         } else {
             NormalizationForm::NFKC
         };
-        let normalized = normalize(string.utf16_string_view(), form);
+        let Some(normalized) = normalize(string.utf16_string_view(), form) else {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+        };
 
         // 7. Return ns.
         Ok(Value::from_string(PrimitiveString::create(vm, normalized)))
@@ -1382,12 +1388,15 @@ impl StringPrototype {
             && string.length_in_utf16_code_units() >= 32
         {
             let slots = vm.string_replacement_slots(string, search_string, replacement);
+            let key = StringReplacementSlot::compressed_key([string, search_string, replacement]);
             for slot in slots {
-                let Some([source, needle, substitute, result]) = slot.0.get() else {
+                if slot.result.is_null() {
                     break;
-                };
-                if source == string && needle == search_string && substitute == replacement {
-                    return Ok(Value::from_string(result));
+                }
+                if slot.key.get() == key {
+                    return Ok(Value::from_string(
+                        slot.result.get().expect("a filled slot has a result"),
+                    ));
                 }
             }
             Some(slots)
@@ -1471,12 +1480,14 @@ impl StringPrototype {
             if let Some(slots) = slots {
                 // Keep the most recent substitutions first. Losing one result in a chain
                 // of replacements can otherwise make every later substitution miss too.
-                let mut entry = Some([string, search_string, replace_primitive_string, result]);
+                let mut key = StringReplacementSlot::compressed_key([string, search_string, replace_primitive_string]);
+                let mut value = result;
                 for slot in slots {
-                    entry = slot.0.replace(entry);
-                    if entry.is_none() {
-                        break;
-                    }
+                    key = slot.key.replace(key);
+                    let old = slot.result.get();
+                    slot.result.set(Some(value));
+                    let Some(old) = old else { break };
+                    value = old;
                 }
             }
             return Ok(Value::from_string(result));
@@ -2172,7 +2183,7 @@ impl StringPrototype {
         // 4. Let lowerText be the result of toLowercase(sText), according to the Unicode Default Case Conversion algorithm.
         // 5. Let L be CodePointsToString(lowerText).
         // 6. Return L.
-        Ok(Self::to_lowercase_string(vm, string))
+        Self::to_lowercase_string(vm, string)
     }
 
     // 22.1.3.29 String.prototype.toString ( ), https://tc39.es/ecma262/#sec-string.prototype.tostring
@@ -2186,7 +2197,7 @@ impl StringPrototype {
         // This method interprets a String value as a sequence of UTF-16 encoded code points, as described in 6.1.4.
         // It behaves in exactly the same way as String.prototype.toLowerCase, except that the String is mapped using the toUppercase algorithm of the Unicode Default Case Conversion.
         let string = primitive_string_from(vm)?;
-        Ok(Self::to_uppercase_string(vm, string))
+        Self::to_uppercase_string(vm, string)
     }
 
     // 22.1.3.31 String.prototype.toWellFormed ( ), https://tc39.es/ecma262/#sec-string.prototype.towellformed
@@ -2630,7 +2641,10 @@ fn transform_case(
     };
 
     // 10. Return CodePointsToString(newCodePoints).
-    Ok(new_code_points)
+    match new_code_points {
+        Some(mapped) => Ok(mapped),
+        None => vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]),
+    }
 }
 
 // 22.1.3.32.1 TrimString ( string, where ), https://tc39.es/ecma262/#sec-trimstring
@@ -2679,9 +2693,10 @@ fn create_html(vm: &Vm, string: Value, tag: &str, attribute: &str, value: Value)
     require_object_coercible(vm, string)?;
 
     // 2. Let S be ? ToString(str).
-    let str = string.to_utf16_string(vm)?;
+    let str = string.to_primitive_string(vm)?;
 
     // 3. Let p1 be the string-concatenation of "<" and tag.
+    let length = str.length_in_utf16_code_units() + 2 * tag.len() + "<></>".len();
     let mut builder = Utf16StringBuilder::new();
     builder.append_ascii("<");
     builder.append_ascii(tag);
@@ -2689,9 +2704,22 @@ fn create_html(vm: &Vm, string: Value, tag: &str, attribute: &str, value: Value)
     // 4. If attribute is not the empty String, then
     if !attribute.is_empty() {
         // a. Let V be ? ToString(value).
-        let value_string = value.to_utf16_string(vm)?;
+        let value_string = value.to_primitive_string(vm)?;
 
         // b. Let escapedV be the String value that is the same as V except that each occurrence of the code unit 0x0022 (QUOTATION MARK) in V has been replaced with the six code unit sequence "&quot;".
+        let value_length = value_string.length_in_utf16_code_units();
+        let length = checked_js_string_length_sum(
+            vm,
+            length + attribute.len() + 4,
+            value_length,
+            ErrorType::StringSizeMustNotOverflow,
+        )?;
+        let value = value_string.utf16_string_view();
+        if value_length > (max_js_string_length() - length) / 5 {
+            let quotes = value.code_units().filter(|&unit| unit == u16::from(b'"')).count();
+            checked_js_string_length_sum(vm, length, quotes * 5, ErrorType::StringSizeMustNotOverflow)?;
+        }
+
         // c. Set p1 to the string-concatenation of:
         // - p1
         // - the code unit 0x0020 (SPACE)
@@ -2702,7 +2730,7 @@ fn create_html(vm: &Vm, string: Value, tag: &str, attribute: &str, value: Value)
         // - the code unit 0x0022 (QUOTATION MARK)
         builder.append_ascii("=\"");
         // - escapedV
-        for code_unit in Utf16View::of_string(&value_string).code_units() {
+        for code_unit in value.code_units() {
             if code_unit == u16::from(b'"') {
                 builder.append_ascii("&quot;");
             } else {
@@ -2711,13 +2739,15 @@ fn create_html(vm: &Vm, string: Value, tag: &str, attribute: &str, value: Value)
         }
         // - the code unit 0x0022 (QUOTATION MARK)
         builder.append_ascii("\"");
+    } else {
+        checked_js_string_length_sum(vm, length, 0, ErrorType::StringSizeMustNotOverflow)?;
     }
 
     // 5. Let p2 be the string-concatenation of p1 and ">".
     builder.append_ascii(">");
 
     // 6. Let p3 be the string-concatenation of p2 and S.
-    builder.append(Utf16View::of_string(&str));
+    builder.append(str.utf16_string_view());
 
     // 7. Let p4 be the string-concatenation of p3, "</", tag, and ">".
     builder.append_ascii("</");
@@ -2728,48 +2758,44 @@ fn create_html(vm: &Vm, string: Value, tag: &str, attribute: &str, value: Value)
     Ok(string_value(vm, builder.to_utf16_string()))
 }
 
-/// OPTIMIZATION: The substrings of String.prototype.split, the first few of them on the stack, which the collector scans,
-///               and the others in a rooted list, made into an array in one step.
-struct SubstringList<'vm> {
-    first_substrings: [Value; SubstringList::STACK_CAPACITY],
-    length: usize,
-    other_substrings: MarkedVec<'vm, Value>,
+/// OPTIMIZATION: The strings that String.prototype.split and String.prototype.match answer, made into an array in one
+///               step. The last few of them are on the stack, which the collector scans, and move to a rooted list
+///               together when there is no room for another.
+pub(super) struct SubstringList<'vm> {
+    earlier_substrings: MarkedVec<'vm, Value>,
+    last_substrings: [Value; SubstringList::STACK_CAPACITY],
+    last_substring_count: usize,
 }
 
 impl<'vm> SubstringList<'vm> {
     const STACK_CAPACITY: usize = 16;
 
-    fn new(vm: &'vm Vm) -> Self {
+    pub(super) fn new(vm: &'vm Vm) -> Self {
         Self {
-            first_substrings: [Value::UNDEFINED; Self::STACK_CAPACITY],
-            length: 0,
-            other_substrings: MarkedVec::new(vm),
+            earlier_substrings: MarkedVec::new(vm),
+            last_substrings: [Value::UNDEFINED; Self::STACK_CAPACITY],
+            last_substring_count: 0,
         }
     }
 
     fn len(&self) -> usize {
-        self.length
+        self.earlier_substrings.len() + self.last_substring_count
     }
 
-    fn push(&mut self, substring: Gc<PrimitiveString>) {
-        if self.length < Self::STACK_CAPACITY {
-            self.first_substrings[self.length] = Value::from_string(substring);
-        } else {
-            self.other_substrings.push(Value::from_string(substring));
+    pub(super) fn push(&mut self, substring: Gc<PrimitiveString>) {
+        if self.last_substring_count == Self::STACK_CAPACITY {
+            self.earlier_substrings.extend_from_slice(&self.last_substrings);
+            self.last_substring_count = 0;
         }
-        self.length += 1;
+        self.last_substrings[self.last_substring_count] = Value::from_string(substring);
+        self.last_substring_count += 1;
     }
 
     // 7.3.16 CreateArrayFromList ( elements ), https://tc39.es/ecma262/#sec-createarrayfromlist
-    fn into_array(self, vm: &Vm, realm: Gc<Realm>) -> Value {
-        if self.length <= Self::STACK_CAPACITY {
-            return Value::from_object(
-                Array::create_from(vm, realm, &self.first_substrings[..self.length]).upcast::<Object>(),
-            );
-        }
-        let elements = MarkedVec::with_capacity(vm, self.length);
-        elements.extend_from_slice(&self.first_substrings);
-        elements.extend_from_slice(&self.other_substrings.values());
-        Value::from_object(Array::create_from_list(vm, realm, &elements).upcast::<Object>())
+    pub(super) fn into_array(self, vm: &Vm, realm: Gc<Realm>) -> Value {
+        let array = Array::create(vm, realm, 0, None).must();
+        let last_substrings = &self.last_substrings[..self.last_substring_count];
+        array.set_packed_indexed_property_elements_from_parts(&[&self.earlier_substrings.values(), last_substrings]);
+        Value::from_object(array.upcast::<Object>())
     }
 }

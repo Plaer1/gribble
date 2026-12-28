@@ -33,7 +33,7 @@ pub(super) fn is_lazy(value: Option<Utf16StringUnits<'_>>) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#will-lazy-load-element-steps
-pub(super) fn will_lazy_load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn will_lazy_load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // 1. If scripting is disabled for element, then return false.
     // NOTE: This is an anti-tracking measure, because if a user agent supported lazy loading when scripting is
     //       disabled, it would still be possible for a site to track a user's approximate scroll position throughout a
@@ -78,13 +78,10 @@ pub unsafe fn process_lazy_load_intersection_observer_entry(
     is_intersecting: bool,
 ) {
     let main_thread = &mut MainThread::of(cx);
-    // SAFETY: Guaranteed by the caller.
-    let (document, target) = unsafe {
-        (
-            NodeRef::from_cell(document, main_thread),
-            NodeRef::from_cell(target, main_thread),
-        )
-    };
+    let (document, target) = (
+        NodeRef::from_cell(document, main_thread),
+        NodeRef::from_cell(target, main_thread),
+    );
     let is_iframe = target.class_id() == NodeClassId::HTMLIFrameElement;
 
     // 1. Let resumptionSteps be null.

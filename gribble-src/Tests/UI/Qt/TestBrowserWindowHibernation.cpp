@@ -719,10 +719,10 @@ public:
             return false;
         auto after = live->view().session_history_snapshot();
         auto const& before = m_history_before_capture->entries;
-        if (before.size() != after.entries.size())
+        if (!after.has_value() || before.size() != after->entries.size())
             return false;
         for (size_t index = 0; index < before.size(); ++index) {
-            if (before[index].scroll_position_data.viewport_scroll_position != after.entries[index].scroll_position_data.viewport_scroll_position)
+            if (before[index].scroll_position_data.viewport_scroll_position != after->entries[index].scroll_position_data.viewport_scroll_position)
                 return false;
         }
         return true;

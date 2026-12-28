@@ -28,6 +28,9 @@ use crate::css::custom_properties::{
 use crate::css::rule::CompiledFunction;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData, custom_property_references};
 use custom_property_environments::{CustomPropertyName, retained_store};
+pub(super) use libweb_css_parser::css::style::{
+    substituted_tokens, unresolved_reading_attributes, value_reads_attributes,
+};
 
 static EMPTY_CUSTOM_FUNCTIONS: CustomFunctionRegistry<'static> = CustomFunctionRegistry::empty();
 
@@ -347,18 +350,6 @@ pub(super) fn engine_resolution_context<'a>(
     }
 }
 
-/// The token stream a written value substitutes: itself, or the shorthand a longhand pending its
-/// substitution takes its part of.
-fn substituted_tokens(value: &StyleValueData) -> &StyleValueData {
-    match value {
-        StyleValueData::PendingSubstitution {
-            original_shorthand_value,
-            ..
-        } => substituted_tokens(original_shorthand_value.data()),
-        value => value,
-    }
-}
-
 /// Custom property names, sorted and without duplicates.
 pub(crate) type CustomPropertyNames = Arc<[Arc<[u16]>]>;
 
@@ -431,7 +422,7 @@ fn substitutes(value: &StyleValueData) -> bool {
 /// Which nodes of the graph `edges` describes lie on a cycle of it, one with an edge to itself among them. Those are the
 /// nodes of a strongly connected component of more than one node, which Tarjan's algorithm finds in time linear in the
 /// nodes and edges. It walks with a stack of its own, as a chain may be as long as a page likes.
-fn nodes_on_a_cycle(edges: &[Vec<usize>]) -> Vec<bool> {
+pub(super) fn nodes_on_a_cycle(edges: &[Vec<usize>]) -> Vec<bool> {
     // The order each node was first seen in, from 1, and the earliest such order on the walk's stack that it reaches.
     let mut order = vec![0usize; edges.len()];
     let mut lowest = vec![0usize; edges.len()];
@@ -494,19 +485,6 @@ pub(super) fn sorted_custom_property_names(mut names: Vec<Arc<[u16]>>) -> Custom
     names.sort_unstable();
     names.dedup();
     names.into()
-}
-
-/// Whether a written value substitutes `attr()`, which reads the element's attributes.
-pub(super) fn value_reads_attributes(value: &StyleValueData) -> bool {
-    unresolved_reading_attributes(value).is_some()
-}
-
-/// The tokens a written value substitutes, where they substitute `attr()`.
-pub(super) fn unresolved_reading_attributes(value: &StyleValueData) -> Option<&crate::css::style_value::UnresolvedBox> {
-    match substituted_tokens(value) {
-        StyleValueData::Unresolved(unresolved) if unresolved.presence().attr => Some(unresolved),
-        _ => None,
-    }
 }
 
 /// Whether a written value substitutes `inherit()`, which reads the custom-property environment
@@ -974,7 +952,7 @@ impl RetainedState {
             let fly_name = ak::Utf16FlyString::from_utf16(name.to_utf16().as_ref());
             let names = crate::css::custom_properties::custom_properties_a_substitution_reads(
                 &resolution_context.inputs,
-                &fly_name,
+                crate::css::custom_properties::SubstitutedProperty::Custom(fly_name),
                 unresolved,
                 &mut environment,
             );

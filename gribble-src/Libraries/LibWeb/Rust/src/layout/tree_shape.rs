@@ -223,6 +223,17 @@ impl<'a> ShapeWriter<'a> {
         self.write_identity(|data| &mut data.element_facts, facts);
     }
 
+    /// Unlike the facts a row is built with, whether its element skips its contents changes with its style and with
+    /// whether it is relevant to the user.
+    pub(crate) fn set_skips_contents(&mut self, skips_contents: bool) {
+        let facts = self.data.element_facts.get();
+        let bit = super::node_data::ElementFact::SkipsContents as u8;
+        self.write(
+            |data| &mut data.element_facts,
+            if skips_contents { facts | bit } else { facts & !bit },
+        );
+    }
+
     pub(crate) fn set_flags(&mut self, flags: u32) {
         if (self.data.flags.get() ^ flags) & NodeFlag::IDENTITY != 0 {
             self.write_identity(|data| &mut data.flags, flags);
@@ -403,7 +414,7 @@ mod tests {
         for _ in 0..rows {
             arena.allocate_unbound();
         }
-        let (clone, bytes) = crate::css::style::pipeline::allocation_count::count_live_bytes(|| arena.clone());
+        let (clone, bytes) = libweb_test_allocations::count_live_bytes(|| arena.clone());
         drop(clone);
         bytes
     }

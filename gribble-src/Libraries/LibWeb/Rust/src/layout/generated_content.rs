@@ -15,6 +15,7 @@ use crate::css::counter_representation::{
     CounterStyle, decimal, generate_a_counter_representation, resolve_counter_style_value,
 };
 use crate::css::css_enums::keyword;
+use crate::css::style::column::BitColumn;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{COUNTER_FUNCTION_COUNTER, StyleValueData};
 use crate::css::style_value::{ContentPayload, CounterPayload};
@@ -58,6 +59,10 @@ pub(crate) struct GeneratedContent {
     accessible_texts: crate::cow_map::CowMap<CounterOwner, Vec<u16>>,
     /// Owners whose generated content can change when a counter value changes.
     owners_showing_counter_values: crate::cow_map::CowSet<CounterOwner>,
+    /// Whether a content named the `list-item` counter, which only list markers show otherwise.
+    any_content_named_list_item_counter: bool,
+    /// The elements that could own something in the tables above, themselves or through a pseudo-element, by slot.
+    elements_with_content: BitColumn,
 }
 
 impl GeneratedContent {
@@ -71,6 +76,10 @@ impl GeneratedContent {
         !self.owners_showing_counter_values.is_empty()
     }
 
+    pub(crate) fn any_content_named_list_item_counter(&self) -> bool {
+        self.any_content_named_list_item_counter
+    }
+
     /// Whether the content `owner` last resolved to shows the value of a counter, which a counter changing before it
     /// changes: a `counter()` or `counters()` of its content, or the counter style its marker shows, that represents
     /// some values differently.
@@ -82,8 +91,10 @@ impl GeneratedContent {
     pub(crate) fn note_content(&mut self, owner: CounterOwner, record: ContentRecord) {
         let ContentRecord {
             shows_counter_value,
+            names_list_item_counter,
             accessible_text,
         } = record;
+        self.any_content_named_list_item_counter |= names_list_item_counter;
         match accessible_text {
             AccessibleText::Unchanged => {}
             AccessibleText::Remove => {
@@ -93,12 +104,14 @@ impl GeneratedContent {
                 if text.is_empty() {
                     self.accessible_texts.remove(&owner);
                 } else {
+                    self.elements_with_content.set(owner.element.element_slot(), true);
                     self.accessible_texts.insert(owner, text);
                 }
             }
             AccessibleText::Pending => unreachable!("a content is recorded once its accessible text is known"),
         }
         if shows_counter_value {
+            self.elements_with_content.set(owner.element.element_slot(), true);
             self.owners_showing_counter_values.insert(owner);
         } else {
             self.owners_showing_counter_values.remove(&owner);
@@ -109,15 +122,13 @@ impl GeneratedContent {
     pub(crate) fn forget(&mut self, element: StyleNodeID) {
         // NB: One lookup per owner, not a walk over every pseudo-element of the document: a removed
         //     subtree retires its identities one at a time.
-        if !self.accessible_texts.is_empty() {
-            for owner in CounterOwner::every_owner_of(element) {
-                self.accessible_texts.remove(&owner);
-            }
+        let (had_content, _) = self.elements_with_content.set(element.element_slot(), false);
+        if !had_content {
+            return;
         }
-        if self.any_content_shows_counter_value() {
-            for owner in CounterOwner::every_owner_of(element) {
-                self.owners_showing_counter_values.remove(&owner);
-            }
+        for owner in CounterOwner::every_owner_of(element) {
+            self.accessible_texts.remove(&owner);
+            self.owners_showing_counter_values.remove(&owner);
         }
     }
 }
@@ -127,6 +138,8 @@ impl GeneratedContent {
 #[derive(Clone)]
 pub(crate) struct ContentRecord {
     pub(crate) shows_counter_value: bool,
+    /// Whether the content names the `list-item` counter in a `counter()` or `counters()`.
+    pub(crate) names_list_item_counter: bool,
     pub(crate) accessible_text: AccessibleText,
 }
 
@@ -639,6 +652,7 @@ mod tests {
         let mut generated_content = GeneratedContent::default();
         let mut record = ContentRecord {
             shows_counter_value: true,
+            names_list_item_counter: false,
             accessible_text: AccessibleText::Set(vec![42]),
         };
         generated_content.note_content(owner, record.clone());

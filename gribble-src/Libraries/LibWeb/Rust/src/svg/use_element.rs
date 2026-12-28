@@ -11,14 +11,15 @@ use crate::css::css_enums::keyword;
 use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
 use crate::css::style_value::StyleValueData;
+use crate::dom::attributes::changed_attribute_value;
 use crate::dom::attributes::{remove_an_attribute_by_name, set_an_attribute_value};
 use crate::dom::clone::{Cloning, clone_a_node};
 use crate::dom::cssom_view::host_of;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
-use crate::dom::hooks::{self, HookException, IsSubtreeRoot};
+use crate::dom::entry_node::EntryNode;
+use crate::dom::hooks::{HookException, IsSubtreeRoot};
 use crate::dom::id_map::get_an_element_by_id;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DocumentReadyState, NodeMember, NodePointer};
 use crate::dom::node_ref::{NodeRef, RawNodeRef, RawNullableNodeRef};
@@ -27,19 +28,19 @@ use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rare_extras::{ensure_svg_extras, svg_extras};
 use crate::dom::remove::remove_all_children;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
+use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::slots::set_uses_document_style_sheets;
 use crate::dom::strings::BorrowedString;
 use crate::dom::trace::WrappableMember;
 use crate::editing::document_editing::WeakNode;
-use crate::html::body::changed_attribute_value;
 use crate::html::hyperlink::href_or_xlink_href_value;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute, in_quirks_mode};
-use crate::html::speculative_html_parser::{document_base_url, document_url};
 use crate::html::style_element::StyleCore;
 use crate::stage::MainThread;
 use crate::svg::referrers::{
-    DocumentReferrers, LayoutTreeRebuild, MarkerIds, set_referenced_marker_ids, web_svg_request_layout_tree_rebuild,
+    DocumentReferrers, LayoutTreeRebuild, ReferencingStyle, ResourceIds, set_referenced_resource_ids,
+    web_svg_request_layout_tree_rebuild,
 };
 use crate::svg::svg_image_element::ImageElementState;
 use crate::svg::svg_svg_element::ActiveSvgView;
@@ -51,8 +52,6 @@ use libgc_api::Trace;
 use liburl_rust::Url;
 use liburl_rust::url::{ExcludeFragment, percent_decode_bytes};
 use std::collections::{HashMap, HashSet};
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     /// The resource document that `use_element` fetches `url`, which has no fragment, into, shared with every use
@@ -88,10 +87,10 @@ impl Dimension {
         }
     }
 
-    fn attribute_name(self) -> usize {
+    fn attribute_name(self) -> BorrowedString<'static> {
         match self {
-            Self::Width => WIDTH,
-            Self::Height => HEIGHT,
+            Self::Width => const { BorrowedString::constant("width") },
+            Self::Height => const { BorrowedString::constant("height") },
         }
     }
 
@@ -381,16 +380,7 @@ fn instance_root(use_element: NodeRef) -> Option<NodeRef> {
         .find(|child| child.class_id().is_a(NodeClassId::SVGElement))
 }
 
-/// The steps that run once a new use element is made.
-///
-/// # Safety
-///
-/// The use element must be new and live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_use_element_initialize(use_element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, use_element) = unsafe { main_thread_and_node(use_element) };
-    let main_thread = &mut main_thread;
+pub(crate) fn creation_steps(main_thread: &mut MainThread<'_>, use_element: NodeRef) {
     ensure_svg_use(main_thread, use_element, || {
         SvgUse::UseElement(UseElementState {
             element_instances: InstancesField::new(),
@@ -412,7 +402,7 @@ pub unsafe extern "C" fn rust_svg_use_element_initialize(use_element: &NodeCell)
     //       This doesn't actually match other browsers, and there's a spec issue to change it.
     //       Spec bug: https://github.com/w3c/svgwg/issues/875
     // The user agent must create a use-element shadow tree whose host is the ‘use’ element itself
-    hooks::create_user_agent_shadow_root(main_thread, use_element, false);
+    create_user_agent_shadow_root(main_thread, use_element, false);
 }
 
 fn register_for_referenced_element_changes(main_thread: &mut MainThread<'_>, use_element: NodeRef) {
@@ -599,11 +589,9 @@ fn process_the_url(main_thread: &mut MainThread<'_>, use_element: NodeRef, href:
     // it with the document base URL. If all parts other than the target fragment are equal, this is
     // a same-document URL reference, and processing the URL must continue as indicated in Identifying
     // the target element with the current document as the referenced document.
-    let href = hooks::encoding_parse_url(
-        main_thread,
-        node_containing_reference(use_element),
-        &href.unwrap_or_default(),
-    );
+    let href = node_containing_reference(use_element)
+        .document_object()
+        .encoding_parse_url(href.unwrap_or_default().as_units());
     let is_same_document = href
         .as_ref()
         .is_some_and(|href| is_referenced_element_same_document(use_element, href));
@@ -627,8 +615,8 @@ fn process_the_url(main_thread: &mut MainThread<'_>, use_element: NodeRef, href:
 fn is_referenced_element_same_document(use_element: NodeRef, href: &Url) -> bool {
     let document = node_containing_reference(use_element).document();
     let href = href.serialize(ExcludeFragment::Yes);
-    document_base_url(document.cell()).serialize(ExcludeFragment::Yes) == href
-        || document_url(document.cell()).serialize(ExcludeFragment::Yes) == href
+    document.document_object().base_url().serialize(ExcludeFragment::Yes) == href
+        || document.document_core().url.get().serialize(ExcludeFragment::Yes) == href
 }
 
 fn references(use_element: NodeRef, svg_element: NodeRef) -> bool {
@@ -636,7 +624,7 @@ fn references(use_element: NodeRef, svg_element: NodeRef) -> bool {
     referenced_element(use_element).is_some_and(|to_clone| to_clone.is_inclusive_ancestor_of(svg_element))
 }
 
-fn svg_element_changed(main_thread: &mut MainThread<'_>, use_element: NodeRef, svg_element: NodeRef) {
+fn referenced_svg_element_changed(main_thread: &mut MainThread<'_>, use_element: NodeRef, svg_element: NodeRef) {
     if !use_state(use_element).reclone_pending.get() && references(use_element, svg_element) {
         request_reclone(main_thread, use_element);
     }
@@ -697,6 +685,9 @@ fn svg_element_removed(main_thread: &mut MainThread<'_>, use_element: NodeRef, s
 
 /// The decoded fragment identifier `fragment`, as the URL serializes it.
 pub(crate) fn decode_fragment_identifier(fragment: &str) -> Vec<u16> {
+    if !fragment.contains('%') {
+        return fragment.encode_utf16().collect();
+    }
     String::from_utf8_lossy(&percent_decode_bytes(fragment.as_bytes()))
         .encode_utf16()
         .collect()
@@ -786,14 +777,9 @@ fn fetch_the_document(use_element: NodeRef, mut url: Url) {
 }
 
 /// Runs the steps of `use_element` for the end of the fetch of its resource document.
-///
-/// # Safety
-///
-/// The use element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_use_element_resource_document_done(use_element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, use_element) = unsafe { main_thread_and_node(use_element) };
+pub extern "C" fn rust_svg_use_element_resource_document_done(use_element: EntryNode<'_>) {
+    let (mut main_thread, use_element) = use_element.enter();
     // NB: Only a connected use element builds its shadow tree; the insertion steps build it otherwise.
     if use_element.is_connected() {
         let to_clone = referenced_element(use_element);
@@ -869,7 +855,7 @@ fn override_size_of_instance_root(
     //     the value of its corresponding element again.
     // NB: An attribute that isn't a valid value of the property leaves the property auto, as the keyword itself does.
     let element = as_element(main_thread, use_element);
-    if let Some(value) = attribute(element, name) {
+    if let Some(value) = attribute(element, name.raw()) {
         let parsed_value = parse_attribute_as_css_value(
             in_quirks_mode(element),
             true,
@@ -880,18 +866,17 @@ fn override_size_of_instance_root(
             |parsed_value| !matches!(&*parsed_value, StyleValueData::Keyword { keyword } if *keyword == keyword::AUTO),
         ) {
             let value = value.to_utf16_string();
-            set_an_attribute_value(main_thread, instance_root, name, value, 0, 0);
+            set_an_attribute_value(main_thread, instance_root, name, value, None, None);
             return;
         }
     }
     let corresponding_value = corresponding_element_of_instance_root(use_element).and_then(|corresponding_element| {
-        attribute(as_element(main_thread, corresponding_element), name).map(|value| value.to_utf16_string())
+        attribute(as_element(main_thread, corresponding_element), name.raw()).map(|value| value.to_utf16_string())
     });
     match corresponding_value {
-        Some(value) => set_an_attribute_value(main_thread, instance_root, name, value, 0, 0),
+        Some(value) => set_an_attribute_value(main_thread, instance_root, name, value, None, None),
         None => {
-            // SAFETY: The interned local name lives for as long as the program does.
-            remove_an_attribute_by_name(main_thread, instance_root, unsafe { BorrowedString::from_raw(name) });
+            remove_an_attribute_by_name(main_thread, instance_root, name);
         }
     }
 }
@@ -988,14 +973,9 @@ fn would_create_circular_reference_from(target: NodeRef, visited: &mut HashSet<N
 
 /// Runs the steps of `use_element` for its preparation for its style computation, which clone its shadow tree anew
 /// where it waits for that.
-///
-/// # Safety
-///
-/// The use element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_use_element_prepare_for_style_computation(use_element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, use_element) = unsafe { main_thread_and_node(use_element) };
+pub extern "C" fn rust_svg_use_element_prepare_for_style_computation(use_element: EntryNode<'_>) {
+    let (mut main_thread, use_element) = use_element.enter();
     if use_state(use_element).reclone_pending.get() {
         let to_clone = referenced_element(use_element);
         clone_element_tree_as_our_shadow_tree(&mut main_thread, use_element, to_clone);
@@ -1093,7 +1073,7 @@ fn update_use_elements_that_reference(main_thread: &mut MainThread<'_>, element:
         if is_loading {
             svg_element_changed_before_parsing_complete(use_element, element);
         } else {
-            svg_element_changed(main_thread, use_element, element);
+            referenced_svg_element_changed(main_thread, use_element, element);
         }
     });
 }
@@ -1112,44 +1092,25 @@ fn remove_from_use_elements_that_reference(main_thread: &mut MainThread<'_>, ele
 
 /// Has the element instances of `element`, an SVG element that changed, and the use elements that reference it, follow
 /// the change.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_element_changed(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    invalidate_element_instances(&mut main_thread, element, ElementInstancesToInvalidate::All);
-    update_use_elements_that_reference(&mut main_thread, element);
+pub(super) fn svg_element_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    invalidate_element_instances(main_thread, element, ElementInstancesToInvalidate::All);
+    update_use_elements_that_reference(main_thread, element);
 }
 
 /// Has the use elements that reference `element`, an SVG element that was inserted, follow the insertion.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_element_inserted(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    update_use_elements_that_reference(&mut main_thread, element);
+pub(super) fn svg_element_inserted(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    update_use_elements_that_reference(main_thread, element);
 }
 
 /// Runs the removing steps of `element`, an SVG element that was removed from the tree whose root is `old_root`, for
 /// the markers it names, its element instances and the use elements that reference it. Answers whether the element was
 /// referenceable, rather than in or under the shadow tree of a use element.
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_element_removed(element: &NodeCell, old_root: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: The old root is live.
-    let old_root = unsafe { NodeRef::from_cell(old_root, &main_thread) };
-    set_referenced_marker_ids(&mut main_thread, element, MarkerIds::default());
+pub(super) fn svg_element_removed_from_tree(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    old_root: NodeRef,
+) -> bool {
+    set_referenced_resource_ids(main_thread, element, ReferencingStyle::Element, ResourceIds::default());
 
     let root = element.root();
     // NB: The entry of any other element instance that leaves its shadow tree does nothing until a prune drops it.
@@ -1172,8 +1133,8 @@ pub unsafe extern "C" fn rust_svg_element_removed(element: &NodeCell, old_root: 
     }
 
     if !root.is_shadow_root() {
-        remove_from_use_elements_that_reference(&mut main_thread, element, old_root);
+        remove_from_use_elements_that_reference(main_thread, element, old_root);
     }
-    invalidate_element_instances(&mut main_thread, element, ElementInstancesToInvalidate::InDocument);
+    invalidate_element_instances(main_thread, element, ElementInstancesToInvalidate::InDocument);
     true
 }

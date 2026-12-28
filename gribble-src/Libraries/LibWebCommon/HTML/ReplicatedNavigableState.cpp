@@ -131,7 +131,6 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::ReplicatedNavigableState const
     TRY(encoder.encode(state.active_document_url));
     TRY(encoder.encode(state.active_document_origin));
     TRY(encoder.encode(state.active_document_sandboxing_flag_set));
-    TRY(encoder.encode(state.active_document_iframe_referrer_policy));
     TRY(encoder.encode(state.active_document_is_fully_active));
     TRY(encoder.encode(state.active_window_has_sticky_activation));
     TRY(encoder.encode(state.top_level_creation_url));
@@ -161,7 +160,6 @@ ErrorOr<Web::HTML::ReplicatedNavigableState> decode(Decoder& decoder)
         .active_document_url = TRY(decoder.decode<URL::URL>()),
         .active_document_origin = TRY(decoder.decode<URL::Origin>()),
         .active_document_sandboxing_flag_set = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),
-        .active_document_iframe_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
         .active_document_is_fully_active = TRY(decoder.decode<bool>()),
         .active_window_has_sticky_activation = TRY(decoder.decode<bool>()),
         .top_level_creation_url = TRY(decoder.decode<URL::URL>()),
@@ -180,25 +178,6 @@ ErrorOr<Web::HTML::ReplicatedNavigableState> decode(Decoder& decoder)
         .delays_the_load_event_of_its_container = TRY(decoder.decode<bool>()),
         .compositor_context_id = TRY(decoder.decode<Optional<Web::CompositorContextId>>()),
         .natural_size_of_active_document = TRY(decode_natural_size(decoder)),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::RemoteNavigableDescriptor const& descriptor)
-{
-    TRY(encoder.encode(descriptor.id));
-    TRY(encoder.encode(descriptor.parent_id));
-    TRY(encoder.encode(descriptor.replicated_state));
-    return {};
-}
-
-template<>
-ErrorOr<Web::HTML::RemoteNavigableDescriptor> decode(Decoder& decoder)
-{
-    return Web::HTML::RemoteNavigableDescriptor {
-        .id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
-        .parent_id = TRY(decoder.decode<Optional<Web::HTML::CrossProcessId>>()),
-        .replicated_state = TRY(decoder.decode<Web::HTML::ReplicatedNavigableState>()),
     };
 }
 

@@ -25,24 +25,26 @@
 //! The source code of a script's record is registered with the script registry of its responsible document
 //! (script_registry.rs), which DevTools reads it from.
 
+use crate::bindings::global_object::realm_window_associated_document;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ForeignCellSlot, Gc, Module, Object, ParserError, Realm,
-    Script, ScriptOrModule, SourceCode, SourceTextModule, Trace, Utf16View, Value, Vm, create_text_module,
-    parse_json_module,
+    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ForeignCellSlot, Gc, Module, Object, ParserError,
+    ProgramType, Realm, RecordedCell, Script, ScriptOrModule, SourceCode, SourceTextModule, Trace, Utf16View, Value,
+    Vm, create_text_module, parse_json_module,
 };
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{Ref, cell_from_abi, with_temporary_execution_context};
+use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::world::with_call_context;
-use crate::css::css_style_sheet::CSSStyleSheet;
+use crate::css::css_rule::on_main_thread;
+use crate::css::css_style_sheet::{CSSStyleSheet, CSSStyleSheetInit, MediaListOrDOMString};
 use crate::html::environments::is_scripting_disabled;
 use crate::html::script_compilation::ScriptCompilation;
 use crate::html::script_fetch_options::ScriptFetchOptions;
@@ -86,31 +88,28 @@ unsafe extern "C" {
         source_length: usize,
     );
 
-    /// Steps 5 and 6 of creating a CSS module script: a new constructed CSSStyleSheet for the responsible document of
-    /// the settings object, whose rules are replaced with the source, which the caller lends.
-    fn web_html_create_css_module_script_style_sheet(settings_object: *mut c_void, source: usize) -> *mut c_void;
 }
 
 /// What an HTML::Script holds of JavaScript.
 #[derive(Trace)]
 pub(crate) struct ScriptJavaScriptState {
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-record
-    record: Cell<ScriptOrModule>,
+    record: RecordedCell<ScriptOrModule>,
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-parse-error
-    parse_error: Cell<Value>,
+    parse_error: RecordedCell<Value>,
 
     /// The line and column of the parse error, if it is a syntax error of the script's source.
     /// NB: A parse error is created before the script runs, so it has no source location of its own.
     parse_error_position: Cell<Option<(u32, u32)>>,
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
-    error_to_rethrow: Cell<Value>,
+    error_to_rethrow: RecordedCell<Value>,
 
     /// The realm of the wrapper world other than the main one that a classic script is of, whose settings object is
     /// that of the script, if any. Its record is in that realm, and it reports its errors to the global object of that
     /// realm.
-    world_realm: Cell<Option<Gc<Realm>>>,
+    world_realm: RecordedCell<Option<Gc<Realm>>>,
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-script-fetch-options
     #[gc(untraced)]
@@ -196,11 +195,11 @@ fn create_javascript_state(
     world_realm: Option<Gc<Realm>>,
 ) {
     let state = SCRIPT_JAVASCRIPT_STATE_CLASS.allocate(vm, |_| ScriptJavaScriptState {
-        record: Cell::new(ScriptOrModule::Empty),
-        parse_error: Cell::new(Value::NULL),
+        record: RecordedCell::new(ScriptOrModule::Empty),
+        parse_error: RecordedCell::new(Value::NULL),
         parse_error_position: Cell::new(None),
-        error_to_rethrow: Cell::new(Value::NULL),
-        world_realm: Cell::new(world_realm),
+        error_to_rethrow: RecordedCell::new(Value::NULL),
+        world_realm: RecordedCell::new(world_realm),
         fetch_options: RefCell::new(fetch_options),
     });
     // NB: From now on the script keeps the state alive, and its creator keeps the script alive.
@@ -276,6 +275,7 @@ struct NewScript {
     script: CppCell,
     settings: CppEnvironmentSettingsObject,
     filename: Utf16String,
+    muted_errors: bool,
 }
 
 impl NewScript {
@@ -311,6 +311,7 @@ impl NewScript {
             script,
             settings: settings.clone(),
             filename,
+            muted_errors,
         }
     }
 
@@ -338,6 +339,7 @@ impl NewScript {
             script,
             settings: settings.clone(),
             filename,
+            muted_errors: false,
         }
     }
 
@@ -378,6 +380,7 @@ fn set_classic_script_record(
         // 12. Set script's record to result.
         Ok(record) => {
             new_script.state().record.set(ScriptOrModule::Script(record));
+            record.source_code().set_has_muted_errors(new_script.muted_errors);
             register_javascript_source(
                 new_script.script.non_null(),
                 record.source_code(),
@@ -453,8 +456,10 @@ pub(crate) fn create_a_classic_script(
     set_classic_script_record(vm, new_script, result, is_inline_source, source_line_number)
 }
 
-/// Creates a classic script from the program of a finished compilation of its source instead of ParseScript.
+/// Creates a classic script from the program of a finished compilation of its source instead of ParseScript. The script
+/// is of the `world_realm`, if there is one, as in create_a_classic_script().
 /// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+#[expect(clippy::too_many_arguments, reason = "the algorithm has these arguments")]
 pub(crate) fn create_a_classic_script_from_compilation(
     vm: &Vm,
     filename: Utf16String,
@@ -463,20 +468,25 @@ pub(crate) fn create_a_classic_script_from_compilation(
     mut base_url: Url,
     options: ScriptFetchOptions,
     muted_errors: bool,
+    world_realm: Option<Gc<Realm>>,
 ) -> CppCell {
     if muted_errors {
         base_url = about_blank();
     }
 
-    let new_script = NewScript::classic(vm, filename, settings, &base_url, options, muted_errors, None);
+    let new_script = NewScript::classic(vm, filename, settings, &base_url, options, muted_errors, world_realm);
     let (program, source_code) = compilation.into_program();
     let result = program.create_script(
         vm,
         new_script.realm(),
-        source_code,
+        source_code.clone(),
         &new_script.filename_as_utf8(),
         host_defined_slot(new_script.script.non_null()),
     );
+    if result.is_err() && Utf16View::of_string(&new_script.filename).starts_with(Utf16View::Ascii(b"moz-extension://"))
+    {
+        register_javascript_source(new_script.script.non_null(), &source_code, false, false, 1);
+    }
     set_classic_script_record(vm, new_script, result, false, 1)
 }
 
@@ -514,6 +524,49 @@ pub unsafe extern "C" fn web_html_create_a_classic_script(
     .as_ptr()
 }
 
+/// Creates a classic script of the realm of a wrapper world, with the default script fetch options, for C++, which gives
+/// up the strings. Its program comes from the cache of compiled scripts, or goes there, under the partition and the
+/// filename, so that a script that an extension runs in many documents is compiled once.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+///
+/// # Safety
+///
+/// `base_url` must be a valid URL, and `world_realm` a live realm of LibWeb.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_create_a_cached_classic_script_of_world(
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    filename: Utf16String,
+    source: Utf16String,
+    base_url: &RustUrl,
+    cache_partition: Utf16String,
+    world_realm: *mut c_void,
+) -> *mut c_void {
+    // SAFETY: The caller lends a valid URL, and passes a live realm.
+    let (base_url, world_realm) = unsafe { (base_url.to_url(), realm_from_abi(world_realm)) };
+    let mut compilation = ScriptCompilation::start(
+        filename.clone(),
+        source,
+        ProgramType::Script,
+        1,
+        Some((cache_partition, filename.clone())),
+    );
+    if compilation.needs_compiling() {
+        compilation.compile();
+    }
+    compilation.finish();
+    create_a_classic_script_from_compilation(
+        settings_object.vm(),
+        filename,
+        *compilation,
+        &CppEnvironmentSettingsObject::from_lent(settings_object),
+        base_url,
+        ScriptFetchOptions::default(),
+        false,
+        world_realm,
+    )
+    .as_ptr()
+}
+
 /// Steps 8 to 10 of creating a JavaScript module script, given the result of ParseModule or of turning a program into
 /// a Source Text Module Record: sets the script's record, or its parse error.
 fn set_javascript_module_script_record(
@@ -546,7 +599,7 @@ fn set_javascript_module_script_record(
                 .expect("a Source Text Module Record is a Cyclic Module Record")
                 .requested_modules()
                 .iter()
-                .flat_map(|request| request.attributes.iter())
+                .flat_map(|request| request.attributes().iter())
                 .find(|attribute| attribute.key != "type")
                 .map(|attribute| attribute.key.clone()) =>
         {
@@ -659,16 +712,20 @@ pub(crate) fn create_a_css_module_script(
 
     // 5. Let sheet be the result of running the steps to create a constructed CSSStyleSheet with an empty dictionary
     //    as the argument.
+    let cx = on_main_thread();
+    let options = CSSStyleSheetInit {
+        base_url: None,
+        media: MediaListOrDOMString::DOMString(Utf16String::from_ascii(b"")),
+        disabled: false,
+    };
+    let sheet = CSSStyleSheet::create_constructed(cx, realm_window_associated_document(settings.realm()), options)
+        .unwrap_or_else(|_| unreachable!("a sheet without a base URL constructs"));
+
     // 6. Run the steps to synchronously replace the rules of a CSSStyleSheet on sheet given source.
     //    If this throws an exception, catch it, and set script's parse error to that exception, and return script.
-    // SAFETY: The settings object is live, and C++ returns a live CSSStyleSheet, which nothing collects before it is
-    //         wrapped below.
-    let sheet: Ref<CSSStyleSheet> = unsafe {
-        cell_from_abi(web_html_create_css_module_script_style_sheet(
-            settings.as_ptr(),
-            source.raw_identity(),
-        ))
-    };
+    sheet
+        .synchronously_replace_the_rules(vm, cx, source.clone())
+        .unwrap_or_else(|_| unreachable!("a new constructed sheet may be modified"));
 
     // 7. Set script's record to the result of CreateDefaultExportSyntheticModule(sheet).
     let sheet = with_call_context(vm, realm, |cx| sheet.to_js(cx)).expect("wrapping a CSSStyleSheet does not throw");

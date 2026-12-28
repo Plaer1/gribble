@@ -8,6 +8,7 @@
 //! What delays the load event of a document,
 //! https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
 
+use crate::dom::entry_node::EntryNode;
 use core::ptr::NonNull;
 
 use super::node::NodeCell;
@@ -17,20 +18,40 @@ use crate::editing::document_editing::WeakNode;
 use crate::html::navigable_container;
 use crate::html::script::web_dom_document_schedule_html_parser_end_check;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 unsafe extern "C" {
     fn web_dom_document_did_change_number_of_things_delaying_the_load_event(document: RawNodeRef, number: usize);
-    fn web_dom_document_report_navigable_state_to_remote_container(document: RawNodeRef);
+    pub(super) fn web_dom_document_report_navigable_state_to_remote_container(document: RawNodeRef);
+    fn web_dom_document_did_change_number_of_pending_style_sheet_requests(document: RawNodeRef);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentLoadEventDelayerReason {
+    Other,
+    StyleSheetRequest,
 }
 
 /// Delays the load event of a document for as long as it lives.
-pub struct DocumentLoadEventDelayer(WeakNode);
+pub struct DocumentLoadEventDelayer {
+    document: WeakNode,
+    reason: DocumentLoadEventDelayerReason,
+}
 
 impl DocumentLoadEventDelayer {
     pub(crate) fn new(document: NodeRef) -> Self {
         start_delaying_the_load_event(document);
-        Self(WeakNode::new(document))
+        Self {
+            document: WeakNode::new(document),
+            reason: DocumentLoadEventDelayerReason::Other,
+        }
+    }
+
+    pub(crate) fn for_style_sheet_request(document: NodeRef) -> Self {
+        start_delaying_the_load_event(document);
+        increment_number_of_pending_style_sheet_requests(document);
+        Self {
+            document: WeakNode::new(document),
+            reason: DocumentLoadEventDelayerReason::StyleSheetRequest,
+        }
     }
 
     /// # Safety
@@ -44,11 +65,14 @@ impl DocumentLoadEventDelayer {
 
 impl Drop for DocumentLoadEventDelayer {
     fn drop(&mut self) {
-        if let Some(document) = self.0.get()
+        if let Some(document) = self.document.get()
             && !document
                 .document_core()
                 .has_lifecycle_flag(DocumentLifecycleFlag::HasBeenDestroyed)
         {
+            if self.reason == DocumentLoadEventDelayerReason::StyleSheetRequest {
+                decrement_number_of_pending_style_sheet_requests(document);
+            }
             stop_delaying_the_load_event(document);
         }
     }
@@ -82,6 +106,25 @@ fn stop_delaying_the_load_event(document: NodeRef) {
     }
 }
 
+fn increment_number_of_pending_style_sheet_requests(document: NodeRef) {
+    let number = document.document_core().number_of_pending_style_sheet_requests();
+    number.set(number.get() + 1);
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_did_change_number_of_pending_style_sheet_requests(document) };
+}
+
+fn decrement_number_of_pending_style_sheet_requests(document: NodeRef) {
+    let number = document.document_core().number_of_pending_style_sheet_requests();
+    number.set(
+        number
+            .get()
+            .checked_sub(1)
+            .expect("the document has a pending style sheet request"),
+    );
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_did_change_number_of_pending_style_sheet_requests(document) };
+}
+
 /// https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
 pub(crate) fn anything_is_delaying_the_load_event(document: NodeRef) -> bool {
     if document
@@ -107,34 +150,33 @@ pub(crate) fn anything_is_delaying_the_load_event(document: NodeRef) -> bool {
     false
 }
 
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_document_start_delaying_the_load_event(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_dom_document_start_delaying_the_load_event(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
     start_delaying_the_load_event(document);
 }
 
-/// # Safety
-///
-/// As for [`rust_dom_document_start_delaying_the_load_event`], which must have been called for the document more often
-/// than this.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_document_stop_delaying_the_load_event(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_dom_document_stop_delaying_the_load_event(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
     stop_delaying_the_load_event(document);
 }
 
-/// # Safety
-///
-/// As for [`rust_dom_document_start_delaying_the_load_event`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_document_anything_is_delaying_the_load_event(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_dom_document_increment_number_of_pending_style_sheet_requests(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
+    increment_number_of_pending_style_sheet_requests(document);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_decrement_number_of_pending_style_sheet_requests(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
+    decrement_number_of_pending_style_sheet_requests(document);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_anything_is_delaying_the_load_event(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
     anything_is_delaying_the_load_event(document)
 }
 
@@ -147,4 +189,7 @@ mod ffi_test_stubs {
 
     #[unsafe(no_mangle)]
     extern "C" fn web_dom_document_report_navigable_state_to_remote_container(_: RawNodeRef) {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_dom_document_did_change_number_of_pending_style_sheet_requests(_: RawNodeRef) {}
 }

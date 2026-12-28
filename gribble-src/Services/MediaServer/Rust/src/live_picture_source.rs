@@ -12,9 +12,10 @@ use crate::video_encoder::VideoEncoder;
 use ak::time::{Duration, MonotonicTime};
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping};
 use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak, Timer};
-use libipc_rust::TransportHandle;
+use libipc_rust::ChannelEnd;
 use libipc_rust::wire::Misbehavior;
 use libmedia_rust::gfx::IntSize;
+use libmedia_rust::ipc_types::picture_feed_client;
 use libmedia_rust::video_frame_metadata::{FramePlaneLayout, VideoFrameMetadata, frame_plane_layout};
 use libmedia_rust::video_frame_pool::VideoFrameStorage;
 use std::cell::RefCell;
@@ -81,6 +82,38 @@ impl MappedPicture {
             layout,
             planes,
         })
+    }
+}
+
+/// Fills the slot with planes of green, blue and red, which is the order that the identity matrix has them in. The alpha
+/// is taken to have been multiplied into the colors already, which leaves the picture as it looks on black.
+fn write_bgra_as_rgb_planes(
+    pixels: &SharedMemoryMapping,
+    pitch: usize,
+    size: IntSize,
+    layout: &FramePlaneLayout,
+    slot: &mut AcquiredSlot,
+) {
+    const BYTES_PER_PIXEL: usize = 4;
+    const BLUE: usize = 0;
+    const GREEN: usize = 1;
+    const RED: usize = 2;
+    let (width, height) = (size.width() as usize, size.height() as usize);
+    assert!(pitch >= width.saturating_mul(BYTES_PER_PIXEL) && pixels.len() >= pitch.saturating_mul(height));
+    assert!(slot.size() >= layout.total_byte_count && layout.v_size == width.saturating_mul(height));
+
+    for row in 0..height {
+        for (plane_offset, color) in [(0, GREEN), (layout.u_offset, BLUE), (layout.v_offset, RED)] {
+            // SAFETY: The mapping holds the rows of pixels, and the separate slot the planes, as was just checked. The
+            //         writer of the pixels may change them meanwhile, so they are only read through pointers.
+            unsafe {
+                let colors_of_row = pixels.as_ptr().add(row.wrapping_mul(pitch)).add(color);
+                let samples_of_row = slot.as_mut_ptr().add(plane_offset).add(row.wrapping_mul(width));
+                for column in 0..width {
+                    *samples_of_row.add(column) = *colors_of_row.add(column.wrapping_mul(BYTES_PER_PIXEL));
+                }
+            }
+        }
     }
 }
 
@@ -175,7 +208,11 @@ impl LivePictureSource {
         encoder.request_keyframe();
     }
 
-    pub(crate) fn set_feed(self: &Rc<Self>, event_loop: EventLoopHandle, pictures: TransportHandle) {
+    pub(crate) fn set_feed(
+        self: &Rc<Self>,
+        event_loop: EventLoopHandle,
+        pictures: ChannelEnd<{ picture_feed_client::ENDPOINT_MAGIC }>,
+    ) {
         self.picture_feed
             .replace(PictureFeed::connect(event_loop, pictures, Rc::downgrade(self)));
     }
@@ -192,9 +229,7 @@ impl LivePictureSource {
             return;
         };
         if let PicturePacking::Bgra { pitch } = *packing {
-            if !slot.write_bgra_as_i420(format.size, planes, pitch) {
-                return;
-            }
+            write_bgra_as_rgb_planes(planes, pitch, format.size, layout, &mut slot);
         } else if planes.len() == size {
             slot.copy_from_mapping(planes);
         } else {

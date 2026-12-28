@@ -18,12 +18,12 @@
 #include <AK/Weakable.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
-#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/PageCoverHold.h>
@@ -89,16 +89,18 @@ public:
     Web::HTML::EmbedderPolicy const& embedder_policy() const { return m_embedder_policy; }
     void set_embedder_policy(Web::HTML::EmbedderPolicy embedder_policy) { m_embedder_policy = move(embedder_policy); }
 
+    Web::HTML::SandboxingFlagSet csp_derived_sandboxing_flags() const { return m_csp_derived_sandboxing_flags; }
+    void set_csp_derived_sandboxing_flags(Web::HTML::SandboxingFlagSet flags) { m_csp_derived_sandboxing_flags = flags; }
+
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-permissions-policy
     Web::PermissionsPolicy::PermissionsPolicy const& permissions_policy() const { return m_permissions_policy; }
     void set_permissions_policy(Web::PermissionsPolicy::PermissionsPolicy permissions_policy) { m_permissions_policy = move(permissions_policy); }
     bool is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
 
-    // https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
-    // The iframe referrer policy that the process hosting the document creates its internal ancestor origin objects
-    // list with. Processes that host a descendant of the document but not the document itself rebuild the list from it.
-    Web::ReferrerPolicy::ReferrerPolicy iframe_referrer_policy() const { return m_iframe_referrer_policy; }
-    void set_iframe_referrer_policy(Web::ReferrerPolicy::ReferrerPolicy policy) { m_iframe_referrer_policy = policy; }
+    // https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
+    Vector<URL::Origin> const& internal_ancestor_origin_objects_list() const { return m_internal_ancestor_origin_objects_list; }
+    void set_internal_ancestor_origin_objects_list(Vector<URL::Origin> list) { m_internal_ancestor_origin_objects_list = move(list); }
+    Web::DOM::ContainerDocumentOrigins origins_as_container_document() const { return { m_origin, m_internal_ancestor_origin_objects_list }; }
 
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
@@ -204,12 +206,13 @@ private:
     WeakPtr<CanonicalNavigable> m_navigable;
     NonnullRefPtr<CanonicalWindow> m_relevant_global_object;
     Web::HTML::SandboxingFlagSet m_active_sandboxing_flag_set {};
+    Web::HTML::SandboxingFlagSet m_csp_derived_sandboxing_flags {};
     IsInitialAboutBlank m_is_initial_about_blank { IsInitialAboutBlank::No };
     bool m_has_released_pointer_lock { false };
     Web::HTML::OpenerPolicy m_opener_policy;
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
-    Web::ReferrerPolicy::ReferrerPolicy m_iframe_referrer_policy { Web::ReferrerPolicy::ReferrerPolicy::EmptyString };
+    Vector<URL::Origin> m_internal_ancestor_origin_objects_list;
     bool m_completely_loaded { false };
     bool m_has_dispatched_dom_content_loaded { false };
     bool m_extensions_were_told_of_completion { false };

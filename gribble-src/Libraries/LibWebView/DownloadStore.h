@@ -19,18 +19,20 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
 #include <LibHTTP/Header.h>
+#include <LibWebView/DownloadRequestContext.h>
 #include <LibWebView/Export.h>
 #include <LibURL/URL.h>
 
 namespace WebView {
 
-struct WEBVIEW_API DownloadRequestContext {
+struct WEBVIEW_API ManagedDownloadRequestContext {
     Vector<HTTP::Header> headers;
     Optional<URL::URL> referrer {};
     HTTP::Cookie::IncludeCredentials include_credentials { HTTP::Cookie::IncludeCredentials::Yes };
     // Retry cap is per range segment; the delay is the initial exponential-backoff base.
     u8 maximum_retries { 5 };
     u32 retry_delay_ms { 0 };
+    Optional<DownloadRequestContext::Saved> network_context {};
 };
 
 struct DownloadSegmentRecord {
@@ -56,12 +58,12 @@ struct WEBVIEW_API DownloadRecord {
     bool can_restart_from_zero { false };
     // Whether the user chose to replace a file at the destination.
     bool may_replace_destination { false };
-    Optional<DownloadRequestContext> request_context {};
+    Optional<ManagedDownloadRequestContext> request_context {};
     HTTP::Cookie::SameSiteContext same_site_context { HTTP::Cookie::SameSiteContext::same_site() };
 };
 
-WEBVIEW_API ErrorOr<String> serialize_download_request_context(DownloadRequestContext const&);
-WEBVIEW_API ErrorOr<DownloadRequestContext> parse_download_request_context(StringView);
+WEBVIEW_API ErrorOr<String> serialize_download_request_context(ManagedDownloadRequestContext const&);
+WEBVIEW_API ErrorOr<ManagedDownloadRequestContext> parse_download_request_context(StringView);
 
 struct FinishedDownloadRecord {
     i64 id;

@@ -8,6 +8,8 @@
 //! the frames of inlined calls they and calls run in, and the out of line
 //! code of nodes.
 
+use ak::ZoneVec;
+
 use super::Codegen;
 use super::Register;
 use super::RegisterList;
@@ -22,6 +24,7 @@ use crate::asm::Gpr;
 use crate::asm::GprSet;
 use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
+use crate::asm::StoreAddress;
 use crate::bytecode::OpCode;
 use crate::code::Repr;
 use crate::code::SiteKind;
@@ -102,7 +105,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// The address of the word of the saves area for float `index` of `saved_floats_of()`, after the words of the
     /// general purpose registers.
-    pub(super) fn float_save_address(&self, index: usize) -> Address {
+    pub(super) fn float_save_address(&self, index: usize) -> StoreAddress {
         self.save_address(Self::float_saves_start() + index)
     }
 
@@ -150,6 +153,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_deferred_allocations();
         self.emit_deferred_storage_growths();
         self.emit_deferred_equality_calls();
+        self.emit_deferred_missing_elements();
+        self.emit_deferred_large_conversions();
         Ok(())
     }
 
@@ -219,9 +224,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Pops the frames `emit_publish_frames()` published, once the slow path
     /// or call continues in compiled code with its result in its output.
     pub(super) fn emit_pop_published_frames(&mut self, published: PublishedFrames) {
-        for _ in 0..published.count {
-            self.emit_pop_inline_frame();
-        }
+        self.emit_pop_inline_frames(published.count);
         if let Some(done) = published.big_int_operation_done {
             self.masm.bind(done);
         }
@@ -303,13 +306,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// The address of word `index` of the saves area.
-    pub(super) fn save_address(&self, index: usize) -> Address {
+    pub(super) fn save_address(&self, index: usize) -> StoreAddress {
         self.note_saves_area_use();
         let offset = self.locals.saves + 8 * index as u32;
-        // The storage growth subroutine uses these slots too. Its return address changes
-        // the stack pointer on x86-64, but leaves the frame pointer in place.
+        // NB: The saves area is next to the frame pointer on x86-64, so that its displacements fit in a byte.
         match M::ARCHITECTURE {
-            Architecture::X86_64 => Address::new(M::FRAME_POINTER, self.local_frame_pointer_offset(offset)),
+            Architecture::X86_64 => {
+                StoreAddress::outside_heap(Address::new(M::FRAME_POINTER, self.local_frame_pointer_offset(offset)))
+            }
             Architecture::AArch64 => self.local_address(offset),
         }
     }
@@ -394,15 +398,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.call(stub);
             self.masm.bind(initialized);
         }
-        self.leave_frame = self.leave_frame_of(node).map(|node| super::LeaveFrame {
-            node,
-            restore: saved
-                .iter()
-                .enumerate()
-                .map(|(index, register)| (*register, self.locals.saves + 8 * index as u32))
-                .collect(),
-            restore_floats: Some(node),
-        });
         // NB: In an inlined callee, the slow path runs in the published
         //     frames of the inlined calls.
         let (published, registers) = self.emit_publish_frames(node, &saved)?;
@@ -437,6 +432,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// frame state values and live registers that would be clobbered.
     fn emit_published_frames(&mut self, node: NodeId, saved: &[Gpr]) -> Result<(), CompileFailure> {
         let mut registers = slow_path_saved_registers::<M>().iter();
+        // NB: Pushing a frame clobbers the first three (see `inline_frame_temps()`).
         let temps: [Gpr; 5] = core::array::from_fn(|_| registers.next().unwrap());
         let scratch = self.pinned.scratch;
 
@@ -470,143 +466,136 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             });
             (frame, values)
         };
-        let mut clobbered = false;
         // NB: The new target of the frame of the level above.
         let mut new_target = None;
-        for level in (0..depth).rev() {
-            if level + 1 < depth {
-                let (caller, _) = frame_at(level + 1);
-                let (callee, mut values) = frame_at(level);
-                let call = self.decoded(caller.executable, caller.pc)?;
-                let callee_function = self.snapshot.executables[callee.executable as usize]
-                    .function
-                    .map(|function| function.function);
-                let (argument_count, construct) = match call.instruction {
-                    crate::bytecode::Instruction::Call { argument_count, .. } => {
-                        new_target = None;
-                        (argument_count, false)
-                    }
-                    crate::bytecode::Instruction::CallConstruct { argument_count, .. } => {
-                        new_target = callee_function;
-                        (argument_count, true)
-                    }
-                    // NB: The super() of a derived constructor constructs
-                    //     with the derived constructor's new target.
-                    crate::bytecode::Instruction::SuperCall { argument_count, .. } if new_target.is_some() => {
-                        (argument_count, true)
-                    }
-                    // NB: Frame states at it list how many arguments it passes
-                    //     on.
-                    crate::bytecode::Instruction::SuperCallWithForwardedArguments { .. } if new_target.is_some() => {
-                        (0, true)
-                    }
-                    crate::bytecode::Instruction::CallFieldInitializer { .. } => {
-                        new_target = None;
-                        (0, false)
-                    }
-                    // NB: Property gets and sets call inlined getters and
-                    //     setters.
-                    crate::bytecode::Instruction::GetById { .. } | crate::bytecode::Instruction::PutById { .. } => {
-                        new_target = None;
-                        (
-                            u32::from(matches!(call.instruction, crate::bytecode::Instruction::PutById { .. })),
-                            false,
-                        )
-                    }
-                    _ => {
-                        return Err(CompileFailure::InvalidBytecode {
-                            pc: caller.pc,
-                            reason: "inlined call is no Call",
-                        });
-                    }
-                };
-                let crate::code::ResumeMode::ResumeAfter { dst } = caller.mode else {
-                    unreachable!("callers of inlined calls resume after them");
-                };
-                let this = temps[3];
-                // NB: Writing `closure` and `this` clobbers caller-saved registers,
-                //     which frame state values may live in, so these two read
-                //     from the saves area, which holds all of them.
-                // NB: A frame of an inlined closure runs the closure that was
-                //     called.
-                let closure = match values.clone().find(|(slot, _, _)| *slot == crate::ir::CALLEE_SLOT) {
-                    Some((_, location, repr)) => {
-                        let closure = temps[4];
-                        self.emit_frame_value(closure, location, repr, saved, true);
-                        self.emit_unbox_cell(closure, closure);
-                        Some(closure)
-                    }
-                    None => None,
-                };
-                match values.find(|(slot, _, _)| *slot == crate::bytecode::THIS_VALUE_REGISTER) {
-                    Some((_, location, repr)) => self.emit_frame_value(this, location, repr, saved, true),
-                    None => self.masm.move_imm64(this, value::EMPTY),
+        let mut previous_frame_size = None;
+        for level in (0..depth - 1).rev() {
+            let (caller, _) = frame_at(level + 1);
+            let (callee, values) = frame_at(level);
+            let call = self.decoded(caller.executable, caller.pc)?;
+            let callee_function = self.snapshot.executables[callee.executable as usize]
+                .function
+                .map(|function| function.function);
+            let (argument_count, construct) = match call.instruction {
+                crate::bytecode::Instruction::Call { argument_count, .. } => {
+                    new_target = None;
+                    (argument_count, false)
                 }
-                self.emit_push_inline_frame(
-                    callee.executable,
-                    caller.pc,
-                    call.next_pc(),
-                    dst,
-                    caller.passed_argument_count.unwrap_or(argument_count),
-                    construct.then_some(new_target).flatten(),
-                    this,
-                    closure,
-                    [temps[0], temps[1], temps[2]],
-                )?;
-                clobbered = true;
-            }
-            if level + 1 == depth {
-                continue;
-            }
-            let (frame, values) = frame_at(level);
-            let arguments_base = self.snapshot.executables[frame.executable as usize]
+                crate::bytecode::Instruction::CallConstruct { argument_count, .. } => {
+                    new_target = callee_function;
+                    (argument_count, true)
+                }
+                // NB: The super() of a derived constructor constructs
+                //     with the derived constructor's new target.
+                crate::bytecode::Instruction::SuperCall { argument_count, .. } if new_target.is_some() => {
+                    (argument_count, true)
+                }
+                // NB: Frame states at it list how many arguments it passes
+                //     on.
+                crate::bytecode::Instruction::SuperCallWithForwardedArguments { .. } if new_target.is_some() => {
+                    (0, true)
+                }
+                crate::bytecode::Instruction::CallFieldInitializer { .. } => {
+                    new_target = None;
+                    (0, false)
+                }
+                // NB: Property gets and sets call inlined getters and
+                //     setters.
+                crate::bytecode::Instruction::GetById { .. } | crate::bytecode::Instruction::PutById { .. } => {
+                    new_target = None;
+                    (
+                        u32::from(matches!(call.instruction, crate::bytecode::Instruction::PutById { .. })),
+                        false,
+                    )
+                }
+                _ => {
+                    return Err(CompileFailure::InvalidBytecode {
+                        pc: caller.pc,
+                        reason: "inlined call is no Call",
+                    });
+                }
+            };
+            let crate::code::ResumeMode::ResumeAfter { dst } = caller.mode else {
+                unreachable!("callers of inlined calls resume after them");
+            };
+            // NB: Writing `closure` and `this` clobbers caller-saved registers,
+            //     which frame state values may live in, so these two read
+            //     from the saves area, which holds all of them.
+            // NB: A frame of an inlined closure runs the closure that was
+            //     called.
+            let closure = match values.clone().find(|(slot, _, _)| *slot == crate::ir::CALLEE_SLOT) {
+                Some((_, location, repr)) => {
+                    let closure = temps[4];
+                    self.emit_frame_value(closure, location, repr, saved);
+                    self.emit_unbox_cell(closure, closure);
+                    Some(closure)
+                }
+                None => None,
+            };
+            let this = values
+                .clone()
+                .find(|(slot, _, _)| *slot == crate::bytecode::THIS_VALUE_REGISTER)
+                .map(|(_, location, repr)| {
+                    let this = temps[3];
+                    self.emit_frame_value(this, location, repr, saved);
+                    this
+                });
+            // The arguments: constants, which the frame starts with, and
+            // others, which are stored once it is the running one.
+            let arguments_base = self.snapshot.executables[callee.executable as usize]
                 .layout
                 .arguments_base();
-            for (slot, location, repr) in values {
-                if slot == crate::ir::CALLEE_SLOT {
-                    continue;
-                }
-                if slot != crate::bytecode::THIS_VALUE_REGISTER && slot < arguments_base {
-                    continue;
-                }
+            let arguments = values.filter(|(slot, _, _)| *slot != crate::ir::CALLEE_SLOT && *slot >= arguments_base);
+            let mut initial_arguments = ZoneVec::new_in(self.work);
+            initial_arguments.extend(arguments.clone().filter_map(|(slot, location, repr)| match location {
                 // NB: The arguments object the code never created is only
                 //     created if the slow path leaves the code (see
                 //     `Codegen::leave_arguments`).
-                if let Location::Constant(bits, _) = location
-                    && repr == Repr::Tagged
-                    && value::virtual_arguments_kind(bits).is_some()
+                Location::Constant(bits, _)
+                    if repr == Repr::Tagged && value::virtual_arguments_kind(bits).is_some() =>
                 {
-                    continue;
+                    None
                 }
+                Location::Constant(bits, _) => Some((slot, Some(value::boxed_constant(bits, repr)))),
+                _ => Some((slot, None)),
+            }));
+            previous_frame_size = Some(self.emit_push_inline_frame(super::call::InlineFrame {
+                executable: callee.executable,
+                call_pc: caller.pc,
+                return_pc: call.next_pc(),
+                dst,
+                passed_argument_count: caller.passed_argument_count.unwrap_or(argument_count),
+                construct_new_target: construct.then_some(new_target).flatten(),
+                this,
+                closure,
+                initial_arguments: self.work.alloc_slice_copy(&initial_arguments),
+                previous_frame_size,
+            })?);
+            for (slot, location, repr) in
+                arguments.filter(|(_, location, _)| !matches!(location, Location::Constant(..)))
+            {
                 let address = self.slot_address(slot)?;
-                if let Location::Constant(bits, _) = location {
-                    let boxed_repr = if repr == Repr::Pointer {
-                        Repr::Pointer
-                    } else {
-                        Repr::Tagged
-                    };
-                    self.store_constant(&address, value::boxed_constant(bits, repr), boxed_repr);
-                    continue;
-                }
-                self.emit_frame_value(scratch, location, repr, saved, clobbered);
+                self.emit_frame_value(scratch, location, repr, saved);
                 self.masm.store64(&address, scratch);
             }
+        }
+        if let Some(frame_size) = previous_frame_size {
+            self.emit_run_pushed_inline_frames(frame_size, scratch);
         }
         Ok(())
     }
 
     /// Loads the boxed value of a frame state value at `location` into
-    /// `dst`. Once `clobbered`, the `saved` registers hold what they held at
-    /// the node in the saves area.
-    fn emit_frame_value(&mut self, dst: Gpr, location: Location, repr: Repr, saved: &[Gpr], clobbered: bool) {
+    /// `dst`. The values of the `saved` registers are in the saves area.
+    fn emit_frame_value(&mut self, dst: Gpr, location: Location, repr: Repr, saved: &[Gpr]) {
         match location {
             Location::Register(register) => match saved.iter().position(|saved| saved.0 == register) {
-                Some(index) if clobbered => {
+                Some(index) => {
                     let address = self.save_address(index);
                     self.masm.load64(dst, &address);
                     self.emit_box(dst, dst, repr);
                 }
-                _ => self.emit_box_register(dst, register, repr),
+                None => self.emit_box_register(dst, register, repr),
             },
             Location::Stack(spill) => {
                 let spill = self.spill_address(spill);

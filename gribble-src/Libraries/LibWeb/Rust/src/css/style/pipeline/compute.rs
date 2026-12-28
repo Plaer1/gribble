@@ -19,8 +19,8 @@ use crate::css::computed_values::{
 };
 use crate::css::style::input_types::StyleEnvironment;
 use crate::css::style_compute::{FfiFontMetrics, FfiLengthResolutionContext, RootFontReads};
-use crate::css::style_value::ShorthandPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
+pub use libweb_css_parser::css::style::pipeline::compute::*;
 
 fn native_appearance_ignore_image_analysis(custom_properties: super::custom_properties::CustomPropertyStores<'_>) -> bool {
     static NAME: std::sync::OnceLock<ak::Utf16FlyString> = std::sync::OnceLock::new();
@@ -65,7 +65,7 @@ type ElementDeclarationBlocks<'a> = [Option<ElementDeclarations<'a>>; ElementDec
 /// for the values. The viewport-dependence bit matters even when today's metrics agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::css::style) struct RootFontInputs {
-    metrics: [u64; 5],
+    metrics: [u64; 6],
     depends_on_viewport: bool,
     /// https://drafts.csswg.org/css-viewport/#effective-zoom
     /// The bits of the effective zoom of the document element, which the metrics are zoomed by.
@@ -73,13 +73,14 @@ pub(in crate::css::style) struct RootFontInputs {
 }
 
 impl RootFontInputs {
-    fn metric_bits(metrics: FfiFontMetrics) -> [u64; 5] {
+    fn metric_bits(metrics: FfiFontMetrics) -> [u64; 6] {
         [
             metrics.font_size,
             metrics.x_height,
             metrics.cap_height,
             metrics.zero_advance,
             metrics.line_height,
+            metrics.ideographic_advance,
         ]
         .map(f64::to_bits)
     }
@@ -102,7 +103,14 @@ impl RootFontInputs {
 
     /// The metrics a `rem` resolves against, and whether they read the viewport.
     pub(in crate::css::style) fn font_metrics(self) -> (FfiFontMetrics, bool) {
-        let [font_size, x_height, cap_height, zero_advance, line_height] = self.metrics.map(f64::from_bits);
+        let [
+            font_size,
+            x_height,
+            cap_height,
+            zero_advance,
+            line_height,
+            ideographic_advance,
+        ] = self.metrics.map(f64::from_bits);
         (
             FfiFontMetrics {
                 font_size,
@@ -110,6 +118,7 @@ impl RootFontInputs {
                 cap_height,
                 zero_advance,
                 line_height,
+                ideographic_advance,
             },
             self.depends_on_viewport,
         )
@@ -133,7 +142,7 @@ impl RootFontInputs {
                 .deref()
         };
         Self {
-            metrics: Self::metric_bits(FfiFontMetrics::of(font)),
+            metrics: Self::metric_bits(crate::css::style_compute::font_metrics_of(font)),
             depends_on_viewport: dependency_flags & FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS != 0,
             effective_zoom: f64::from(payloads.inherited_values().effective_zoom()).to_bits(),
         }
@@ -552,8 +561,11 @@ impl RetainedState {
         // A winner that needs nothing but its value absolutized against the element's context, with
         // what it computes against known from how it was written, is applied as it is. An element
         // whose every winner is one takes no drive, whatever it declares.
+        // NB: An element under an unzoomed parent can still be under a zoomed document element, as in the content of
+        //     an outermost <svg> element, whose zoom starts over. Its root font metrics take a drive to unzoom.
         let can_take_plain_values = !pseudo_kind::is_highlight(target_pseudo_kind)
-            && parent_longhands.is_some_and(|longhands| longhands.effective_zoom() == 1.0);
+            && parent_longhands.is_some_and(|longhands| longhands.effective_zoom() == 1.0)
+            && !(fonts.root.effective_zoom() > 0.0 && fonts.root.effective_zoom() != 1.0);
         let is_select = !is_pseudo_element
             && self.element_construction_facts(node) & bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT != 0;
         let may_revert_native_appearance = !cascade.native_appearance_sources().is_empty()
@@ -775,11 +787,28 @@ impl RetainedState {
                     declared_font_value(prop::FONT_SIZE),
                     Some(StyleValueData::Keyword { .. })
                 ));
-        let runs_drive =
-            drives_everything || !hard.is_empty() || (builds_font && !resolves_font) || recascades_font_size;
+        let has_animated_font = records
+            .animated_font_of(computed::ComputedStyleTarget::of_pseudo_element(
+                node,
+                target_pseudo_element,
+            ))
+            .is_some();
+        let runs_drive = drives_everything
+            || !hard.is_empty()
+            || (builds_font && !resolves_font)
+            || recascades_font_size
+            || has_animated_font;
         // A drive maps a logical alias by the writing mode and direction it computes, and marks
         // the pair itself.
         if runs_drive {
+            // NB: Winners that were all plain noted that none of them substituted, and the values they compute to without
+            //     a drive, only as a whole.
+            if is_plain {
+                substituted.resize_with(winners.len(), || None);
+                for (_, _, _, known) in &mut easy {
+                    *known = Default::default();
+                }
+            }
             // NB: The drive builds the font group from the table as it ends its font phases, so
             //     the longhands the font group carries compute in it rather than after it.
             hard.extend(native_font.drain(..).map(|(property, _)| property));
@@ -1467,6 +1496,40 @@ impl RetainedState {
 
     /// The declaration at `index` of the block `source` names, with its written value and checks.
     #[inline]
+    /// The value the declaration that won `property` for `node` was written with, if one did: where that reverts, the one
+    /// it rolls back to.
+    pub(super) fn written_value_of_winner<'a>(
+        &'a self,
+        node: StyleNodeID,
+        winners: &[Winner],
+        cascade: &dyn CascadeBelow,
+        property: u16,
+    ) -> Option<&'a RetainedStyleValueData> {
+        let mut winner = *winners.iter().find(|winner| winner.property == property)?;
+        let mut priority = None;
+        let mut reverted = smallvec::SmallVec::new();
+        loop {
+            let declarations = match winner.source {
+                WinnerSource::Rule(rule) => self.rules.declarations_of(rule),
+                WinnerSource::Element(kind) => self.element_declarations.declarations(node, kind)?,
+            };
+            let written = declarations.written(winner.index);
+            let operator = crate::css::declaration_block::declaration_operator(written.optional_data()?);
+            if !matches!(
+                operator,
+                CascadeOperator::Revert | CascadeOperator::RevertLayer | CascadeOperator::RevertRule
+            ) {
+                return Some(written);
+            }
+            reverted.push((
+                priority.unwrap_or_else(|| cascade.priority_of(winner.source, winner.important)),
+                operator,
+            ));
+            let (lower_priority, lower) = cascade.winner_below(property, None, &mut reverted)?;
+            (priority, winner) = (Some(lower_priority), lower);
+        }
+    }
+
     fn declarations_of<'a>(
         &'a self,
         element_declarations: &ElementDeclarationBlocks<'a>,
@@ -2047,7 +2110,7 @@ impl RetainedState {
         Some(FfiLengthResolutionContext::new(
             inputs.viewport_size(),
             (
-                FfiFontMetrics::of(parent_font),
+                crate::css::style_compute::font_metrics_of(parent_font),
                 parent_view.dependency_flags & FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS != 0,
             ),
             root_font.font_metrics(),
@@ -2087,7 +2150,7 @@ pub(in crate::css::style) struct GroupCache {
 
 /// What an element's groups are built from beside their values, but for the color they resolve
 /// `currentcolor` against, which only some read.
-pub(in crate::css::style) type GroupInputs = [u64; 17];
+pub(in crate::css::style) type GroupInputs = [u64; 19];
 
 struct GroupCacheEntry {
     group: usize,
@@ -2238,11 +2301,12 @@ impl GroupCache {
                 metrics.cap_height,
                 metrics.zero_advance,
                 metrics.line_height,
+                metrics.ideographic_advance,
             ]
             .map(f64::to_bits)
         };
-        let [a, b, c, d, e] = metrics(&length.font_metrics);
-        let [f, g, h, i, j] = metrics(&length.root_font_metrics);
+        let [a, b, c, d, e, k] = metrics(&length.font_metrics);
+        let [f, g, h, i, j, l] = metrics(&length.root_font_metrics);
         let facts = values.facts();
         let inputs = [
             u64::from(scheme),
@@ -2265,6 +2329,8 @@ impl GroupCache {
             h,
             i,
             j,
+            k,
+            l,
         ];
         let mut hasher = crate::fast_hash::fast_hasher();
         inputs.hash(&mut hasher);
@@ -2775,8 +2841,8 @@ fn reads_font_metrics(
 
 /// What of the document's environment `value` resolves against, by its `dependencies` where they
 /// are known: the used color scheme, through `light-dark()` or a system color, the device pixel
-/// ratio, through `image-set()`, and the axes of the viewport its viewport-relative lengths
-/// resolve against.
+/// ratio, through `image-set()`, the axes of the viewport its viewport-relative lengths resolve
+/// against, and the base URLs, through a `url()`.
 fn environment_reads(
     value: Option<&StyleValueData>,
     dependencies: Option<crate::css::style_compute::ExternalValueDependencies>,
@@ -2806,6 +2872,9 @@ fn dependency_environment_reads(
     if dependencies.viewport_axes & crate::css::style_compute::VIEWPORT_HEIGHT_AXIS != 0 {
         reads |= StyleEnvironment::VIEWPORT_HEIGHT;
     }
+    if dependencies.needs_document_base_url || dependencies.may_need_style_sheet_resource_context {
+        reads |= StyleEnvironment::BASE_URLS;
+    }
     reads
 }
 
@@ -2824,11 +2893,8 @@ fn property_environment_reads(property: u16) -> StyleEnvironment {
 }
 
 fn depends_on_element(dependencies: Option<crate::css::style_compute::ExternalValueDependencies>) -> bool {
-    dependencies.is_none_or(|dependencies| {
-        dependencies.uses_tree_counting_function
-            || dependencies.uses_random_function
-            || dependencies.container_relative_length_unit_mask != 0
-    })
+    dependencies
+        .is_none_or(|dependencies| dependencies.uses_tree_counting_function || dependencies.uses_random_function)
 }
 
 /// What the engine's cascade of an element holds below its winners, for a winner whose substitution
@@ -2896,7 +2962,7 @@ struct RolledBack {
 }
 
 /// The logical or physical counterpart of `property` in the element's resolved writing mode and direction.
-fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option<u16> {
+pub(super) fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option<u16> {
     use crate::css::style_compute::{
         LOGICAL_ALIAS_BIT, PHYSICAL_TO_LOGICAL_BIT, map_logical_alias_to_physical, map_physical_to_logical_alias,
         table_row_bits,
@@ -2941,7 +3007,7 @@ const PSEUDO_ELEMENT_ADJUSTMENT_FACTS: u32 = {
 /// The outermost shorthand a longhand pending substitution takes its part of, and the value that
 /// shorthand was written with. A shorthand nested in another, such as `border-width` in `border`,
 /// is itself pending the outer one.
-fn written_shorthand_of_pending(
+pub(super) fn written_shorthand_of_pending(
     shorthand: u16,
     value: &crate::css::style_value::RetainedStyleValueData,
 ) -> (u16, &crate::css::style_value::RetainedStyleValueData) {
@@ -2955,7 +3021,7 @@ fn written_shorthand_of_pending(
 }
 
 /// The longhand's part of a substituted shorthand value, as the cascade expands it.
-fn expanded_longhand_value(
+pub(super) fn expanded_longhand_value(
     shorthand: u16,
     property: u16,
     value: &crate::css::style_value::RetainedStyleValueData,
@@ -2969,27 +3035,6 @@ fn expanded_longhand_value(
     found
 }
 
-fn shorthand_longhand_value(
-    property: u16,
-    data: &crate::css::style_value::StyleValueData,
-) -> Option<crate::css::style_value::RetainedStyleValueData> {
-    let crate::css::style_value::StyleValueData::Shorthand(shorthand_payload) = data else {
-        return None;
-    };
-    let ShorthandPayload {
-        sub_properties, values, ..
-    } = &**shorthand_payload;
-    for (&sub_property, sub_value) in sub_properties.as_slice().iter().zip(values.as_slice()) {
-        if sub_property == property {
-            return Some(sub_value.clone());
-        }
-        if let Some(found) = shorthand_longhand_value(property, sub_value.data()) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 /// Whether a longhand is read by the box-type transformation, which rewrites the computed display.
 /// A `-webkit-box` becomes a block container while its `-webkit-box-orient` and `continue` say
 /// that `-webkit-line-clamp` applies to it.
@@ -2999,172 +3044,6 @@ fn property_feeds_box_type_transformation(property: u16) -> bool {
         property,
         prop::DISPLAY | prop::POSITION | prop::FLOAT | prop::_WEBKIT_BOX_ORIENT | prop::CONTINUE
     )
-}
-
-/// Whether what `property_id` is declared with, where its value computes directly, computes without
-/// a drive and without a logical mapping.
-fn longhand_takes_plain_values(property: u16) -> bool {
-    use crate::css::style_compute::{LOGICAL_ALIAS_BIT, computes_directly, computes_in_font_phases, table_row_bits};
-    computes_directly(property)
-        && !computes_in_font_phases(property)
-        && table_row_bits(property) & LOGICAL_ALIAS_BIT == 0
-        && StyleGroupMasks::get().moved_longhand_groups(property)
-            & (1 << crate::css::table_group_builder::group_index::FONT)
-            == 0
-}
-
-/// Static checks attached to the original declaration spelling at input preparation, in one word:
-/// the external dependencies of the value a longhand computes from, packed the way a winner
-/// memoizes them (bits 0-20 and 31), or zero for a value that waits on substitution (bit 23), and how
-/// the longhand computes from the value (bits 24-27).
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct WrittenValueChecks(u32);
-
-impl WrittenValueChecks {
-    pub const fn from_raw(bits: u32) -> Self {
-        Self(bits)
-    }
-
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-}
-
-const _: () = assert!(size_of::<WrittenValueChecks>() == 4);
-const _: () = assert!(
-    winner_store::DEPENDENCY_BITS
-        & (WrittenValueChecks::WAITS_ON_SUBSTITUTION
-            | WrittenValueChecks::IS_SHORTHAND
-            | WrittenValueChecks::PLAIN
-            | WrittenValueChecks::COMPUTES_TO_ITSELF
-            | WrittenValueChecks::IS_INITIAL)
-        == 0
-);
-
-impl WrittenValueChecks {
-    const WAITS_ON_SUBSTITUTION: u32 = 1 << 23;
-    const IS_SHORTHAND: u32 = 1 << 24;
-    const PLAIN: u32 = 1 << 25;
-    const COMPUTES_TO_ITSELF: u32 = 1 << 26;
-    const IS_INITIAL: u32 = 1 << 27;
-
-    /// Whether the value is a shorthand declared whole, of which a longhand computes from its part.
-    fn is_shorthand(self) -> bool {
-        self.0 & Self::IS_SHORTHAND != 0
-    }
-
-    /// Whether the longhand computes from this value, written as a declared value, by having it
-    /// absolutized against the element's context, with what it computes against told by these
-    /// checks: no drive, no font resolution and no logical mapping have anything to do with it.
-    fn is_plain(self) -> bool {
-        self.0 & Self::PLAIN != 0
-    }
-
-    /// What is known of how the longhand computes from the value where nothing zooms it.
-    fn known_computation(self) -> crate::css::style_compute::KnownComputation {
-        crate::css::style_compute::KnownComputation {
-            to_itself: self.0 & Self::COMPUTES_TO_ITSELF != 0,
-            is_initial: self.0 & Self::IS_INITIAL != 0,
-        }
-    }
-
-    /// The packed external dependencies of the value, when they were prepared.
-    pub(in crate::css::style) fn dependencies(self) -> u32 {
-        self.0 & winner_store::DEPENDENCY_BITS
-    }
-
-    /// Whether the value waits on `var()` or `attr()` substitution before it computes.
-    pub(in crate::css::style) fn waits_on_substitution(self) -> bool {
-        self.0 & Self::WAITS_ON_SUBSTITUTION != 0
-    }
-
-    pub(in crate::css::style) fn prepare(
-        property: u16,
-        value: &crate::css::style_value::RetainedStyleValueData,
-    ) -> Self {
-        use crate::css::style_value::StyleValueData;
-        match value.data() {
-            StyleValueData::Unresolved { .. } | StyleValueData::PendingSubstitution { .. } => {
-                Self(Self::WAITS_ON_SUBSTITUTION)
-            }
-            // The longhand a shorthand declared whole contributes is what a winner computes from.
-            data @ StyleValueData::Shorthand { .. } => Self(
-                Self::IS_SHORTHAND
-                    | shorthand_longhand_value(property, data)
-                        .map_or(0, |part| Self::of_longhand_value(property, &part)),
-            ),
-            _ => Self(Self::of_longhand_value(property, value)),
-        }
-    }
-
-    /// The checks of `value` that depend on the value alone: what it computes against, and whether
-    /// it computes to itself. Zero for a value it is not known of.
-    fn of_value(value: &crate::css::style_value::RetainedStyleValueData) -> u32 {
-        use crate::css::style_compute::{
-            try_external_value_dependencies, value_absolutization_is_identity_where_nothing_zooms,
-            value_is_a_plain_scalar,
-        };
-        use crate::css::style_value::StyleValueData;
-        let data = value.data();
-        // NB: Most declared values are scalars, of which nothing need be walked to tell this. It runs for
-        //     each declaration of a style attribute, on the one thread that takes them in.
-        if value_is_a_plain_scalar(data) {
-            return winner_store::pack_dependencies(Default::default()) | Self::COMPUTES_TO_ITSELF;
-        }
-        if matches!(data, StyleValueData::Unresolved { .. }) {
-            return 0;
-        }
-        let Some(dependencies) = try_external_value_dependencies(data) else {
-            return 0;
-        };
-        let to_itself = match value_absolutization_is_identity_where_nothing_zooms(data) {
-            true => Self::COMPUTES_TO_ITSELF,
-            false => 0,
-        };
-        winner_store::pack_dependencies(dependencies) | to_itself
-    }
-
-    /// The checks of `value`, which `property` computes from: those of the value alone, then those
-    /// of this longhand declaring it.
-    fn of_longhand_value(property: u16, value: &crate::css::style_value::RetainedStyleValueData) -> u32 {
-        use crate::css::style_compute::{
-            initial_value_data, initial_value_dependencies, table_row_bits, value_computes_directly,
-        };
-        if !(crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID
-            ..=crate::css::property_metadata::LAST_LONGHAND_PROPERTY_ID)
-            .contains(&property)
-        {
-            return Self::of_value(value);
-        }
-        let is_initial_value = value.pointer() == initial_value_data(property);
-        // NB: A shorthand mostly leaves longhands at their initial values, whose dependencies are known.
-        let mut bits = match is_initial_value {
-            true => {
-                let to_itself =
-                    crate::css::style_compute::value_absolutization_is_identity_where_nothing_zooms(value.data());
-                winner_store::pack_dependencies(initial_value_dependencies(property))
-                    | (u32::from(to_itself) * Self::COMPUTES_TO_ITSELF)
-            }
-            false => Self::of_value(value),
-        };
-        if bits & winner_store::DEPENDENCIES_COMPUTED == 0 {
-            return bits;
-        }
-        let dependencies = winner_store::unpack_dependencies(bits & winner_store::DEPENDENCY_BITS);
-        if longhand_takes_plain_values(property) && value_computes_directly(property, value.data(), Some(dependencies))
-        {
-            bits |= Self::PLAIN;
-        }
-        if is_initial_value
-            && !crate::css::property_metadata::property_is_inherited(property)
-            && table_row_bits(property) == 0
-            && !dependencies.inheritance_dependent
-        {
-            bits |= Self::IS_INITIAL;
-        }
-        bits
-    }
 }
 
 /// The physical sides of an element's margins whose cascaded values come from the user agent's style sheet, as

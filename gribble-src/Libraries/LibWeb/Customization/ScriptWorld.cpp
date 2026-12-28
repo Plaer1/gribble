@@ -20,7 +20,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/XML/XMLParser.h>
-#include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
@@ -1379,20 +1378,26 @@ define("GM", Object.freeze(GM));
 )~~~"sv;
 
 extern "C" {
-GC::Cell* web_bindings_realm_of_wrapper_world_for_window(Bindings::Wrappable*, Bindings::WrapperWorld*);
+GC::ForeignCell* web_bindings_create_userscript_world();
+bool web_bindings_wrapper_world_is_detached(GC::ForeignCell const*);
+void web_bindings_disconnect_world_observers(GC::ForeignCell*);
+void web_bindings_detach_userscript_world(GC::ForeignCell*);
+void web_mutation_observer_disconnect(GC::Cell*);
+void web_html_clear_timers_for_world(HTML::EnvironmentSettingsObject&, GC::ForeignCell const*);
+GC::Cell* web_bindings_realm_of_wrapper_world_for_window(Bindings::Wrappable*, GC::ForeignCell*);
 bool web_userscript_run_surface(HTML::ClassicScript&, ScriptWorld&, FlatPtr data, FlatPtr snapshot);
 void web_userscript_call_dispatcher(WebIDL::CallbackType&, FlatPtr payload);
 bool web_userscript_is_active(ScriptWorld& world);
 bool web_userscript_is_revoked(ScriptWorld& world);
 HTML::WindowProxy* web_userscript_unsafe_window(ScriptWorld& world);
 bool web_userscript_track_node(ScriptWorld& world, DOM::Node& node);
-bool web_userscript_track_observer(ScriptWorld& world, DOM::MutationObserver& observer, bool remove);
+bool web_userscript_track_observer(ScriptWorld& world, GC::Cell& observer, bool remove);
 void web_userscript_set_dispatcher(ScriptWorld& world, WebIDL::CallbackType& handler);
 double web_userscript_send(ScriptWorld& world, FlatPtr operation, FlatPtr payload);
 Bindings::Wrappable* web_userscript_parse_document(ScriptWorld& world, FlatPtr body, FlatPtr mime, FlatPtr url);
 }
 
-ScriptWorld::ScriptWorld(GC::Ref<DOM::Document> document, GC::Ref<HTML::Window> window, GC::Ref<Bindings::WrapperWorld> wrapper_world, GC::Ref<GC::Cell> realm)
+ScriptWorld::ScriptWorld(GC::Ref<DOM::Document> document, GC::Ref<HTML::Window> window, GC::Ref<GC::ForeignCell> wrapper_world, GC::Ref<GC::Cell> realm)
     : m_document(document)
     , m_window(window)
     , m_wrapper_world(wrapper_world)
@@ -1421,14 +1426,13 @@ WebIDL::ExceptionOr<GC::Ref<ScriptWorld>> ScriptWorld::create(DOM::Document& doc
     if (!document.is_fully_active() || !window || !browsing_context)
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Cannot create a script world for an inactive document"_utf16 };
 
-    auto wrapper_world = GC::Heap::the().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension);
-    wrapper_world->enable_mutation_observer_tracking();
+    auto wrapper_world = GC::make_root(*web_bindings_create_userscript_world());
     auto* realm = web_bindings_realm_of_wrapper_world_for_window(window.ptr(), wrapper_world.ptr());
     if (!realm) {
-        wrapper_world->detach();
+        web_bindings_detach_userscript_world(wrapper_world.ptr());
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Cannot create an isolated script realm"_utf16 };
     }
-    return GC::Heap::the().allocate<ScriptWorld>(document, *window, wrapper_world, *realm);
+    return GC::Heap::the().allocate<ScriptWorld>(document, *window, *wrapper_world, *realm);
 }
 
 bool ScriptWorld::is_active() const
@@ -1462,7 +1466,7 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
         return Error::from_string_literal("GM API is already installed in this world");
     if (m_gm_api_revoked)
         return Error::from_string_literal("Cannot reinstall a revoked GM API in this world");
-    if (m_wrapper_world->is_detached())
+    if (is_detached())
         return Error::from_string_literal("Cannot install GM API into a detached world");
 
     auto parsed = TRY(JsonParser::parse(gm_payload));
@@ -1605,7 +1609,7 @@ bool ScriptWorld::track_node(DOM::Node& node)
     return true;
 }
 
-bool ScriptWorld::track_observer(DOM::MutationObserver& observer, bool remove)
+bool ScriptWorld::track_observer(GC::Cell& observer, bool remove)
 {
     if (remove) {
         m_gm_owned_observers.remove_all_matching([&](auto const& entry) { return entry.ptr() == &observer; });
@@ -1628,7 +1632,7 @@ bool web_userscript_is_active(ScriptWorld& world) { return world.is_active(); }
 bool web_userscript_is_revoked(ScriptWorld& world) { return world.gm_api_revoked(); }
 HTML::WindowProxy* web_userscript_unsafe_window(ScriptWorld& world) { return world.unsafe_window_proxy(); }
 bool web_userscript_track_node(ScriptWorld& world, DOM::Node& node) { return world.track_node(node); }
-bool web_userscript_track_observer(ScriptWorld& world, DOM::MutationObserver& observer, bool remove) { return world.track_observer(observer, remove); }
+bool web_userscript_track_observer(ScriptWorld& world, GC::Cell& observer, bool remove) { return world.track_observer(observer, remove); }
 void web_userscript_set_dispatcher(ScriptWorld& world, WebIDL::CallbackType& handler) { world.set_dispatcher(handler); }
 double web_userscript_send(ScriptWorld& world, FlatPtr operation, FlatPtr payload)
 {
@@ -1642,7 +1646,7 @@ Bindings::Wrappable* web_userscript_parse_document(ScriptWorld& world, FlatPtr b
 
 void ScriptWorld::deliver_gm_message(StringView payload)
 {
-    if (!m_gm_dispatcher || m_wrapper_world->is_detached())
+    if (!m_gm_dispatcher || is_detached())
         return;
     if (!m_document->is_fully_active())
         return;
@@ -1654,7 +1658,7 @@ void ScriptWorld::clear_gm_owned_dom_state()
     // Clear the traced registries before invoking DOM hooks. Removing a custom element can run
     // script and re-enter revocation; the local rooted snapshots keep only this bounded cleanup
     // set alive until the operation finishes.
-    GC::RootVector<GC::Ref<DOM::MutationObserver>> observers;
+    GC::RootVector<GC::Ref<GC::Cell>> observers;
     for (auto observer : m_gm_owned_observers)
         observers.append(*observer);
     m_gm_owned_observers.clear();
@@ -1665,7 +1669,7 @@ void ScriptWorld::clear_gm_owned_dom_state()
     m_gm_owned_nodes.clear();
 
     for (auto observer : observers)
-        observer->disconnect();
+        web_mutation_observer_disconnect(observer.ptr());
     for (auto node : nodes) {
         // Ownership follows the exact node object, including if a script adopted it into another
         // document. Never use a page-controlled marker to decide what to remove.
@@ -1742,17 +1746,22 @@ void ScriptWorld::dispatch_gm_message(Page const& page, StringView token, String
 void ScriptWorld::detach()
 {
     auto self_root = GC::make_root(*this);
-    if (!m_wrapper_world->is_detached()) {
+    if (!is_detached()) {
         // Disconnect arbitrary extension-world observers before running the GM revoke prelude.
         // That prelude enters JavaScript and can reach a microtask checkpoint; queued observer
         // callbacks must not run during teardown while the world is still enterable.
-        m_wrapper_world->disconnect_mutation_observers();
+        web_bindings_disconnect_world_observers(m_wrapper_world.ptr());
     }
     revoke_gm_api();
-    if (!m_wrapper_world->is_detached()) {
-        m_window->clear_timers_for_world(*m_wrapper_world);
-        m_wrapper_world->detach();
+    if (!is_detached()) {
+        web_html_clear_timers_for_world(m_window->relevant_settings_object(), m_wrapper_world.ptr());
+        web_bindings_detach_userscript_world(m_wrapper_world.ptr());
     }
 }
 
+}
+
+bool Web::Customization::ScriptWorld::is_detached() const
+{
+    return web_bindings_wrapper_world_is_detached(m_wrapper_world.ptr());
 }

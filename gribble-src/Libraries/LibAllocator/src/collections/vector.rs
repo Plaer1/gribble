@@ -131,11 +131,18 @@ impl<T: Element> Vector<T> {
         self.0.resize(length, value);
     }
 
+    #[inline]
     pub fn extend_from_slice(&mut self, slice: &[T])
     where
-        T: Clone,
+        T: Copy,
     {
-        self.0.extend_from_slice(slice);
+        self.0.reserve(slice.len());
+        // SAFETY: The vector has room for the slice after its elements, and the slice, which can't be the vector's own
+        //         while this borrows it, is copied there before it counts.
+        unsafe {
+            core::ptr::copy_nonoverlapping(slice.as_ptr(), self.0.as_mut_ptr().add(self.0.len()), slice.len());
+            self.0.set_len(self.0.len() + slice.len());
+        }
     }
 
     pub fn into_boxed_slice(self) -> BoxedSlice<T> {
@@ -150,7 +157,20 @@ impl<T: Element> BoxedSlice<T> {
 }
 
 impl<T: Element> Extend<T> for Vector<T> {
+    // OPTIMIZATION: allocator_api2 checks the capacity and stores the length for each element. Here the elements that the
+    //               iterator promises go into reserved slots in a plain loop, which compiles to a copy for slices.
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let mut iter = iter.into_iter();
+        let (promised, _) = iter.size_hint();
+        self.0.reserve(promised);
+        let mut written = 0;
+        // NB: The slots come first, so that the last step of the loop takes no element without a slot for it.
+        for (slot, value) in self.0.spare_capacity_mut()[..promised].iter_mut().zip(iter.by_ref()) {
+            slot.write(value);
+            written += 1;
+        }
+        // SAFETY: The loop initialized the first `written` slots after the elements.
+        unsafe { self.0.set_len(self.0.len() + written) };
         self.0.extend(iter);
     }
 }
@@ -184,9 +204,7 @@ impl<T: Element> Default for BoxedSlice<T> {
 
 impl<T: Element + Clone> From<&[T]> for Vector<T> {
     fn from(slice: &[T]) -> Self {
-        let mut result = Self::with_capacity(slice.len());
-        result.extend_from_slice(slice);
-        result
+        slice.iter().cloned().collect()
     }
 }
 

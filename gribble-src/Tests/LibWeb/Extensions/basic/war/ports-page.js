@@ -85,6 +85,11 @@
         api.runtime.connect(null, { name: "test", includeTlsChannelId: true })
     );
     checkConnect("runtime.connect with bad TLS option", api => api.runtime.connect({ includeTlsChannelId: 1 }));
+    checkConnect("runtime.connect with a Map", api => api.runtime.connect(new Map()));
+    checkConnect("tabs.connect with a Date", api => api.tabs.connect(tabId, new Date(0)));
+    checkConnect("tabs.connect with a string ID", api => api.tabs.connect(String(tabId)));
+    checkConnect("tabs.connect with a negative ID", api => api.tabs.connect(-1));
+    checkConnect("tabs.connect with extra options", api => api.tabs.connect(tabId, {}, { frameId: 0 }));
     checkConnect("tabs.connect with negative frame", api => api.tabs.connect(tabId, { frameId: -1 }));
     checkConnect("tabs.connect with bad document", api => api.tabs.connect(tabId, { documentId: 42 }));
     const hiddenName = Object.defineProperty({}, "name", { value: "hidden", enumerable: false });
@@ -125,10 +130,11 @@
     report(`name: ${echo.name === `echo:${id}`}, sender: ${echo.sender}, error: ${echo.error}`);
     let message = nextMessage(echo);
     echo.postMessage({ a: [1] });
-    report(`echo: ${JSON.stringify(await message)}`);
+    const describeEcho = data => JSON.stringify({ ...data, senderDocumentId: typeof data.senderDocumentId });
+    report(`echo: ${describeEcho(await message)}`);
     message = nextMessage(echo);
     echo.postMessage("again");
-    report(`echo again: ${JSON.stringify(await message)}`);
+    report(`echo again: ${describeEcho(await message)}`);
     message = nextMessage(echo);
     echo.postMessage([new Blob(["over the port"], { type: "text/plain" })]);
     const echoedBlob = (await message).echo[0];
@@ -162,8 +168,14 @@
         while (!answer()) await new Promise(resolve => waiters.push(resolve));
         report(answer());
     }
+    // The Hub can deliver the connection and the queued message after these frames have been detached.
+    // The port still disconnects once all the other receivers have closed their ends.
+    const late = openPort(`late:${id}`);
+    late.postMessage("after removal");
     first.remove();
     second.remove();
+    await disconnected(late);
+    report(`disconnects with detached receivers: ${disconnects.get(late)}`);
 
     // The receiver's document goes away.
     const receiverFrame = frame(`receive:${id}`);

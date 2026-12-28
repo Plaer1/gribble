@@ -23,8 +23,8 @@ from urllib.parse import urlsplit
 
 helpers = runpy.run_path(str(Path(__file__).with_name("test-webdriver-delete-session.py")))
 
-CHROME_WINDOWS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
-FIREFOX_WINDOWS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:156.0) Gecko/20100101 Firefox/156.0"
+CHROME_WINDOWS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+FIREFOX_WINDOWS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0"
 
 NAVIGATOR_SNAPSHOT = """
 async function navigatorSnapshot(n) {
@@ -419,7 +419,7 @@ def run_test(webdriver_binary, form_factors_only=False, ua_promise_only=False):
                     assert nav["hasUserAgentData"] == chromium, f"{label} {where} userAgentData presence: {nav}"
                     if chromium:
                         assert nav["userAgentData"]["platform"] == "Windows", f"{label} {where} userAgentData: {nav['userAgentData']}"
-                        assert any(brand.startswith("Chromium;153") for brand in nav["userAgentData"]["brands"]), f"{label} {where} brands: {nav['userAgentData']}"
+                        assert any(brand.startswith("Chromium;159") for brand in nav["userAgentData"]["brands"]), f"{label} {where} brands: {nav['userAgentData']}"
                         assert nav["userAgentData"]["formFactors"] == list(form_factors), f"{label} {where} formFactors: {nav['userAgentData']}"
                 for where in ("page", "frame"):
                     nav = navigators[where]
@@ -436,7 +436,7 @@ def run_test(webdriver_binary, form_factors_only=False, ua_promise_only=False):
                 for record in header_records:
                     assert record["userAgent"] == user_agent, f"{label} {record['path']} User-Agent: {record['userAgent']!r}"
                     if chromium:
-                        assert record["secChUa"] and '"Chromium";v="153"' in record["secChUa"], f"{label} {record['path']} Sec-CH-UA: {record['secChUa']!r}"
+                        assert record["secChUa"] and '"Chromium";v="159"' in record["secChUa"], f"{label} {record['path']} Sec-CH-UA: {record['secChUa']!r}"
                         assert record["secChUaPlatform"] == '"Windows"', f"{label} {record['path']} Sec-CH-UA-Platform: {record['secChUaPlatform']!r}"
                         assert record["secChUaMobile"] == "?0", f"{label} {record['path']} Sec-CH-UA-Mobile: {record['secChUaMobile']!r}"
                     else:
@@ -635,13 +635,13 @@ def run_test(webdriver_binary, form_factors_only=False, ua_promise_only=False):
             chrome_profile["clientHints"] = {
                 "brands": [
                     {"name": "Not)A;Brand", "version": "99"},
-                    {"name": "Chromium", "version": "153"},
-                    {"name": "Google Chrome", "version": "153"},
+                    {"name": "Chromium", "version": "159"},
+                    {"name": "Google Chrome", "version": "159"},
                 ],
                 "fullVersionList": [
                     {"name": "Not)A;Brand", "version": "99.0.0.0"},
-                    {"name": "Chromium", "version": "153.0.0.0"},
-                    {"name": "Google Chrome", "version": "153.0.0.0"},
+                    {"name": "Chromium", "version": "159.0.0.0"},
+                    {"name": "Google Chrome", "version": "159.0.0.0"},
                 ],
                 "mobile": False,
                 "platform": "Windows",
@@ -1185,7 +1185,7 @@ def run_test(webdriver_binary, form_factors_only=False, ua_promise_only=False):
             assert paths_for(chrome_redirect) == [IDENTITY_REDIRECT_CHROME_START, IDENTITY_REDIRECT_FIREFOX_TARGET], chrome_redirect
             for record in chrome_redirect:
                 assert record["userAgent"] == CHROME_WINDOWS_UA, chrome_redirect
-                assert '"Chromium";v="153"' in (record["secChUa"] or ""), chrome_redirect
+                assert '"Chromium";v="159"' in (record["secChUa"] or ""), chrome_redirect
                 assert record["secChUaPlatform"] == '"Windows"' and record["secChUaMobile"] == "?0", chrome_redirect
             assert committed_identity()["userAgent"] == CHROME_WINDOWS_UA, "committed document did not retain the navigation's starting identity"
 
@@ -1335,7 +1335,7 @@ def run_test(webdriver_binary, form_factors_only=False, ua_promise_only=False):
             assert paths_for(direct_chrome) == [IDENTITY_REDIRECT_CHROME_TARGET], direct_chrome
             direct_chrome_navigation = next(item for item in direct_chrome if urlsplit(item["path"]).path == IDENTITY_REDIRECT_CHROME_TARGET)
             assert direct_chrome_navigation["userAgent"] == CHROME_WINDOWS_UA, direct_chrome
-            assert '"Chromium";v="153"' in (direct_chrome_navigation["secChUa"] or ""), direct_chrome
+            assert '"Chromium";v="159"' in (direct_chrome_navigation["secChUa"] or ""), direct_chrome
             assert direct_chrome_navigation["secChUaPlatform"] == '"Windows"' and direct_chrome_navigation["secChUaMobile"] == "?0", direct_chrome
             committed_document_echo = next(item for item in direct_chrome if "from=committed-document" in item["path"])
             assert committed_document_echo["userAgent"] == CHROME_WINDOWS_UA, committed_document_echo

@@ -89,6 +89,8 @@ struct InstalledExtension {
     bool private_browsing_allowed { false };
     // Whether the manifest of the loaded extension keeps it out of private windows.
     bool private_browsing_refused { false };
+    Optional<bool> user_scripts_allowed;
+    String user_scripts_warning;
 };
 
 // What became of an extension that the user installed, enabled or removed.
@@ -207,6 +209,7 @@ public:
     };
     ErrorOr<InstallAnswer, ExtensionError> answer_install(u64 request_id, bool accepted);
     Vector<InstalledExtension> installed() const;
+    void store_user_scripts_allowed(StringView id, bool allowed);
     // Describes the extensions that are loaded from folders, for about:extensions.
     Vector<JsonObject> folder_extensions() const;
     // What the user is asked before the extension gets the permissions, as JSON that permissions.request() made, or
@@ -237,7 +240,7 @@ public:
     RefPtr<Extension> find_by_id(StringView id) const;
 
     // The settings, as "namespace.name", whose controlling extension or value changed since the last call.
-    Vector<String> take_changed_settings(URL::URL const& configured_new_tab_page);
+    Vector<String> take_changed_settings();
     static bool network_prediction_enabled();
     RefPtr<Extension> find_by_uuid(StringView uuid) const;
     // The extension whose files the URL names, if it is an extension URL of a loaded extension.

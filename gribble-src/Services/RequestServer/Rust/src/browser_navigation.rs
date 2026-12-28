@@ -128,11 +128,10 @@ impl Server {
             redirect: None,
             timer,
         });
-        self.transfer_leases
-            .borrow_mut()
-            .get_mut(&key)
-            .unwrap()
-            .adopter_client_id = Some(message.permitted_client_id);
+        self.transfer_leases.borrow_mut().get_mut(&key).unwrap().adopter = Some(RequestAdopter {
+            client_id: message.permitted_client_id,
+            body_only: false,
+        });
         let request = Request::pending_navigation(
             self,
             client,
@@ -264,7 +263,10 @@ impl Server {
             return false;
         }
         nav.final_client = Some(target);
-        lease.adopter_client_id = Some(target);
+        lease.adopter = Some(RequestAdopter {
+            client_id: target,
+            body_only: false,
+        });
         true
     }
 

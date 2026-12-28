@@ -27,6 +27,7 @@ enum class CanUseCrossOriginIsolatedAPIs : u8 {
 
 struct SerializedDocument {
     URL::URL url;
+    URL::URL fallback_base_url;
     URL::Origin site_for_cookies { URL::Origin::create_opaque() };
     bool relevant_settings_object_is_secure_context { false };
     SerializedPolicyContainer relevant_settings_object_policy_container;
@@ -86,6 +87,7 @@ struct HostedEnvironmentSettings {
     CanUseCrossOriginIsolatedAPIs cross_origin_isolated_capability { CanUseCrossOriginIsolatedAPIs::No };
     Optional<u64> agent_cluster_id;
     double time_origin { 0 };
+    bool ch_ua_high_entropy_values_allowed { false };
 
     struct Window {
         URL::URL document_url;
@@ -108,35 +110,13 @@ template<>
 WEBCOMMON_API ErrorOr<Web::HTML::SerializedWindow> decode(Decoder&);
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SerializedWorkerGlobalScope const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::SerializedWorkerGlobalScope> decode(Decoder&);
-
-template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SerializedEnvironmentSettingsObject const&);
 
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::SerializedEnvironmentSettingsObject> decode(Decoder&);
 
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::HostedEnvironmentSettings::Window const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::HostedEnvironmentSettings::Window> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::HostedEnvironmentSettings::Worker const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::HostedEnvironmentSettings::Worker> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::HostedEnvironmentSettings const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::HostedEnvironmentSettings> decode(Decoder&);
-
 }
 
 GC_UNTRACED_CAPTURE(Web::HTML::SerializedEnvironmentSettingsObject);
+
+#include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObjectCodecs.h>

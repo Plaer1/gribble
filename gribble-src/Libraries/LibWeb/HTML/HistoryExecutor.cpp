@@ -423,7 +423,7 @@ NonnullRefPtr<SessionHistoryEntry> HistoryExecutor::claim_ui_target_entry(LocalN
     NonnullRefPtr claimed_target_entry = local_target_entry.release_nonnull();
 
     // 8.2. Set navigable's current session history entry to targetEntry.
-    navigable.set_current_session_history_entry(claimed_target_entry);
+    // NB: The UI process did, and it alone keeps the current session history entry.
 
     // NB: The UI process ran step 8.4 of apply the history step, "Set navigable's ongoing navigation to 'traversal'".
     //     Mirror its result here.
@@ -771,7 +771,7 @@ Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor
             //     update without an initialized navigation API entry list, which crashes the first same-document
             //     update on them (for example a document.open() on a child that finished loading while the
             //     creation update was still queued).
-            resolved_document->update_for_history_step_application(*target_entry, update_only, script_history_length, script_history_index, navigation_type, entries_for_navigation_api, previous_entry, previous_entry_document_is_initial_about_blank, false, target_entry->document_state()->initiator_origin(), continuation->user_involvement);
+            resolved_document->update_for_history_step_application(*target_entry, update_only, script_history_length, script_history_index, navigation_type, entries_for_navigation_api, previous_entry, previous_entry_document_is_initial_about_blank, target_entry->document_state()->initiator_origin(), continuation->user_involvement);
 
             if (update_only)
                 navigable->notify_navigation_observers_navigation_complete();

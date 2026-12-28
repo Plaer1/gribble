@@ -14,6 +14,7 @@
 #include <LibCore/TCPServer.h>
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibIPC/Transport.h>
 #include <LibRequests/Request.h>
@@ -41,22 +42,23 @@ static HTTP::Cookie::SameSiteContext same_site_top_level_get()
     };
 }
 
+static ErrorOr<NonnullRefPtr<Requests::RequestClient>> connect_client(Requests::RequestControlClient& client, RequestServer::IsPrivate is_private, RequestServer::SiteBinding binding, bool browser)
+{
+    static int next_client_id = 0;
+    auto id = ++next_client_id;
+    auto channel = TRY((IPC::create_channel<RequestServerEndpoint, RequestClientEndpoint>()));
+    client.async_connect_new_client(id, channel.first, is_private, binding, {}, browser, [](IPC::ReplyOr<void> reply) { VERIFY(!reply.is_error()); });
+    return channel.second.connect<Requests::RequestClient>(id);
+}
+
 static ErrorOr<NonnullRefPtr<Requests::RequestClient>> connect_browser_client(Requests::RequestControlClient& client, RequestServer::IsPrivate is_private = RequestServer::IsPrivate::No)
 {
-    auto response = client.connect_browser_client(is_private);
-    if (response.client_id() < 0)
-        return Error::from_string_literal("failed to create BrowserUI client");
-    auto transport = TRY(response.take_handle().create_transport());
-    return make_ref_counted<Requests::RequestClient>(move(transport), response.client_id());
+    return connect_client(client, is_private, RequestServer::SiteBinding::Unrestricted, true);
 }
 
 static ErrorOr<NonnullRefPtr<Requests::RequestClient>> connect_ordinary_client(Requests::RequestControlClient& client, RequestServer::SiteBinding site_binding = RequestServer::SiteBinding::Unrestricted)
 {
-    auto response = client.connect_new_client(RequestServer::IsPrivate::No, site_binding);
-    if (response.client_id() < 0)
-        return Error::from_string_literal("failed to create ordinary client");
-    auto transport = TRY(response.take_handle().create_transport());
-    return make_ref_counted<Requests::RequestClient>(move(transport), response.client_id());
+    return connect_client(client, RequestServer::IsPrivate::No, site_binding, false);
 }
 
 static ByteString request_server_path()

@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{
-    Color, CompositingAndBlendingOperator, FloatRect, IntRect, InterpolationColorSpace, enclosing_int_rect,
+    Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, InterpolationColorSpace, enclosing_int_rect,
 };
 
 use crate::css::css_enums::color_interpolation;
@@ -23,17 +23,15 @@ use crate::css::style_compute::{absolute_length_to_px, length_unit_is_absolute};
 use crate::css::style_value::StyleValueData;
 use crate::css::value_codes::{VALUE_TYPE_LENGTH_PERCENTAGE, VALUE_TYPE_NUMBER};
 use crate::dom::element::Element;
-use crate::dom::hooks::encoding_parse_url;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::Node;
 use crate::dom::node_class::NodeClassId;
-use crate::dom::node_ref::NodeRef;
+use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::strings::units_equal_ascii;
-use crate::html::decoded_image::facts_of;
+use crate::html::decoded_image::{DecodedImageKind, facts_of};
 use crate::html::image_provider::natural_size_of_image_data;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::speculative_html_parser::document_url;
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::svg_formatting_context::FfiSvgNumberPercentage;
 use crate::painting::host::visual_context::{
@@ -41,7 +39,7 @@ use crate::painting::host::visual_context::{
     SUBREGION_SPECIFIES_X, SUBREGION_SPECIFIES_Y, SvgFilterPrimitiveValues,
 };
 use crate::painting::paint_read::GeometryRead;
-use crate::painting::paintable_geometry::absolute_rect_or_default;
+use crate::painting::paintable_geometry::page_rect_or_default;
 use crate::painting::svg_filter::SvgFilterPrimitive;
 use crate::painting::svg_paint_resources::PublishedSvgFilter;
 use crate::painting::svg_paint_resources::SvgPaintResourceResolution;
@@ -62,9 +60,14 @@ unsafe extern "C" {
         length: usize,
         matrix: &mut [f32; 20],
     ) -> bool;
-    /// A frame of the C++ HTML::DecodedImageData `image_data` of `width` by `height` pixels, allocated with `new` for
-    /// the caller to adopt, or null if it has none.
-    fn web_html_decoded_image_data_frame(image_data: NonNull<c_void>, width: i32, height: i32) -> *mut c_void;
+    /// A frame of the C++ HTML::DecodedImageData `image_data` of `width` by `height` pixels, as `element` draws it,
+    /// allocated with `new` for the caller to adopt, or null if it has none.
+    fn web_html_decoded_image_data_frame(
+        image_data: NonNull<c_void>,
+        element: RawNodeRef,
+        width: i32,
+        height: i32,
+    ) -> *mut c_void;
 }
 
 /// The value of the attribute of `element` in no namespace whose local name is `name`, as the code units of a filter
@@ -349,7 +352,9 @@ fn set_image(primitive: &mut SvgFilterPrimitive, element: Element<'_>, dest_widt
         frame_height = ((natural_height * scale).ceil() as i32).max(1);
     }
     // SAFETY: The element keeps its image data alive.
-    let frame = unsafe { web_html_decoded_image_data_frame(image_data, frame_width, frame_height) };
+    let frame = unsafe {
+        web_html_decoded_image_data_frame(image_data, NodeRef::from(element.node()), frame_width, frame_height)
+    };
     if frame.is_null() {
         return;
     }
@@ -459,6 +464,7 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
                     ("atop", 4),
                     ("xor", 5),
                     ("arithmetic", 6),
+                    ("lighter", 7),
                 ],
                 0,
             ) as u8,
@@ -509,19 +515,18 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
     } else if class_id == NodeClassId::SVGFEMorphologyElement {
         values.kind = Kind::Morphology;
         // https://drafts.fxtf.org/filter-effects/#element-attrdef-femorphology-operator
-        // NB: Erode is 1 and dilate is 2. A value other than erode, which matches without its case, dilates.
-        values.morphology_operator = match attribute_in_no_namespace(element, ak::fly_string_raw!("operator")) {
-            Some(value) if !value.units().eq_ignore_ascii_case("erode") => 2,
-            _ => 1,
-        };
+        values.morphology_operator = enumeration_attribute(
+            element,
+            ak::fly_string_raw!("operator"),
+            &[("erode", 1), ("dilate", 2)],
+            1,
+        ) as u8;
         (values.radius_x, values.radius_y) =
             number_optional_number_attribute(element, ak::fly_string_raw!("radius"), 0.0);
     } else if class_id == NodeClassId::SVGFEOffsetElement {
         values.kind = Kind::Offset;
-        // NB: Each of dx and dy is read as a number followed by an optional second number, of which dx is the first
-        //     number of its attribute and dy the second of its own.
-        values.dx = number_optional_number_attribute(element, ak::fly_string_raw!("dx"), 0.0).0;
-        values.dy = number_optional_number_attribute(element, ak::fly_string_raw!("dy"), 0.0).1;
+        values.dx = number_attribute(element, ak::fly_string_raw!("dx"), 0.0);
+        values.dy = number_attribute(element, ak::fly_string_raw!("dy"), 0.0);
     } else if class_id == NodeClassId::SVGFEDropShadowElement {
         values.kind = Kind::DropShadow;
         // The initial value for stdDeviation is 2.
@@ -605,6 +610,21 @@ pub(crate) fn filter_fits_primitive_budget(filter: Node<'_>, primitives_used: &m
     true
 }
 
+/// The size that a filter of the box in `slot` renders the images it draws for.
+pub(crate) fn filtered_box_size(rows: &impl GeometryRead, slot: NodeSlotId) -> IntSize {
+    let rect = page_rect_or_default(rows, slot).on_page();
+    let rect = enclosing_int_rect(FloatRect {
+        x: rect.x.to_float(),
+        y: rect.y.to_float(),
+        width: rect.width.to_float(),
+        height: rect.height.to_float(),
+    });
+    IntSize {
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
 /// Resolves the SVG filter that the `url()` value `url` of the filter list of the row in `slot` names, of the layout of
 /// `document`, into `published`.
 pub(crate) fn resolve_filter_reference(
@@ -661,25 +681,26 @@ pub(crate) fn resolve_filter_reference(
     if primitive_has_no_style {
         return SvgPaintResourceResolution::NotYet;
     }
-    let rect = absolute_rect_or_default(rows, slot);
-    let dest_size = enclosing_int_rect(FloatRect {
-        x: rect.x.to_float(),
-        y: rect.y.to_float(),
-        width: rect.width.to_float(),
-        height: rect.height.to_float(),
-    });
-    push_filter_primitives(filter, published, dest_size.width, dest_size.height);
+    let size = filtered_box_size(rows, slot);
+    push_filter_primitives(filter, published, size.width, size.height);
+    published.vector_images_rendered_for = filter
+        .children()
+        .filter(|child| child.class_id() == NodeClassId::SVGFEImageElement)
+        .filter_map(|child| svg_fe_image_element::image_data(NodeRef::from(child)))
+        // SAFETY: The element keeps its image data alive.
+        .any(|image_data| unsafe { facts_of(image_data) }.kind == DecodedImageKind::Vector)
+        .then_some(size);
     SvgPaintResourceResolution::Resolved
 }
 
 /// The code units of the fragment of `url`, percent-decoded, if `url` is a URL of the document of `node`.
-fn fragment_of_local_url(main_thread: &mut MainThread<'_>, node: NodeRef, url: &ak::Utf16String) -> Option<Vec<u16>> {
+fn fragment_of_local_url(node: NodeRef, url: &ak::Utf16String) -> Option<Vec<u16>> {
     let units = code_units(url.as_units());
     if let Some(fragment) = units.strip_prefix(&[u16::from(b'#')]) {
         return Some(decode_fragment_identifier(fragment));
     }
-    let url = encoding_parse_url(main_thread, node, url)?;
-    let document_url = document_url(node.document().cell());
+    let url = node.document_object().encoding_parse_url(url.as_units())?;
+    let document_url = node.document().document_core().url.get();
     if url.serialize(ExcludeFragment::Yes) != document_url.serialize(ExcludeFragment::Yes) {
         return None;
     }
@@ -699,7 +720,7 @@ pub(crate) fn resolve_canvas_filter_reference(
     primitives_used: &mut usize,
     origin_clean: &mut bool,
 ) -> Option<PublishedSvgFilter> {
-    let id = fragment_of_local_url(main_thread, canvas, url).filter(|id| !id.is_empty())?;
+    let id = fragment_of_local_url(canvas, url).filter(|id| !id.is_empty())?;
     let filter = get_an_element_by_id(canvas.document(), ak::Utf16StringUnits::Utf16(&id))
         .filter(|element| element.class_id() == NodeClassId::SVGFilterElement)?;
 

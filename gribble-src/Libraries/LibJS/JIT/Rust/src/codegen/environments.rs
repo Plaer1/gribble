@@ -46,7 +46,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             cache,
             environment,
             object,
-            temp,
+            ..
         } = registers;
 
         let (realm, executable) = (self.input(node, context), self.input(node, context + 1));
@@ -82,7 +82,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             environment_binding,
         );
         let expected = Address::new(cache, layout.global_variable_cache_dictionary_generation as i32);
-        self.branch_unless_dictionary_generation_is(scratch, expected, [temp, scratch], environment_binding);
+        self.branch_unless_dictionary_generation_is(scratch, expected, scratch, environment_binding);
         Ok(registers)
     }
 
@@ -203,8 +203,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .branch64_imm(Condition::Equal, object, value::EMPTY as i64, slow);
         self.store_value_in_cell(&binding, source);
         self.masm.bind(stored);
-        self.masm.move_imm32(output, 1);
-        self.bind_probe_failure(output, 0, failure, done);
+        self.finish_store_probe(output, failure, done);
         Ok(())
     }
 }

@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Hex.h>
+#include <AK/JsonArray.h>
+#include <AK/Random.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/Extension.h>
 #include <LibWebView/NotificationAttribution.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/ViewImplementation.h>
@@ -118,6 +122,144 @@ void NotificationManager::show(WebContentPage& page, u64 page_notification_id, W
     });
 }
 
+// ExtensionAPI.js sends the same scaled RGBA image as for action.setIcon().
+static RefPtr<Gfx::Bitmap const> notification_icon(JsonObject const& request)
+{
+    auto image = request.get_object("image"sv);
+    if (!image.has_value())
+        return {};
+    auto width = image->get_i32("width"sv).value_or(0);
+    auto height = image->get_i32("height"sv).value_or(0);
+    auto hex = image->get_string("data"sv);
+    if (width <= 0 || height <= 0 || width > NotificationManager::icon_maximum_side || height > NotificationManager::icon_maximum_side)
+        return {};
+    if (!hex.has_value() || hex->byte_count() != static_cast<size_t>(width * height) * 8)
+        return {};
+    auto pixels = decode_hex(*hex);
+    if (pixels.is_error())
+        return {};
+    return MUST(Gfx::Bitmap::create_with_raw_data(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, pixels.value().bytes(), { width, height }));
+}
+
+void NotificationManager::ExtensionRecord::apply(JsonObject const& request)
+{
+    auto const& changes = *request.get_object("options"sv);
+    if (changes.has_string("iconUrl"sv))
+        icon = notification_icon(request);
+    changes.for_each_member([&](String const& key, JsonValue const& value) {
+        if (!value.is_null())
+            options.set(key, value);
+    });
+    if (auto title = request.get_string("title"sv); title.has_value())
+        data.title = Utf16String::from_utf8(*title);
+    if (auto message = request.get_string("message"sv); message.has_value())
+        data.body = Utf16String::from_utf8(*message);
+    if (auto silent = request.get_bool("silent"sv); silent.has_value())
+        data.silent = *silent;
+    if (auto require_interaction = request.get_bool("requireInteraction"sv); require_interaction.has_value())
+        data.require_interaction = *require_interaction;
+}
+
+void NotificationManager::ExtensionRecord::fire(String event, Optional<bool> by_user) const
+{
+    JsonArray arguments;
+    arguments.must_append(id);
+    if (by_user.has_value())
+        arguments.must_append(*by_user);
+    auto json = arguments.serialized();
+    WebContentPage::for_each_extension_document(owner, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, event, json); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/notifications
+void NotificationManager::handle_extension_request(Extension const& extension, Web::PageId page_id, StringView function, String const& request_json, ExtensionAPIReply reply)
+{
+    if (function == "getAll"sv) {
+        JsonObject all;
+        for (auto const& entry : m_extension_notifications) {
+            if (entry.value.owner.ptr() == &extension)
+                all.set(entry.value.id, entry.value.options);
+        }
+        reply({}, all.serialized());
+        return;
+    }
+
+    auto request = MUST(JsonValue::from_string(request_json)).as_object();
+    auto id = request.get_string("id"sv).value_or({});
+    if (function == "create"sv && id.is_empty())
+        id = generate_random_uuid();
+
+    Optional<u64> replaces;
+    Optional<u64> oldest;
+    size_t count = 0;
+    for (auto const& [platform_id, record] : m_extension_notifications) {
+        if (record.owner.ptr() != &extension)
+            continue;
+        if (record.id == id)
+            replaces = platform_id;
+        if (!oldest.has_value())
+            oldest = platform_id;
+        ++count;
+    }
+
+    if (function == "clear"sv) {
+        reply({}, replaces.has_value() ? "true"_string : "false"_string);
+        if (replaces.has_value())
+            close_extension_notification(*replaces);
+        return;
+    }
+
+    // Reply before asking the platform to show the notification. A backend may report success or failure
+    // synchronously, and the extension must know the ID by the time the event arrives.
+    bool updating = function == "update"sv;
+    if (updating) {
+        reply({}, replaces.has_value() ? "true"_string : "false"_string);
+        if (!replaces.has_value())
+            return;
+    } else {
+        reply({}, JsonValue(id).serialized());
+        if (replaces.has_value())
+            m_extension_notifications.take(*replaces)->fire("notifications.onClosed"_string, false);
+        else if (count >= max_live_notifications_per_origin)
+            close_extension_notification(*oldest);
+    }
+
+    auto record = updating ? m_extension_notifications.take(*replaces).release_value() : ExtensionRecord { extension, move(id), {}, {}, nullptr };
+    record.apply(request);
+    record.data.renotify = !updating;
+    auto data = record.data;
+    auto icon = record.icon;
+    auto platform_id = m_next_id++;
+    m_extension_notifications.set(platform_id, move(record));
+    backend().show(PlatformNotification {
+        .id = platform_id,
+        .page_id = page_id,
+        .replaces = replaces,
+        .data = move(data),
+        .attribution = MUST(String::formatted("Extension: {}", extension.name())),
+        .icon = move(icon),
+    });
+}
+
+void NotificationManager::close_extension_notification(u64 id)
+{
+    auto record = m_extension_notifications.take(id);
+    backend().close(id);
+    record->fire("notifications.onClosed"_string, false);
+}
+
+void NotificationManager::close_extension_notifications(Extension const& extension)
+{
+    Vector<u64> ids;
+    for (auto const& [id, record] : m_extension_notifications) {
+        if (record.owner.ptr() == &extension)
+            ids.append(id);
+    }
+    for (auto id : ids) {
+        m_extension_notifications.remove(id);
+        backend().close(id);
+    }
+}
+
 void NotificationManager::close(WebContentPage& page, u64 page_notification_id)
 {
     if (auto index = index_of(page, page_notification_id); index.has_value())
@@ -222,6 +364,10 @@ void NotificationManager::report_closed(Record const& record, bool by_user)
 
 void NotificationManager::backend_did_show(u64 id)
 {
+    if (auto record = m_extension_notifications.get(id); record.has_value()) {
+        record->fire("notifications.onShown"_string);
+        return;
+    }
     auto index = index_of(id);
     if (!index.has_value())
         return;
@@ -232,6 +378,10 @@ void NotificationManager::backend_did_show(u64 id)
 
 void NotificationManager::backend_did_fail(u64 id)
 {
+    if (auto record = m_extension_notifications.take(id); record.has_value()) {
+        record->fire("notifications.onClosed"_string, false);
+        return;
+    }
     auto index = index_of(id);
     if (!index.has_value())
         return;
@@ -242,6 +392,10 @@ void NotificationManager::backend_did_fail(u64 id)
 
 void NotificationManager::backend_did_click(u64 id)
 {
+    if (auto record = m_extension_notifications.get(id); record.has_value()) {
+        record->fire("notifications.onClicked"_string);
+        return;
+    }
     auto index = index_of(id);
     if (!index.has_value())
         return;
@@ -269,6 +423,10 @@ void NotificationManager::backend_did_click(u64 id)
 
 void NotificationManager::backend_did_close(u64 id, NotificationBackend::ByUser by_user)
 {
+    if (auto record = m_extension_notifications.take(id); record.has_value()) {
+        record->fire("notifications.onClosed"_string, by_user == NotificationBackend::ByUser::Yes);
+        return;
+    }
     auto index = index_of(id);
     if (!index.has_value())
         return;

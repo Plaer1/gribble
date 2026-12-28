@@ -9,7 +9,6 @@
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
 #include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
@@ -36,6 +35,8 @@ bool web_fetch_controller_has_report_timing_steps(FetchController*);
 void web_fetch_controller_set_stop_steps(FetchController*, GC::Cell*, void (*steps)(GC::Cell*));
 void web_fetch_controller_report_timing(FetchController*, HTML::EnvironmentSettingsObject& global_settings_object);
 bool web_fetch_controller_response_arrived(FetchController const*);
+bool web_fetch_controller_did_read_body_to_end(FetchController*);
+void web_fetch_controller_let_go_of_request(FetchController*);
 u8 web_fetch_controller_progress(FetchController const*);
 void web_fetch_controller_retarget_for_sync_xhr(FetchController*);
 
@@ -64,6 +65,7 @@ void FetchController::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_report_timing_steps);
     if (m_awaited_end_of_body.has_value())
         visitor.visit(m_awaited_end_of_body->steps);
+    visitor.visit(m_fetch_ended_steps);
     visitor.visit(m_algorithms);
     visitor.visit(m_task_destination);
     visitor.visit(m_create_body_stream_steps);
@@ -181,6 +183,22 @@ void FetchController::did_end_fetch()
     VERIFY(m_started_fetch.has_value());
     if (auto* registry = m_registry.ptr())
         registry->release_fetch(m_started_fetch->fetch_id);
+
+    auto steps = exchange(m_fetch_ended_steps, nullptr);
+    if (steps && has_nothing_to_stop())
+        steps->function()();
+}
+
+void FetchController::let_go_of_request()
+{
+    VERIFY(has_nothing_to_stop());
+    m_algorithms = FetchAlgorithms::create(FetchAlgorithms::Input { m_control_block->body_intent() });
+    m_create_body_stream_steps = nullptr;
+
+    // NB: The body of a keepalive request, which is small, counts against the quota of its client until the request is
+    //     done.
+    if (!m_request->keepalive())
+        m_request->set_body({});
 }
 
 // https://fetch.spec.whatwg.org/#fetch-controller-abort
@@ -358,6 +376,16 @@ void web_fetch_controller_report_timing(FetchController* controller, HTML::Envir
     controller->report_timing(global_settings_object);
 }
 
+bool web_fetch_controller_did_read_body_to_end(FetchController* controller)
+{
+    return controller->did_read_body_to_end();
+}
+
+void web_fetch_controller_let_go_of_request(FetchController* controller)
+{
+    controller->let_go_of_request();
+}
+
 bool web_fetch_controller_response_arrived(FetchController const* controller)
 {
     return controller->response_arrived();
@@ -368,7 +396,8 @@ u8 web_fetch_controller_progress(FetchController const* controller)
 {
     return (controller->control_block().is_ongoing() ? 1 << 0 : 0)
         | (controller->has_started_request() ? 1 << 1 : 0)
-        | (controller->requires_network() ? 1 << 2 : 0);
+        | (controller->requires_network() ? 1 << 2 : 0)
+        | (controller->waits_for_preloaded_response() ? 1 << 3 : 0);
 }
 
 void web_fetch_controller_retarget_for_sync_xhr(FetchController* controller)

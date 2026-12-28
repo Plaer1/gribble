@@ -13,7 +13,7 @@ use super::effect::EffectFlag;
 use super::ffi::{FfiKeepAlive, HostEffectPerformer, run_procedure};
 use super::procedures::update_leaves_animation_as_it_is;
 use super::rendering_trace::note_rendering_trace_event;
-use super::throttling::can_skip_per_frame_animation_tick;
+use super::throttling::{can_skip_per_frame_animation_tick, is_held_in_skipped_contents};
 use super::timeline::{ScrollTimelineSource, TimelineCell, TimelineHandle, TimelineKind, TimelineUpdate};
 use super::timeline_source::{FoundBoxes, find_scroll_timeline_boxes, source_for_observation};
 use super::timing::{TimeValue, is_at_timeline_boundary};
@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn web_animation_document_animations(document: NonNull<c_void>) -> NonNull<c_void>;
     /// The clock of the host's `DOM::Document` `document`.
     fn web_animation_document_clock(document: NonNull<c_void>) -> FfiDocumentClock;
+    fn web_animation_prepare_to_take_frame_in(document: NonNull<c_void>);
 }
 
 /// What the host's `DOM::Document` `document` knows of animations, which lives as long as the document.
@@ -50,6 +51,13 @@ pub(crate) unsafe fn document_animations<'a>(document: NonNull<c_void>) -> &'a m
             .cast::<DocumentAnimations>()
             .as_mut()
     }
+}
+
+/// Lets the event loop take the layout in flight of the document of `timeline` in, ahead of a script call that asks
+/// about the boxes of its animations' targets, which takes a frame in flight in.
+pub(crate) fn prepare_to_take_frame_in(timeline: &TimelineCell) {
+    // SAFETY: The document of a timeline that is observed is live.
+    unsafe { web_animation_prepare_to_take_frame_in(timeline.document()) };
 }
 
 fn document_clock(document: NonNull<c_void>) -> FfiDocumentClock {
@@ -111,6 +119,13 @@ fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHo
     }
     for animation in &animations {
         let is_associated = timeline.associated_animations().borrow().contains(animation);
+        if is_associated && is_held_in_skipped_contents(animation) {
+            // SAFETY: The document of a timeline that is updated is live, and the borrow ends here.
+            unsafe { document_animations(timeline.document()) }
+                .held_in_skipped_contents
+                .insert(animation);
+            continue;
+        }
         if is_associated {
             run_procedure(animation, host.perform, |procedures| {
                 procedures.update(boundary_changed);
@@ -463,6 +478,11 @@ mod ffi_test_stubs {
 
     #[unsafe(no_mangle)]
     extern "C" fn web_animation_document_clock(_document: NonNull<c_void>) -> FfiDocumentClock {
+        unreachable!("the tests observe no document clocks")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_animation_prepare_to_take_frame_in(_document: NonNull<c_void>) {
         unreachable!("the tests observe no document clocks")
     }
 }

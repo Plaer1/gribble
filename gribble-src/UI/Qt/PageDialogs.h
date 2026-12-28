@@ -11,6 +11,7 @@
 #include <AK/kmalloc.h>
 #include <LibIPC/Reply.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 
 #include <QIcon>
 #include <QObject>
@@ -36,10 +37,15 @@ class PageDialogs final : public QObject {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit PageDialogs(WebContentView&);
+    explicit PageDialogs(WebContentView&, QString popup_extension_name = {});
 
-    // Called before a JavaScript dialog or the question about an external URL opens.
+    JavaScriptDialog& javascript_dialog() { return *m_javascript_dialog; }
+    Function<bool()> prepare_to_open = [] { return true; };
+
+    // Called before a JavaScript dialog, the question about an external URL or the file picker opens.
     Function<void()> on_open;
+    bool is_asking_user() const;
+    Function<void(QDialog&)> on_open_modal_dialog;
     // Called before the page asks the user whether it may close.
     Function<void()> on_before_unload_prompt;
     // Called once the user keeps the page that asked, before the page answers whoever wanted to close it.
@@ -52,10 +58,12 @@ public:
     void did_crash();
 
     // Returns whether the page can go at once. Otherwise, the page was asked, and its view closes once it agrees.
-    [[nodiscard]] bool request_close();
+    [[nodiscard]] bool request_close(Function<void(bool)> on_preflight);
+    bool has_pending_close_request() const { return m_already_requested_close; }
     // Asks the page whether it may close, without closing it.
     void request_close_preflight(Function<void(bool approved)> on_complete, bool allow_background_prompt = false);
     bool has_open_dialog() const;
+    bool is_close_preflight_current() const;
     void cancel_close_preflight();
     // Whether the page was asked and leaves it to the user, who has not answered yet.
     bool is_asking_user_to_leave() const;
@@ -66,11 +74,18 @@ private:
     void connect_javascript_dialogs();
     void connect_questions();
     void connect_pickers();
-    void will_open_javascript_dialog();
+    void open_modal_dialog(QDialog&);
+    void will_open_javascript_dialog(bool show_page_icon = true);
+    // These close what a page asked the user, without an answer.
+    void withdraw_javascript_dialog();
+    void withdraw_color_picker();
+    void withdraw_date_picker();
+    void withdraw_file_picker();
     void show_the_waiting_authentication_request();
     void update_page_cover();
 
     WebContentView& m_view;
+    QString m_popup_extension_name;
 
     PageCover* m_page_cover { nullptr };
     bool m_navigation_covers_page { false };
@@ -83,6 +98,8 @@ private:
         bool navigates_top_level_traversable { false };
         IPC::Reply<Optional<Utf16String>, Utf16String> reply;
     };
+    void cancel_authentication_request(u64 request_id);
+    u64 m_next_authentication_request_id { 0 };
     Optional<AuthenticationRequest> m_waiting_authentication_request;
     Optional<AuthenticationRequest> m_shown_authentication_request;
     QPointer<QColorDialog> m_color_picker_dialog;
@@ -92,6 +109,7 @@ private:
     QPointer<PastePopover> m_paste_popover;
 
     bool m_suppress_javascript_dialogs_until_navigation { false };
+    Vector<Web::HTML::CrossProcessId> m_documents_to_close;
     // The dialogs the current document has shown, and whether the user stopped it from showing more.
     u64 m_javascript_dialogs_shown_by_document { 0 };
     bool m_javascript_dialogs_blocked_for_document { false };

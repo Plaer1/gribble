@@ -25,6 +25,11 @@
 
 namespace Web::HTML {
 
+struct JavaScriptURLTarget {
+    CrossProcessId document_id;
+    TargetSnapshotParams target_snapshot_params;
+};
+
 // The serializable values captured before entering the navigate algorithm's in-parallel steps.
 // The UI process uses these to create the pending history entry after the unload check.
 struct NavigationStartRequest {
@@ -74,7 +79,9 @@ struct NavigationResponseLoadsADocument {
 
 struct NavigationResponseHandledAsADownload { };
 
-struct NavigationResponseCreatesAnHTTPErrorPage { };
+struct NavigationResponseCreatesAnHTTPErrorPage {
+    bool response_is_empty { false };
+};
 
 using NavigationResponseHandling = Variant<Empty, NavigationResponseLoadsADocument, NavigationResponseHandledAsADownload, NavigationResponseCreatesAnHTTPErrorPage>;
 
@@ -96,7 +103,6 @@ struct NavigationDocument {
     NavigationResponseDescriptor response;
     Optional<NavigationFetchTimingInfoDescriptor> fetch_timing_info;
     SerializedPolicyContainer policy_container;
-    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy;
     Optional<URL::URL> about_base_url;
     NavigationDocumentContent content;
 };
@@ -126,10 +132,10 @@ WEBCOMMON_API NavigationPopulationRequest create_navigation_population_request(C
 namespace IPC {
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::BrowserOwnedHistoryNavigationContext const&);
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::JavaScriptURLTarget const&);
 
 template<>
-WEBCOMMON_API ErrorOr<Web::HTML::BrowserOwnedHistoryNavigationContext> decode(Decoder&);
+WEBCOMMON_API ErrorOr<Web::HTML::JavaScriptURLTarget> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationStartRequest const&);
@@ -137,37 +143,9 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationStartRequest c
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::NavigationStartRequest> decode(Decoder&);
 
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseLoadsADocument const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseLoadsADocument> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationErrorPage const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationErrorPage> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationPDFViewer const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationPDFViewer> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationDocument const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationDocument> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationPopulation const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationPopulation> decode(Decoder&);
-
 }
 
 GC_UNTRACED_CAPTURE(Web::HTML::NavigationErrorPage);
 GC_UNTRACED_CAPTURE(Web::HTML::NavigationResponseLoadsADocument);
+
+#include <LibWebCommon/HTML/NavigationPopulationRequestCodecs.h>

@@ -8,6 +8,7 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
@@ -27,16 +28,14 @@ extern "C" {
 void* web_intersection_observer_create_internal(void* document, void* callback, size_t root_margin, size_t scroll_margin);
 void web_intersection_observer_observe(void* observer, void* target);
 void web_intersection_observer_unobserve(void* observer, void* target);
-bool web_intersection_observer_target_is_intersecting(void* observer, void* target);
+bool web_intersection_observer_target_is_intersecting(void* observer, void* target, bool* is_intersecting);
 void* web_intersection_observer_create_lazy_load_callback(DOM::Document&, HTML::EnvironmentSettingsObject&);
 
 // Called by Bindings/Rust/src/intersection_observer.
 void web_intersection_observer_did_observe(DOM::Document* document, DOM::Element* target);
+u64 web_intersection_observer_first_rendering_update(DOM::Document*);
+void web_intersection_observer_observe_layout_in_flight(DOM::Document*);
 HTML::EnvironmentSettingsObject* web_intersection_observer_document_settings_object(DOM::Document*);
-GC::ForeignCell* web_dom_document_intersection_observers(DOM::Document*);
-void web_dom_document_set_intersection_observers(DOM::Document*, GC::ForeignCell*);
-GC::ForeignCell* web_dom_element_intersection_observer_registrations(DOM::Element*);
-void web_dom_element_set_intersection_observer_registrations(DOM::Element*, GC::ForeignCell*);
 }
 
 GC::Ref<IntersectionObserver> IntersectionObserver::create_internal(DOM::Document& document, GC::Ref<WebIDL::CallbackType> callback, Utf16String root_margin, Utf16String scroll_margin)
@@ -55,9 +54,12 @@ void IntersectionObserver::unobserve(DOM::Element& target)
     web_intersection_observer_unobserve(this, static_cast<GC::Cell*>(&target));
 }
 
-bool IntersectionObserver::target_is_intersecting(DOM::Element& target) const
+Optional<bool> IntersectionObserver::target_is_intersecting(DOM::Element& target) const
 {
-    return web_intersection_observer_target_is_intersecting(const_cast<IntersectionObserver*>(this), static_cast<GC::Cell*>(&target));
+    bool is_intersecting = false;
+    if (!web_intersection_observer_target_is_intersecting(const_cast<IntersectionObserver*>(this), static_cast<GC::Cell*>(&target), &is_intersecting))
+        return {};
+    return is_intersecting;
 }
 
 GC::Ref<WebIDL::CallbackType> create_lazy_load_intersection_observer_callback(DOM::Document& document)
@@ -72,6 +74,19 @@ void web_intersection_observer_did_observe(DOM::Document* document, DOM::Element
         return;
     set_rendering_pending(*document, RenderingPendingReason::NeedsRenderingUpdate, 1);
     document->page().client().request_frame();
+}
+
+u64 web_intersection_observer_first_rendering_update(DOM::Document* document)
+{
+    if (!document)
+        return 0;
+    return HTML::main_thread_event_loop().first_rendering_update_to_observe_intersections_of(*document);
+}
+
+void web_intersection_observer_observe_layout_in_flight(DOM::Document* document)
+{
+    if (document)
+        HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
 }
 
 HTML::EnvironmentSettingsObject* web_intersection_observer_document_settings_object(DOM::Document* document)
@@ -106,26 +121,6 @@ DOM::Node* intersection_observation_facts(DOM::Node* node, DOM::Node* observer_d
         facts->viewport_intersection_height = intersection->height().raw_value();
     }
     return navigable->local_root()->active_document().ptr();
-}
-
-GC::ForeignCell* web_dom_document_intersection_observers(DOM::Document* document)
-{
-    return document->intersection_observers().ptr();
-}
-
-void web_dom_document_set_intersection_observers(DOM::Document* document, GC::ForeignCell* intersection_observers)
-{
-    document->set_intersection_observers(*intersection_observers);
-}
-
-GC::ForeignCell* web_dom_element_intersection_observer_registrations(DOM::Element* element)
-{
-    return element->intersection_observer_registrations().ptr();
-}
-
-void web_dom_element_set_intersection_observer_registrations(DOM::Element* element, GC::ForeignCell* registrations)
-{
-    element->set_intersection_observer_registrations(*registrations);
 }
 
 }

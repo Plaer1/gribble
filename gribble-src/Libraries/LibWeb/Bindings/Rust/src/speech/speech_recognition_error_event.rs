@@ -6,14 +6,13 @@
 
 //! SpeechRecognitionErrorEvent, https://webaudio.github.io/web-speech-api/#speechrecognitionerrorevent
 
-use core::mem::offset_of;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 
 #[derive(Clone, Copy)]
@@ -44,13 +43,7 @@ pub(crate) struct SpeechRecognitionErrorEvent {
     message: Utf16String,
 }
 
-impl Inherits<Event> for SpeechRecognitionErrorEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(SpeechRecognitionErrorEvent, Event, event);
 
 impl Wrappable for SpeechRecognitionErrorEvent {}
 
@@ -64,16 +57,11 @@ impl SpeechRecognitionErrorEvent {
         r#type: Utf16String,
         event_init_dict: SpeechRecognitionErrorEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
+        Ok(Self::create(cx.vm(), &r#type, event_init_dict))
     }
 
-    pub(crate) fn create(
-        vm: &Vm,
-        realm: Gc<Realm>,
-        r#type: &Utf16String,
-        init: SpeechRecognitionErrorEventInit,
-    ) -> Ref<Self> {
-        let event = Event::new::<Self>(realm, r#type, &init.parent);
+    pub(crate) fn create(vm: &Vm, r#type: &Utf16String, init: SpeechRecognitionErrorEventInit) -> Ref<Self> {
+        let event = Event::new::<Self>(r#type, &init.parent);
         allocate(vm, |_| Self {
             event,
             error: init.error,

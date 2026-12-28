@@ -15,7 +15,9 @@ use super::effect::{AnimationEffectCell, AnimationEffectId, CompositorAnimationS
 use super::ffi::{FfiKeepAlive, element_tree_order};
 use super::host_timing::{FfiAnimationKind, FfiAnimationTimingState, FfiCompositorAnchorKind};
 use super::keyframes::{KeyframeSet, KeyframeValue};
-use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
+use super::throttling::{
+    can_skip_per_frame_animation_tick, can_skip_per_frame_style_update, is_held_in_skipped_contents,
+};
 use super::timing::{AnimationEffectPhase, AnimationPlayState, TimeValueType};
 use crate::css::absolutize::{Absolutized, ElementFacts, absolutize_with_element_facts};
 use crate::css::computed_value_views::ComputedValuesView;
@@ -36,7 +38,7 @@ use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::units_equal_ascii;
 use crate::fast_hash::{FastMap, FastSet};
-use crate::html::title::body_element;
+use crate::html::body::body_element;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::layout::row_reads::RowSnapshot;
@@ -554,10 +556,48 @@ impl Pass<'_> {
         )
     }
 
+    /// The box of `target`, where it is rendered: a box in the contents of an element that skips them is not.
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
     fn layout_node(&self, target: FfiCompositorTarget) -> Option<NodeSlotId> {
         // SAFETY: The host answers synchronously.
         let slot = unsafe { (self.host.layout_node)(self.host.context, target) };
-        (slot != NodeSlotId::INVALID).then_some(slot)
+        if slot == NodeSlotId::INVALID {
+            return None;
+        }
+        let rows = self.document_host.fresh_rows(self.read);
+        let mut ancestor = rows.node(slot).map(|row| row.parent);
+        while let Some(row) = ancestor.and_then(|ancestor| rows.node(ancestor)) {
+            if row.skips_contents {
+                return None;
+            }
+            ancestor = Some(row.parent);
+        }
+        Some(slot)
+    }
+
+    /// Whether an element with content-visibility: auto is in the box of `target`, or is its element. Where it is decides
+    /// whether it skips its contents, so rendering updates have to follow a transform that moves it.
+    fn moves_auto_content_visibility(&self, target: FfiCompositorTarget) -> bool {
+        let boxes = self
+            .document_host
+            .host_tables()
+            .boxes_with_auto_content_visibility
+            .borrow();
+        if boxes.is_empty() {
+            return false;
+        }
+        let Some(moved) = self.layout_node(target) else {
+            return false;
+        };
+        let rows = self.document_host.fresh_rows(self.read);
+        boxes.iter().any(|&slot| {
+            core::iter::successors(Some(slot), |&slot| {
+                rows.node(slot)
+                    .map(|row| row.parent)
+                    .filter(|parent| !parent.is_invalid())
+            })
+            .any(|slot| slot == moved)
+        })
     }
 
     fn note_target_layout_node(&mut self, layout_node: NodeSlotId) {
@@ -962,7 +1002,7 @@ impl Pass<'_> {
         // NB: Asking whether the transform animations of a box keep its axes in place can call into the host, so the
         //     boxes up to the observation root are read first.
         let ancestors = {
-            let mut main_thread = self.main_thread.borrow_mut();
+            let main_thread = self.main_thread.borrow_mut();
             let document = animated_target.document();
             let snapshot = self.document_host.fresh_rows(self.read);
             self.document_host.read_rows(self.read, false, |rows| {
@@ -976,7 +1016,7 @@ impl Pass<'_> {
                     });
                     ancestors.push((slot, transform_can_map_axes));
                     if transform_can_map_axes
-                        || dom_node_of_row(&mut main_thread, document, &snapshot, slot) == Some(observation_root)
+                        || dom_node_of_row(&main_thread, document, &snapshot, slot) == Some(observation_root)
                     {
                         break;
                     }
@@ -1028,7 +1068,7 @@ impl Pass<'_> {
         {
             return false;
         }
-        let mut main_thread = self.main_thread.borrow_mut();
+        let main_thread = self.main_thread.borrow_mut();
         // SAFETY: The target of an effect is a live element.
         let element = unsafe { NodeRef::from_cell(target.element.cast().as_ref(), &main_thread) };
         let document = element.document();
@@ -1097,7 +1137,7 @@ impl Pass<'_> {
                     continue;
                 };
                 if node_facts::kind_is_svg_box(kind) {
-                    let dom_node = dom_node_of_row(&mut main_thread, document, &snapshot, slot);
+                    let dom_node = dom_node_of_row(&main_thread, document, &snapshot, slot);
                     if !query.can_include_svg_descendants
                         || !dom_node.is_some_and(|node| {
                             is_svg_element(node) && !svg_element_can_be_painted_elsewhere(&main_thread, node)
@@ -1137,7 +1177,7 @@ impl Pass<'_> {
                         || style_queries::is_sticky_position(style)
                         || style_queries::handle_value(&style.effects().filter.filter_list).is_some()
                 }) || self
-                    .ancestor_animation_moves_paint(slot, dom_node_of_row(&mut main_thread, document, &snapshot, slot));
+                    .ancestor_animation_moves_paint(slot, dom_node_of_row(&main_thread, document, &snapshot, slot));
                 if can_move_or_expand_paint {
                     // NB: A transform or filter outside a clip can bring its paint into view. A later, outer clip
                     //     can still prove that the entire transformed or filtered subtree remains offscreen.
@@ -1199,7 +1239,7 @@ fn svg_box_uses_its_bounding_box(
     let Some(style) = rows.node_style_if_live(slot) else {
         return true;
     };
-    let mut resource_in_user_space = |kind| {
+    let resource_in_user_space = |kind| {
         let mut child = rows.node_first_child_if_live(slot);
         while let Some(resource) = child {
             if rows.node_kind_if_live(resource) == Some(kind) {
@@ -1828,7 +1868,7 @@ fn update_candidate(
     }
     set_flag(
         EffectFlag::ObservationRelevantCompositorAnimation,
-        transform_affects_observation,
+        transform_affects_observation || (selected_for_transform && pass.moves_auto_content_visibility(target)),
     );
     schedule_next_phase_wakeup(state);
     // OPTIMIZATION: Ordinary rendering updates advance the WebContent timeline without changing compositor
@@ -1871,6 +1911,9 @@ pub unsafe extern "C" fn animations_document_service_compositor_animation_wakeup
     // SAFETY: Guaranteed by the caller, and the borrow ends before any sample is asked for.
     let candidates = candidates_of(unsafe { &mut *animations }, None);
     for (animation, effect) in candidates {
+        if is_held_in_skipped_contents(&animation) {
+            continue;
+        }
         let state = animation.borrow().timing_state(Some(timestamp));
         let Some(current_time) = state.current_time_at_timestamp.get() else {
             continue;

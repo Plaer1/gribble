@@ -9,7 +9,7 @@
 #include <AK/Array.h>
 #include <LibCore/Resource.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/ImageFormats/WebPLoader.h>
+#include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibWebCommon/Appearance/EmojiPack.h>
 #include <LibWebCommon/Appearance/PageAppearance.h>
 #include <UI/Qt/Application.h>
@@ -69,7 +69,7 @@ static QImage packed_sprite(u32 seed)
     auto bytes = Web::Appearance::bundled_emoji_pack_image(seed);
     if (bytes.is_empty() || bytes.size() > 256 * KiB)
         return {};
-    auto decoder = Gfx::WebPImageDecoderPlugin::create(bytes);
+    auto decoder = Gfx::ImageDecoder::create(bytes);
     if (decoder.is_error())
         return {};
     auto size = decoder.value()->size();

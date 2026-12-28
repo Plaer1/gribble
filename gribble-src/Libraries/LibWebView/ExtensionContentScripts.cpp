@@ -12,6 +12,7 @@
 #include <LibIPC/ReplyScope.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
+#include <LibWebCommon/WebExtensions/DocumentId.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -102,6 +103,12 @@ void add_to_population(WebContentPage& page, NavigationLoader const& loader, Can
             initialization.content_scripts.append(scripts.release_value());
             extensions_with_content_scripts.set(extension->load_serial());
         }
+        bool messaging = false;
+        if (auto scripts = extension->user_scripts_of_document(initialization.creation_url, !navigable->parent(), messaging); scripts.has_value()) {
+            initialization.content_scripts.append(scripts.release_value());
+            if (messaging)
+                extensions_with_content_scripts.set(extension->user_script_serial());
+        }
     }
     populated_document->did_get_content_scripts(move(extensions_with_content_scripts));
 }
@@ -149,6 +156,13 @@ bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNav
     return extension.content_scripts_run_in_document(document.creation_url(), principal_url_of(navigable, document.origin()), !navigable.parent());
 }
 
+bool user_scripts_run_in(Extension const& extension, WebContentPage const& page, CanonicalDocument const& document)
+{
+    auto const& scripts = document.extensions_with_content_scripts();
+    return extension.user_script_serial() && scripts.has_value() && scripts->contains(extension.user_script_serial())
+        && may_put_content_into(extension, page, document);
+}
+
 // Calls the callback for each navigable with an active document that a page hosts.
 static void for_each_hosted_navigable(Function<void(WebContentPage&, CanonicalNavigable const&)> const& callback)
 {
@@ -177,6 +191,23 @@ void for_each_document(Extension const& extension, Function<void(WebContentPage&
     });
 }
 
+void for_each_message_target(Extension const& extension, CanonicalTraversable const& traversable, ExtensionTabsAction const& action, Function<void(WebContentPage&, Web::HTML::CrossProcessId, String const&)> const& callback)
+{
+    for_each_hosted_navigable([&](WebContentPage& page, CanonicalNavigable const& navigable) {
+        if (&page.traversable() != &traversable)
+            return;
+        if (action.frame_id.has_value() && navigable.extension_frame_id() != *action.frame_id)
+            return;
+        auto document_id = navigable.active_document().id();
+        if (!action.document_ids.is_empty() && !action.document_ids.contains_slow(document_id))
+            return;
+        if (run_in(extension, page, navigable))
+            callback(page, document_id, extension.uuid());
+        if (user_scripts_run_in(extension, page, navigable.active_document()))
+            callback(page, document_id, extension.user_script_context_id());
+    });
+}
+
 namespace {
 
 // A request of tabs.executeScript(), scripting.executeScript() and the like, which waits for the documents it went to.
@@ -195,6 +226,7 @@ struct PendingInjection {
     // what they threw. A document that went away before its time came has neither.
     struct Result {
         u64 frame_id { 0 };
+        Web::HTML::CrossProcessId document_id;
         Optional<String> json;
         Optional<String> error;
     };
@@ -245,7 +277,7 @@ static void answer(PendingInjection const& injection)
             continue;
         }
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/scripting/InjectionResult
-        builder.appendff("{{\"frameId\":{},", result.frame_id);
+        builder.appendff("{{\"frameId\":{},\"documentId\":\"{}\",", result.frame_id, Web::WebExtensions::document_id_for_api(result.document_id));
         if (result.error.has_value())
             builder.appendff("\"error\":{}}}", JsonValue(*result.error).serialized());
         else
@@ -300,6 +332,9 @@ void inject(Extension const& extension, ExtensionAPIReply reply, CanonicalTraver
     };
     Vector<Target> targets;
     HashTable<u64> found_frame_ids;
+    HashTable<Web::HTML::CrossProcessId> missing_document_ids;
+    for (auto document_id : action.document_ids)
+        missing_document_ids.set(document_id);
     bool may_inject_into_named_frames = true;
     auto tab = traversable.view();
     if (!tab.has_value()) {
@@ -310,10 +345,11 @@ void inject(Extension const& extension, ExtensionAPIReply reply, CanonicalTraver
     for_each_hosted_navigable([&](WebContentPage& page, CanonicalNavigable const& navigable) {
         if (&page.traversable() != &traversable)
             return;
-        auto is_named = action.frame_ids.contains_slow(navigable.extension_frame_id());
-        if (!is_named && !action.all_frames)
-            return;
         auto const& document = navigable.active_document();
+        auto names_document = missing_document_ids.remove(document.id());
+        auto is_named = action.frame_ids.contains_slow(navigable.extension_frame_id());
+        if (!is_named && !names_document && !action.all_frames)
+            return;
         auto may_inject = may_put_content_into(extension, page, document) && extension.may_inject_into(document.creation_url(), principal_url_of(navigable, document.origin()), action.match_about_blank, tab_id);
         if (is_named) {
             found_frame_ids.set(navigable.extension_frame_id());
@@ -324,6 +360,12 @@ void inject(Extension const& extension, ExtensionAPIReply reply, CanonicalTraver
     });
     if (action.is_of_scripting_api) {
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/scripting/InjectionTarget
+        for (auto document_id : action.document_ids) {
+            if (missing_document_ids.contains(document_id)) {
+                reject(MUST(String::formatted("Invalid documentId: {}", Web::WebExtensions::document_id_for_api(document_id))));
+                return;
+            }
+        }
         Vector<u64> missing_frame_ids;
         for (auto frame_id : action.frame_ids) {
             if (!found_frame_ids.contains(frame_id))
@@ -376,6 +418,7 @@ void inject(Extension const& extension, ExtensionAPIReply reply, CanonicalTraver
         .files = action.files,
         .run_at = action.run_at,
         .is_user_style_sheet = action.is_user_style_sheet,
+        .clone_result = action.clone_result,
     };
 
     if (is_script) {
@@ -404,7 +447,7 @@ void inject(Extension const& extension, ExtensionAPIReply reply, CanonicalTraver
     for (size_t index = 0; index < targets.size(); ++index) {
         auto const& target = targets[index];
         auto document_id = target.navigable->active_document().id();
-        pending->results.unchecked_append({ .frame_id = target.navigable->extension_frame_id(), .json = {}, .error = {} });
+        pending->results.unchecked_append({ .frame_id = target.navigable->extension_frame_id(), .document_id = document_id, .json = {}, .error = {} });
         pending->awaited_documents.set(document_id, target.page);
         target.page->async_inject_extension_content(target.navigable->id(), document_id, injection, pending->requests.track([&pending = *pending, document_id, index](IPC::ReplyOr<Messages::WebContentServer::InjectExtensionContentResponse> response) {
             if (!pending.awaited_documents.remove(document_id))
@@ -433,14 +476,9 @@ static void stop_awaiting_documents(Function<bool(Web::HTML::CrossProcessId, Ref
 
 static void cancel_injections_of(Extension const& extension)
 {
-    HashTable<WebContentPage*> cancelled_pages;
     pending_injections().remove_all_matching([&](auto& injection) {
         if (injection->extension_load_serial != extension.load_serial())
             return false;
-        for (auto const& [document_id, page] : injection->awaited_documents) {
-            if (cancelled_pages.set(page.ptr()) == HashSetResult::InsertedNewEntry && page->is_open())
-                page->async_cancel_extension_content_injections(extension.uuid(), extension.load_serial());
-        }
         injection->reply("The extension unloaded"_string, {});
         return true;
     });

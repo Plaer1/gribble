@@ -16,10 +16,10 @@ use ak::Utf16String;
 use libjs_rust::api::Trace;
 use libjs_rust::api::Vm;
 use libjs_rust::api::{EmbedderCell, GcWeak};
-use libweb_rust::web_audio::rendering::script_processor_pipe::{
+use libweb_webaudio::rendering::script_processor_pipe::{
     ScriptProcessorPipe, ScriptProcessorPipeClient, ScriptProcessorPipeConfig,
 };
-use libweb_rust::web_audio::rendering::script_processor_render_node::create_script_processor_render_node;
+use libweb_webaudio::rendering::script_processor_render_node::create_script_processor_render_node;
 
 use super::audio_buffer::AudioBuffer;
 use super::audio_node::{AnyAudioNode, AudioNode, ChannelCountMode};
@@ -27,13 +27,14 @@ use super::audio_processing_event::AudioProcessingEvent;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::{Event, EventInit};
 
 // https://webaudio.github.io/web-audio-api/#ScriptProcessorNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ScriptProcessorNode {
     node: AudioNode,
     #[gc(untraced)]
@@ -43,11 +44,7 @@ pub(crate) struct ScriptProcessorNode {
     number_of_output_channels: u8,
 }
 
-impl Inherits<AudioNode> for ScriptProcessorNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(ScriptProcessorNode, AudioNode, node);
 
 impl Wrappable for ScriptProcessorNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -92,7 +89,7 @@ fn block_count_for_context(context: AnyBaseAudioContext, buffer_size: usize) -> 
         return 2;
     }
     let quantum_size = BaseAudioContext::RENDER_QUANTUM_SIZE as usize;
-    let sizing = libweb_rust::web_audio::rendering::audio_worklet_pipe::ring_sizing_for_device_latency(
+    let sizing = libweb_webaudio::rendering::audio_worklet_pipe::ring_sizing_for_device_latency(
         100,
         context.sample_rate_value(),
         quantum_size,
@@ -194,11 +191,8 @@ impl ScriptProcessorNode {
             (start_frame + (config.block_count * config.buffer_size) as u64) as f64 / f64::from(sample_rate);
         let realm = self.node.context_value().realm();
         with_temporary_execution_context_and_callbacks(realm, || {
-            let event = Event::new::<AudioProcessingEvent>(
-                realm,
-                &Utf16String::from_ascii(b"audioprocess"),
-                &EventInit::default(),
-            );
+            let event =
+                Event::new::<AudioProcessingEvent>(&Utf16String::from_ascii(b"audioprocess"), &EventInit::default());
             let event = AudioProcessingEvent::create(vm, event, playback_time, input_buffer, output_buffer);
             self.node.event_target().dispatch_event(event);
         });

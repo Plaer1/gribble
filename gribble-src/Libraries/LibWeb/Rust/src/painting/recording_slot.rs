@@ -293,11 +293,15 @@ impl RecordingJob {
             held_frame,
         } = self;
         let (pending, trace) = record_frame(frame, &mut recorder, viewport, trace_recordings, inputs);
-        // A recording that renders an SVG image the recording published last did not draw leaves its frame for the host
-        // to present, which renders it.
+        // A recording that draws an SVG image only the host renders leaves its frame for the host to present.
         let rendered_vector_images = match crate::painting::record::publish::renders_vector_images(&pending) {
             false => Some(None),
-            true => crate::painting::record::publish::published_vector_image_records(&pending, &recorder).map(Some),
+            true => crate::painting::record::publish::vector_image_records_beside_host(
+                &pending,
+                &recorder,
+                crate::painting::record::publish::VectorImagesAtNewSizes::Render,
+            )
+            .map(Some),
         };
         let recorded = match (presentation.as_mut(), presenting, rendered_vector_images) {
             (Some(presentation), Some(presenting), Some(rendered_vector_images)) => {
@@ -499,7 +503,7 @@ fn window_to_record(
     Some(crate::painting::record::window::window_of_frame(
         published.and_then(|published| published.window.as_ref().zip(published.visual_context_tree.as_deref())),
         tree,
-        inputs.uncaptured.device_viewport_size,
+        inputs.device_viewport_size,
         inputs.device_pixels_per_css_pixel,
         paint_state.scroll_own_offsets(),
     ))
@@ -516,10 +520,10 @@ pub(crate) fn record_frame(
         published_recording,
         published_recording_count,
         scratch,
-        absolute_rects,
+        page_rects,
         published_inputs,
     } = recorder;
-    let source = PaintSource::new(&frame, absolute_rects);
+    let source = PaintSource::new(&frame, page_rects);
     let publishes_recording = published_recording_count.note_recording(inputs.publishes_recording);
     let window = window_to_record(&frame, &inputs, published_recording.as_deref());
     let mut recording = crate::painting::record::traversal::record_display_list(
@@ -595,7 +599,7 @@ pub(crate) struct FrameInputs {
     pub(crate) css_viewport_rect: crate::css::css_pixels::CssPixelRect,
     pub(crate) publishes_recording: bool,
     /// The canvas rect the root background painted in the recording published last, if any.
-    pub(crate) published_root_background_canvas_rect: Option<crate::css::css_pixels::CssPixelRect>,
+    pub(crate) published_root_background_canvas_rect: Option<crate::painting::space::PageRect>,
 }
 
 /// A document's frame, frozen for a recording, with what the recording reads beside it, and the rows version it was
@@ -929,6 +933,14 @@ impl RecordingSlot {
         }
     }
 
+    /// The inputs of the last recording that published, where no recording in flight has them.
+    pub(crate) fn published_inputs(&self) -> Option<RecordingInputs> {
+        match &self.recorder {
+            Recorder::Here(recorder) => recorder.published_inputs.clone(),
+            Recorder::InFlight(_) => None,
+        }
+    }
+
     /// The committed frame that waits for the host to render its SVG images, with the recorder state, which goes with
     /// it to the Paint thread again: the host hands the frame back to the slot to fly with.
     pub(crate) fn take_vector_image_frame(&mut self) -> Option<(SampledFrame<VectorImageFrame>, RecorderState)> {
@@ -945,6 +957,15 @@ impl RecordingSlot {
             && let Recorder::Here(recorder) = &mut self.recorder
         {
             recorder.forget_published_recording();
+        }
+    }
+
+    /// Lets go of the recording the document published last and of what its recordings leave for the next one to reuse,
+    /// so that the next one records from scratch. A recording in flight keeps what it has.
+    pub(crate) fn release_recordings(&mut self) {
+        self.discard_pending_recording();
+        if let Recorder::Here(recorder) = &mut self.recorder {
+            recorder.release_recordings();
         }
     }
 }

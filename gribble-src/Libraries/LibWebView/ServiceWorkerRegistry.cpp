@@ -9,7 +9,7 @@
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
 #include <LibHTTP/Header.h>
-#include <LibIPC/TransportHandle.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
@@ -309,7 +309,19 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of_r
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
-Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+{
+    return handle_fetch(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request, move(frame), move(on_complete));
+}
+
+// https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch_of_worker_script(CanonicalWorkerEnvironmentSettingsObject const& reserved_client, Web::Fetch::Infrastructure::Request const& request, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+{
+    return handle_fetch(partition_of(reserved_client), reserved_client.id(), request, {}, move(on_complete));
+}
+
+// https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch(Optional<Partition> const& partition, Web::HTML::EnvironmentId const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
 {
     // 9.5. Let storage key be the result of running obtain a storage key given reservedClient.
     // 9.6. Set registration to the result of running Match Service Worker Registration given storage key and request's
@@ -318,7 +330,7 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 9.8. If request's destination is not "report", set reservedClient's active service worker to registration's
     //      active worker.
     // AD-HOC: This is the request's current URL, so that a registration can match the URL a redirect leads to.
-    auto match = match_reserved_client(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request.current_url());
+    auto match = match_reserved_client(partition, reserved_client, request.current_url());
     if (!match.has_value()) {
         on_complete(Web::ServiceWorker::FetchEventFallback {});
         return {};
@@ -329,7 +341,7 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 12. Let shouldSoftUpdate be true if any of the following are true, and false otherwise:
     //     - request is a non-subresource request.
     //     - request is a subresource request and registration is stale.
-    // NB: A navigation request is a non-subresource request, for which the match scheduled Soft Update.
+    // NB: A request with a reserved client is a non-subresource request, for which the match scheduled Soft Update.
     // FIXME: 13. If activeWorker's list of router rules is not empty:
     // 14. Let responseForAutoPreload be null.
     // 15. If request is a navigation request, request's method is `GET`, registration's active worker's set of event
@@ -375,13 +387,16 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 17.4.8. If client is not null, initialize e's clientId attribute to client's id.
     // AD-HOC: A navigation request's fetch event has an empty clientId, even when the navigation has an initiating
     //         client.
+    auto descriptor = Web::ServiceWorker::describe_request(request);
+    if (!request.is_navigation_request() && request.client_snapshot())
+        descriptor.client_id = request.client_snapshot()->id.to_string();
+
     // 17.4.9. If request is a non-subresource request, request's destination is not "report", and reservedClient is not
     //         null, initialize e's resultingClientId attribute to reservedClient's id.
     // FIXME: A navigation that reuses the window of an initial about:blank document discards reservedClient, whose id
     //        then names no client.
     //        https://github.com/w3c/ServiceWorker/issues/1245
-    auto descriptor = Web::ServiceWorker::describe_request(request);
-    descriptor.resulting_client_id = reserved_client.id.to_string();
+    descriptor.resulting_client_id = reserved_client.to_string();
 
     // AD-HOC: A navigation from the browser's UI has no client, and its request's origin is a new opaque origin. A
     //         request that the service worker makes from it would be cross-site if it kept that origin, so its origin
@@ -394,33 +409,29 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     //     types to handle contains fetch, and registration's active worker's all fetch listeners are empty flag is not
     //     set then:
     //     1. If registration's navigation preload enabled flag is set then:
-    // NB: A request that reaches these steps is a navigation request whose registration's active worker handles
-    //     fetch.
+    // NB: A request that reaches these steps has a registration whose active worker handles fetch.
     auto const* registration = registration_by_id(active_worker.registration_id);
-    auto navigation_is_preloaded = registration && registration->navigation_preload_enabled && request.method() == "GET"sv;
+    auto navigation_is_preloaded = request.is_navigation_request() && registration && registration->navigation_preload_enabled && request.method() == "GET"sv;
     descriptor.navigation_is_preloaded = navigation_is_preloaded;
 
     // 17.4. Queue a task task to run the following substeps:
     // NB: The worker's process queues the task, and runs the steps that follow it.
-    auto navigation_fetch_event_id = ++m_next_navigation_fetch_event_id;
-    m_navigation_fetch_events.set(navigation_fetch_event_id, NavigationFetchEvent { .service_worker = active_worker.id, .fetch_id = 0, .reserved_client = reserved_client.id, .on_complete = move(on_complete) });
-    auto fetch_id = channel->dispatch_fetch_event(
-        move(descriptor),
-        [weak_this = make_weak_ptr(), navigation_fetch_event_id](Web::ServiceWorker::FetchEventResult result) {
-            auto* registry = weak_this.ptr();
-            if (!registry)
-                return;
-            if (auto fetch_event = registry->m_navigation_fetch_events.take(navigation_fetch_event_id); fetch_event.has_value())
-                fetch_event->on_complete(move(result));
-        },
-        [weak_this = make_weak_ptr(), navigation_fetch_event_id](Web::ServiceWorker::FetchEventRequest) {
-            // NB: The channel closes as the worker is terminated, so the steps run once that is done.
-            Core::deferred_invoke([weak_this, navigation_fetch_event_id] {
-                if (auto* registry = weak_this.ptr())
-                    registry->service_worker_stopped_before_navigation_fetch_event_settled(navigation_fetch_event_id);
-            });
+    auto hub_fetch_event_id = ++m_next_hub_fetch_event_id;
+    auto on_settled = [weak_this = make_weak_ptr(), hub_fetch_event_id](FetchEventResult result) {
+        if (auto* registry = weak_this.ptr()) {
+            if (auto event = registry->m_hub_fetch_events.take(hub_fetch_event_id); event.has_value())
+                event->on_complete(move(result));
+        }
+    };
+    auto on_closed = [weak_this = make_weak_ptr(), hub_fetch_event_id, on_settled](FetchEventRequest request) {
+        // NB: The channel closes as the worker is terminated, so the steps run once that is done.
+        Core::deferred_invoke([weak_this, hub_fetch_event_id, on_settled, request = move(request)]() mutable {
+            if (auto* registry = weak_this.ptr())
+                registry->service_worker_stopped_before_hub_fetch_event_settled(hub_fetch_event_id, move(request), move(on_settled));
         });
-    m_navigation_fetch_events.get(navigation_fetch_event_id)->fetch_id = fetch_id;
+    };
+    auto fetch_id = channel->dispatch_fetch_event(move(descriptor), move(on_settled), move(on_closed));
+    m_hub_fetch_events.set(hub_fetch_event_id, HubFetchEvent { .service_worker = active_worker.id, .channel = channel->make_weak_ptr(), .fetch_id = fetch_id, .reserved_client = reserved_client, .on_complete = move(on_complete) });
 
     // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
     // 15.1.1. Let preloadRequest be the result of cloning the request request.
@@ -431,55 +442,67 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     if (navigation_is_preloaded) {
         auto preload = ServiceWorkerNavigationPreload::start(
             m_session, request, frame, registration->navigation_preload_header_value,
-            [weak_channel = channel->make_weak_ptr(), fetch_id](Optional<Web::ServiceWorker::FetchEventResponse> response, Optional<IPC::TransportHandle> body) {
+            [weak_channel = channel->make_weak_ptr(), fetch_id](Optional<Web::ServiceWorker::FetchEventResponse> response, Optional<IPC::ChannelEnd<ServiceWorkerResponseBodySinkEndpoint>> body) {
                 if (auto channel = weak_channel.strong_ref())
                     channel->settle_navigation_preload(fetch_id, move(response), move(body));
             },
-            [weak_this = make_weak_ptr(), navigation_fetch_event_id] {
+            [weak_this = make_weak_ptr(), hub_fetch_event_id] {
                 if (auto* registry = weak_this.ptr())
-                    registry->m_navigation_preloads.remove(navigation_fetch_event_id);
+                    registry->m_navigation_preloads.remove(hub_fetch_event_id);
             });
-        m_navigation_preloads.set(navigation_fetch_event_id, NavigationPreload { .preload = move(preload), .service_worker = active_worker.id, .fetch_id = fetch_id });
+        m_navigation_preloads.set(hub_fetch_event_id, NavigationPreload { .preload = move(preload), .service_worker = active_worker.id, .fetch_id = fetch_id });
     }
-    return navigation_fetch_event_id;
+    return hub_fetch_event_id;
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::service_worker_stopped_before_navigation_fetch_event_settled(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::service_worker_stopped_before_hub_fetch_event_settled(HubFetchEventId hub_fetch_event_id, FetchEventRequest request, Function<void(FetchEventResult)> on_settled)
 {
-    auto fetch_event = m_navigation_fetch_events.take(navigation_fetch_event_id);
+    auto fetch_event = m_hub_fetch_events.take(hub_fetch_event_id);
     if (!fetch_event.has_value())
         return;
 
     // 22.2. Return networkError.
-    // AD-HOC: A navigation whose service worker stopped with the fetch event unsettled is fetched as if there were no
-    //         service worker, as in other engines. Its reserved client stops using the registration.
-    cancel_navigation_preload(navigation_fetch_event_id);
+    // AD-HOC: As for subresources, retry a worker script's fetch event once if the service worker stopped.
+    if (request.mode != Web::Fetch::Infrastructure::Request::Mode::Navigate) {
+        auto worker = m_service_workers.get(fetch_event->service_worker);
+        auto channel = worker.has_value() && run_service_worker(**worker) ? fetch_channel_of_hub(**worker) : nullptr;
+        if (!channel) {
+            fetch_event->on_complete(FetchEventNetworkError {});
+            return;
+        }
+        fetch_event->channel = channel->make_weak_ptr();
+        fetch_event->fetch_id = channel->dispatch_fetch_event(move(request), move(on_settled));
+        m_hub_fetch_events.set(hub_fetch_event_id, fetch_event.release_value());
+        return;
+    }
+
+    // AD-HOC: A navigation falls back to the network without its controller.
+    cancel_navigation_preload(hub_fetch_event_id);
     handle_service_worker_client_unload(fetch_event->reserved_client);
     fetch_event->on_complete(Web::ServiceWorker::FetchEventFallback {});
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
-void ServiceWorkerRegistry::cancel_navigation_preload(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::cancel_navigation_preload(HubFetchEventId hub_fetch_event_id)
 {
     // 15.1.8. If aborted, then:
     //         2. Abort preloadFetchController with deserializedError.
-    if (auto preload = m_navigation_preloads.take(navigation_fetch_event_id); preload.has_value())
+    if (auto preload = m_navigation_preloads.take(hub_fetch_event_id); preload.has_value())
         preload->preload->cancel();
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::cancel_fetch_event_of_navigation(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::cancel_hub_fetch_event(HubFetchEventId hub_fetch_event_id)
 {
-    auto fetch_event = m_navigation_fetch_events.take(navigation_fetch_event_id);
+    auto fetch_event = m_hub_fetch_events.take(hub_fetch_event_id);
     if (!fetch_event.has_value())
         return;
 
     // 17.4.20. If fetchController state is "terminated" or "aborted", then:
     // NB: The worker's process signals abort on abortController once it is told.
-    auto worker = m_service_workers.get(fetch_event->service_worker);
-    if (worker.has_value() && (*worker)->fetch_channel_of_hub)
-        (*worker)->fetch_channel_of_hub->cancel_fetch(fetch_event->fetch_id, {});
+    if (auto channel = fetch_event->channel.strong_ref())
+        channel->cancel_fetch(fetch_event->fetch_id, {});
 }
 
 RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_channel_of_hub(ServiceWorkerRecord& worker)
@@ -489,7 +512,7 @@ RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_chann
     if (!worker.process || !worker.process->is_open())
         return nullptr;
 
-    auto pair = IPC::TransportHandle::create_pair();
+    auto pair = IPC::create_channel<ServiceWorkerFetchServerEndpoint, ServiceWorkerFetchClientEndpoint>();
     if (pair.is_error()) {
         dbgln("Unable to create a service worker fetch channel: {}", pair.error());
         return nullptr;
@@ -506,10 +529,10 @@ RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_chann
         auto* registry = weak_this.ptr();
         if (!registry)
             return;
-        Optional<NavigationFetchEventId> unused_preload;
-        for (auto const& [navigation_fetch_event_id, preload] : registry->m_navigation_preloads) {
+        Optional<HubFetchEventId> unused_preload;
+        for (auto const& [hub_fetch_event_id, preload] : registry->m_navigation_preloads) {
             if (preload.service_worker == worker_id && preload.fetch_id == fetch_id)
-                unused_preload = navigation_fetch_event_id;
+                unused_preload = hub_fetch_event_id;
         }
         if (unused_preload.has_value())
             registry->cancel_navigation_preload(*unused_preload);
@@ -633,6 +656,17 @@ void ServiceWorkerRegistry::client_has_no_active_service_worker(Web::HTML::Envir
 {
     for (auto* registry : live_registries())
         registry->handle_service_worker_client_unload(client_id);
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::active_service_worker_of_client(Web::HTML::EnvironmentId const& client_id)
+{
+    for (auto* registry : live_registries()) {
+        auto client = registry->m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == client_id; });
+        if (client != registry->m_controlled_clients.end())
+            return registry->descriptor_of(client->active_service_worker);
+    }
+    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
@@ -1451,7 +1485,6 @@ void ServiceWorkerRegistry::finish_update(OngoingUpdate ongoing_update)
                 .job_queue_key = ongoing_update.job_queue_key,
                 .newest_worker = ongoing_update.newest_worker,
             },
-            .deadline_timer = {},
             .top_level_origin = move(top_level_origin),
             .script_resources = {},
             .script_resources_are_stored = false,
@@ -1608,6 +1641,15 @@ bool ServiceWorkerRegistry::run_service_worker(ServiceWorkerRecord& worker)
 
     auto is_first_run = worker.state == ServiceWorkerState::Parsed;
     worker.awaited_step = is_first_run ? AwaitedStep::Start : AwaitedStep::Restart;
+    // 10. Wait for serviceWorker to be running, or for startFailed to be true.
+    // NB: The worker's process reports whether the worker runs. One that does not in time failed to start.
+    auto did_run = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](IPC::ReplyOr<Messages::WebWorkerServer::StartServiceWorkerResponse> reply) {
+        if (!weak_this)
+            return;
+        if (reply.is_error())
+            return weak_this->service_worker_did_run(agent_id, RunServiceWorkerResult::Failure, {});
+        weak_this->service_worker_did_run(agent_id, reply.value().result(), reply.value().take_event_types_to_handle());
+    };
     worker.process->async_start_service_worker(ServiceWorkerStartRequest {
                                                    .worker = ServiceWorkerDescriptor { .id = worker.id, .script_url = worker.script_url, .state = worker.state },
                                                    .worker_type = worker.type,
@@ -1621,26 +1663,7 @@ bool ServiceWorkerRegistry::run_service_worker(ServiceWorkerRecord& worker)
                                                    .force_bypass_cache_for_import_scripts = worker.force_bypass_cache_for_import_scripts,
                                                    .registration_is_stale = is_stale(*registration),
                                                },
-        [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](auto reply) {
-            if (!weak_this)
-                return;
-            if (reply.is_error())
-                return weak_this->service_worker_did_run(agent_id, RunServiceWorkerResult::Failure, {});
-            weak_this->service_worker_did_run(agent_id, reply.value().result(), reply.value().take_event_types_to_handle());
-        });
-
-    // 10. Wait for serviceWorker to be running, or for startFailed to be true.
-    // NB: The worker's process reports whether the worker runs, to service_worker_did_run().
-    auto worker_id = worker.id;
-    auto start_deadline = is_first_run ? new_service_worker_start_deadline : installed_service_worker_start_deadline;
-    worker.deadline_timer = Core::Timer::create_single_shot(start_deadline, [weak_this = make_weak_ptr(), worker_id] {
-        auto* registry = weak_this.ptr();
-        if (!registry)
-            return;
-        if (auto worker = registry->m_service_workers.get(worker_id); worker.has_value())
-            registry->terminate_service_worker(**worker);
-    });
-    worker.deadline_timer->start();
+        { move(did_run), { .time_limit = is_first_run ? new_service_worker_start_deadline : installed_service_worker_start_deadline } });
     start_heartbeat(worker);
     return true;
 }
@@ -1751,8 +1774,6 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
 {
     auto* worker = service_worker_of_agent(agent_id);
     if (worker && worker->awaited_step == AwaitedStep::Restart) {
-        worker->deadline_timer->stop();
-
         // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
         // 11. If startFailed is true, then return failure.
         if (result == Web::ServiceWorker::RunServiceWorkerResult::Failure) {
@@ -1771,7 +1792,6 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
     }
     if (!worker || worker->awaited_step != AwaitedStep::Start)
         return;
-    worker->deadline_timer->stop();
 
     if (!registration_by_id(worker->registration_id)) {
         fail_update(*worker, ServiceWorkerJobError::TypeError);
@@ -2081,22 +2101,20 @@ void ServiceWorkerRegistry::finish_activate(ServiceWorkerRecord& worker)
 void ServiceWorkerRegistry::dispatch_lifecycle_event(ServiceWorkerRecord& worker, ServiceWorkerLifecycleEvent event)
 {
     worker.awaited_step = event == ServiceWorkerLifecycleEvent::Install ? AwaitedStep::InstallEvent : AwaitedStep::ActivateEvent;
-    worker.process->async_dispatch_service_worker_lifecycle_event(event, lifecycle_event_deadline().to_milliseconds(), [weak_this = make_weak_ptr(), agent_id = *worker.agent_id, event](auto reply) {
-        if (weak_this)
-            weak_this->service_worker_did_finish_lifecycle_event(agent_id, event, !reply.is_error() && reply.value());
-    });
-
-    // The worker's process ends the event at its deadline. One that does not report the event's end soon after is
-    // terminated.
-    auto worker_id = worker.id;
-    worker.deadline_timer = Core::Timer::create_single_shot(lifecycle_event_deadline() + lifecycle_event_deadline_grace_period, [weak_this = make_weak_ptr(), worker_id] {
-        auto* registry = weak_this.ptr();
-        if (!registry)
+    auto did_finish = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id, event](IPC::ReplyOr<bool> reply) {
+        if (!weak_this)
             return;
-        if (auto worker = registry->m_service_workers.get(worker_id); worker.has_value())
-            registry->terminate_service_worker(**worker);
-    });
-    worker.deadline_timer->start();
+        // The worker's process ends the event at its deadline. One that does not report the event's end soon after is
+        // terminated.
+        if (reply.is_error() && reply.error() == IPC::ReplyError::TimedOut) {
+            if (auto* worker = weak_this->service_worker_of_agent(agent_id))
+                weak_this->terminate_service_worker(*worker);
+            return;
+        }
+        weak_this->service_worker_did_finish_lifecycle_event(agent_id, event, !reply.is_error() && reply.value());
+    };
+    auto time_limit = lifecycle_event_deadline() + lifecycle_event_deadline_grace_period;
+    worker.process->async_dispatch_service_worker_lifecycle_event(event, lifecycle_event_deadline().to_milliseconds(), { move(did_finish), { .time_limit = time_limit } });
 }
 
 void ServiceWorkerRegistry::service_worker_did_finish_lifecycle_event(Web::HTML::WorkerAgentId agent_id, ServiceWorkerLifecycleEvent event, bool succeeded)
@@ -2104,13 +2122,10 @@ void ServiceWorkerRegistry::service_worker_did_finish_lifecycle_event(Web::HTML:
     auto* worker = service_worker_of_agent(agent_id);
     if (!worker)
         return;
-    if (event == ServiceWorkerLifecycleEvent::Install && worker->awaited_step == AwaitedStep::InstallEvent) {
-        worker->deadline_timer->stop();
+    if (event == ServiceWorkerLifecycleEvent::Install && worker->awaited_step == AwaitedStep::InstallEvent)
         finish_install(*worker, !succeeded);
-    } else if (event == ServiceWorkerLifecycleEvent::Activate && worker->awaited_step == AwaitedStep::ActivateEvent) {
-        worker->deadline_timer->stop();
+    else if (event == ServiceWorkerLifecycleEvent::Activate && worker->awaited_step == AwaitedStep::ActivateEvent)
         finish_activate(*worker);
-    }
 }
 
 // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting
@@ -2494,7 +2509,7 @@ void ServiceWorkerRegistry::navigation_preload(ServiceWorkerClientEnvironment co
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, ServiceWorkerId worker_id, IPC::Reply<bool, Optional<IPC::TransportHandle>> reply)
+void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, ServiceWorkerId worker_id, IPC::Reply<bool, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>>> reply)
 {
     // NB: A client's controller may have changed since its process asked.
     auto worker = m_service_workers.get(worker_id);
@@ -2518,7 +2533,7 @@ void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection 
         return;
     }
 
-    auto channel = IPC::TransportHandle::create_pair();
+    auto channel = IPC::create_channel<ServiceWorkerFetchServerEndpoint, ServiceWorkerFetchClientEndpoint>();
     if (channel.is_error()) {
         dbgln("Unable to create a service worker fetch channel: {}", channel.error());
         reply(false, {});
@@ -2800,7 +2815,8 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
                 }
             }
             finish_clients_request_if_described(request);
-        });
+        },
+            AK::Duration::from_seconds(5));
     };
     WebContentClient::for_each_client([&](WebContentClient& client) {
         if (&client.session() != &m_session)
@@ -2845,10 +2861,6 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
         client.async_request_service_worker_client_snapshots(ids, on_snapshots(client, ids));
     });
 
-    request.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [this, &request] {
-        finish_clients_request(request);
-    });
-    request.timeout->start();
     finish_clients_request_if_described(request);
 }
 
@@ -2862,8 +2874,6 @@ void ServiceWorkerRegistry::finish_clients_request(ClientsRequest& request)
 {
     auto index = m_clients_requests.find_first_index_if([&](auto const& entry) { return entry.ptr() == &request; });
     auto keep_alive = m_clients_requests.take(index.value());
-    request.timeout->stop();
-    Core::deferred_invoke([timer = move(request.timeout)] { });
 
     // NB: A client that its process did not describe is not one that the request matches.
     request.clients.remove_all_matching([](auto const& client) { return !client.snapshot.has_value(); });
@@ -3037,29 +3047,27 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
 
     // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
     // 17.4. If task is discarded, set handleFetchFailed to true.
-    // NB: service_worker_stopped_before_navigation_fetch_event_settled() runs for each fetch event that the Hub
+    // NB: service_worker_stopped_before_hub_fetch_event_settled() runs for each fetch event that the Hub
     //     sent the worker.
     if (auto channel = move(worker.fetch_channel_of_hub))
         channel->close();
 
-    Vector<NavigationFetchEventId> preloads_of_worker;
-    for (auto const& [navigation_fetch_event_id, preload] : m_navigation_preloads) {
+    Vector<HubFetchEventId> preloads_of_worker;
+    for (auto const& [hub_fetch_event_id, preload] : m_navigation_preloads) {
         if (preload.service_worker == worker.id)
-            preloads_of_worker.append(navigation_fetch_event_id);
+            preloads_of_worker.append(hub_fetch_event_id);
     }
-    for (auto navigation_fetch_event_id : preloads_of_worker)
-        cancel_navigation_preload(navigation_fetch_event_id);
+    for (auto hub_fetch_event_id : preloads_of_worker)
+        cancel_navigation_preload(hub_fetch_event_id);
 
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker
     // 1.3. Remove all the items from serviceWorker's set of extended events.
     auto had_pending_events = exchange(worker.has_pending_events, false);
     auto registration_id = worker.registration_id;
 
-    for (auto* timer : { &worker.deadline_timer, &worker.heartbeat_timer }) {
-        if (!*timer)
-            continue;
-        (*timer)->stop();
-        Core::deferred_invoke([timer = move(*timer)] { });
+    if (auto timer = move(worker.heartbeat_timer)) {
+        timer->stop();
+        Core::deferred_invoke([timer = move(timer)] { });
     }
 
     switch (worker.awaited_step) {
@@ -3830,7 +3838,6 @@ void ServiceWorkerRegistry::load_stored_registrations(Function<bool(Partition co
                                                  .process = {},
                                                  .awaited_step = AwaitedStep::None,
                                                  .job_in_progress = {},
-                                                 .deadline_timer = {},
                                                  .top_level_origin = move(stored_worker->top_level_origin),
                                                  .script_resources = {},
                                                  .script_resources_are_stored = true,
@@ -3907,11 +3914,9 @@ void ServiceWorkerRegistry::discard_service_worker(ServiceWorkerId worker_id)
     auto worker = m_service_workers.get(worker_id);
     if (!worker.has_value())
         return;
-    for (auto* timer : { &(*worker)->deadline_timer, &(*worker)->heartbeat_timer }) {
-        if (!*timer)
-            continue;
-        (*timer)->stop();
-        Core::deferred_invoke([timer = move(*timer)] { });
+    if (auto timer = move((*worker)->heartbeat_timer)) {
+        timer->stop();
+        Core::deferred_invoke([timer = move(timer)] { });
     }
     if ((*worker)->agent_id.has_value())
         WorkerAgentManager::the().close_service_worker_agent(*(*worker)->agent_id);

@@ -8,13 +8,13 @@
 //! https://svgwg.org/svg2-draft/struct.html#SVGElement
 
 use crate::css::css_pixels::CssPixels;
-use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
-use crate::css::style_compute::{FfiLengthResolutionContext, absolutize_length};
+use crate::css::style_compute::absolutize_length;
 use crate::css::style_value::StyleValueData;
 use crate::dom::bindings::main_thread_and_node as bindings_main_thread_and_node;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_steps::ChildrenChangeKind;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -24,19 +24,17 @@ use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute, in_quirks_mode};
-use crate::html::speculative_html_parser::document_url;
 use crate::layout::svg_formatting_context::{
     FfiSvgLengthValue, FfiSvgViewBox, SVG_LENGTH_KIND_LENGTH, SvgAttributeFacts,
 };
 use crate::stage::{MainThread, OnMainThread};
 use crate::svg::attribute_parser::parse_view_specification;
 use crate::svg::geometry::republish_attribute_facts;
+use crate::svg::svg_element::shared_presentation_attribute_value;
 use crate::svg::use_element::{decode_fragment_identifier, ensure_svg_svg_state, svg_svg_state};
 use crate::svg::view_box::view_box_attribute;
 use ak::Utf16StringUnits;
 use core::cell::Cell;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The active SVG view of an svg element, its fallback view box for when it is used as an image, and its current
 /// translate, which the SVG extras of the element hold once it has had any of them.
@@ -69,7 +67,7 @@ fn length_attribute(element: Element<'_>, name: usize, property: u16) -> Option<
     //     spec is unclear); a percentage never contributes here either way, so nothing distinguishes it from any other
     //     non-<length> value.
     let value = attribute(element, name)?;
-    match &*parse_attribute_as_css_value(in_quirks_mode(element), true, property, &code_units(value.units()))? {
+    match &*shared_presentation_attribute_value(in_quirks_mode(element), property, &code_units(value.units()))? {
         StyleValueData::Length { value, unit } => Some((*value, *unit)),
         _ => None,
     }
@@ -89,7 +87,7 @@ fn active_view_box_of_svg_view(main_thread: &MainThread<'_>, svg: NodeRef) -> Op
 /// The length that `length` resolves to in pixels where nothing but the document gives it a context.
 fn document_length_to_px(main_thread: &mut MainThread<'_>, document: NodeRef, (value, unit): (f64, u8)) -> Option<f64> {
     // NB: Nothing in the document is a query container for the svg element, whose parent is the document.
-    let context = FfiLengthResolutionContext::of_document(main_thread, document);
+    let context = crate::css::style_compute::length_context_of_document(main_thread, document);
     let length = absolutize_length(value, usize::from(unit), &context);
     length
         .handled
@@ -292,11 +290,12 @@ pub(crate) fn children_changed_steps(
     svg: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     // FIXME: Add support for the other types of SVG fragment identifier, and for the preserveAspectRatio, transform
     //        and zoomAndPan of a view specification.
     //        See: https://svgwg.org/svg2-draft/linking.html#LinksIntoSVG
-    let url = document_url(svg.document().cell());
+    let url = svg.document().document_core().url.get();
     let Some(fragment) = url.fragment() else {
         return;
     };
@@ -321,14 +320,9 @@ pub(crate) fn children_changed_steps(
 
 /// Writes the view box of the svg element `svg` that its active SVG view, or else its ‘viewBox’, gives into
 /// `view_box`, and answers whether it has one.
-///
-/// # Safety
-///
-/// The element must be a live svg element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_active_view_box(svg: &NodeCell, view_box: &mut FfiSvgViewBox) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, svg) = unsafe { main_thread_and_node(svg) };
+pub extern "C" fn rust_svg_active_view_box(svg: EntryNode<'_>, view_box: &mut FfiSvgViewBox) -> bool {
+    let (main_thread, svg) = svg.enter();
     let Some(active_view_box) = active_view_box(&main_thread, svg) else {
         return false;
     };

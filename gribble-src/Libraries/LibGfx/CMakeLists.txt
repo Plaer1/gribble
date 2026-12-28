@@ -1,14 +1,11 @@
 set(SOURCES
     Bitmap.cpp
-    BitmapSequence.cpp
-    CMYKBitmap.cpp
     Color.cpp
     ColorSpace.cpp
     Cursor.cpp
     Font/Font.cpp
     Font/FontDatabase.cpp
     Font/FontService.cpp
-    Font/FontVariationSettings.cpp
     Font/Typeface.cpp
     FontCascadeList.cpp
     GainMap.cpp
@@ -87,7 +84,7 @@ if (HAS_FONTCONFIG)
 endif()
 
 if (APPLE)
-    target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework Accelerate" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
+    target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
     # VideoSurfaceImage.mm reads the limits of video frames from LibMediaCodecs/VocabularyRustFFI.h.
     add_dependencies(LibGfx libmedia_vocabulary_headers-ffi-headers)
 endif()
@@ -113,3 +110,5 @@ if (HAS_VULKAN)
         target_link_libraries(LibGfx PRIVATE ${CMAKE_DL_LIBS})
     endif()
 endif()
+
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libgfx_rust)

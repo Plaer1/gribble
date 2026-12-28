@@ -99,6 +99,22 @@ impl EcmaScriptRegex {
     /// Execute and fill internal capture buffer.
     /// After a successful call, read results via capture().
     pub fn exec(&self, input: Utf16View<'_>, start_position: usize) -> MatchResult {
+        // A single character class has no subcaptures and cannot backtrack. A failed
+        // search leaves nothing to read, so touch the capture buffer only for a match.
+        if let Some(search) = self.regex.single_code_unit_search() {
+            let position = match input {
+                Utf16View::Ascii(bytes) | Utf16View::Latin1(bytes) => search.find(bytes, start_position),
+                Utf16View::Utf16(code_units) => search.find(code_units, start_position),
+            };
+            let Some(position) = position else {
+                return MatchResult::NoMatch;
+            };
+            let mut captures = self.capture_buffer.borrow_mut();
+            captures.clear();
+            captures.extend_from_slice(&[position as i32, (position + 1) as i32]);
+            return MatchResult::Match;
+        }
+
         let slots = self.total_groups() as usize * 2;
         let mut capture_buffer = self.capture_buffer.borrow_mut();
         capture_buffer.resize(slots, 0);
@@ -120,6 +136,12 @@ impl EcmaScriptRegex {
             start: usize::try_from(slots[0]).ok()?,
             end: usize::try_from(slots[1]).ok()?,
         })
+    }
+
+    /// The start and end of each capture group of the last exec(), which must have matched, group 0 first. Both are -1
+    /// for a group that did not participate.
+    pub fn capture_slots(&self) -> Ref<'_, [i32]> {
+        Ref::map(self.capture_buffer.borrow(), Vec::as_slice)
     }
 
     /// The whole match of the last exec(), which must have matched.

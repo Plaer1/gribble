@@ -9,6 +9,7 @@
 //!
 //! C++ fetches the resource of the element, see HTML/HTMLEmbedElement.cpp.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -24,18 +25,18 @@ use super::link::code_points;
 use super::navigable::{NavigateParams, NavigationHistoryBehavior, inclusive_ancestor_navigables_with_url};
 use super::navigable_container::{
     self, can_load_document_with_type, content_navigable, create_new_child_navigable, destroy_the_child_navigable,
-    navigate_content_navigable, observe_document_activity,
+    navigate_content_navigable, observe_document_activity, retarget_document_observer,
 };
 use super::object;
 use super::presentational_hints::{attribute, has_attribute};
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
 use crate::dom::dispatch::{LOAD, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
-use crate::dom::hooks::{self, IsSubtreeRoot};
-use crate::dom::node::NodeCell;
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -43,8 +44,6 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::trace::WrappableMember;
 use crate::painting::host::FfiNaturalSize;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     /// Fetches `url`, a URL::FFI::RustUrl, for the setup steps of `embed`, and returns the fetch controller. Calls
@@ -59,7 +58,6 @@ unsafe extern "C" {
     /// Calls rust_html_embed_element_image_request_ended() once `image_request` has ended.
     fn web_html_embed_element_observe_image_request(embed: RawNodeRef, image_request: NonNull<c_void>, generation: u64);
     fn web_html_embed_element_end_image_request(image_request: NonNull<c_void>);
-    fn web_html_embed_element_retarget_document_observer(embed: RawNodeRef, observer: NonNull<c_void>);
     fn web_html_embed_element_update_layout(embed: RawNodeRef);
     /// Tells style and layout that `embed` represents something else.
     fn web_html_embed_element_representation_changed(embed: RawNodeRef);
@@ -182,12 +180,7 @@ pub(crate) fn document_activity_changed(main_thread: &mut MainThread<'_>, embed:
 }
 
 pub(crate) fn adopting_steps(_: &mut MainThread<'_>, embed: NodeRef, _old_document: NodeRef) {
-    let observer = embed_core(&embed)
-        .document_observer
-        .get()
-        .expect("an embed element has a document observer once it is created");
-    // SAFETY: The element is live, and keeps its observer alive.
-    unsafe { web_html_embed_element_retarget_document_observer(embed, observer) };
+    retarget_document_observer(embed, &embed_core(&embed).document_observer);
 }
 
 pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, embed: NodeRef) {
@@ -280,7 +273,7 @@ fn update_representation(main_thread: &mut MainThread<'_>, embed: NodeRef) {
 
 /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element-setup-steps
 fn queue_setup_steps(main_thread: &mut MainThread<'_>, embed: NodeRef) {
-    if !embed.is_connected() || !hooks::is_fully_active(main_thread, embed.document()) {
+    if !embed.is_connected() || !is_fully_active(embed.document()) {
         return;
     }
     let core = embed_core(&embed);
@@ -320,7 +313,7 @@ fn is_potentially_active(main_thread: &mut MainThread<'_>, embed: NodeRef) -> bo
     //         https://dom.spec.whatwg.org/#in-a-document
     //         So an embed in a shadow tree counts once it's connected, the same as one in the document tree.
     // - The element's node document is fully active.
-    if !embed.is_connected() || !hooks::is_fully_active(main_thread, embed.document()) {
+    if !embed.is_connected() || !is_fully_active(embed.document()) {
         return false;
     }
 
@@ -373,7 +366,7 @@ fn run_setup_steps(main_thread: &mut MainThread<'_>, embed: NodeRef, generation:
 
     // 1. Let url be the result of encoding-parsing a URL given element's src attribute's value, relative to element's
     //    node document.
-    let url = hooks::encoding_parse_url(main_thread, embed, &src);
+    let url = embed.document_object().encoding_parse_url(src.as_units());
 
     // 2. If url is failure, then return.
     // AD-HOC: The spec leaves whatever a previous src loaded in place. Instead, display no plugin, as the element no
@@ -403,9 +396,8 @@ fn run_setup_steps(main_thread: &mut MainThread<'_>, embed: NodeRef, generation:
 ///
 /// `embed` must be a live embed element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_embed_element_fetch_stopped(embed: &NodeCell, generation: u64) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, embed) = unsafe { main_thread_and_node(embed) };
+pub unsafe extern "C" fn rust_html_embed_element_fetch_stopped(embed: EntryNode<'_>, generation: u64) {
+    let (_, embed) = embed.enter();
     let core = embed_core(&embed);
 
     // AD-HOC: A stopped fetch, such as one of a document that was stopped, never processes its response. Stop delaying
@@ -431,12 +423,11 @@ pub unsafe extern "C" fn rust_html_embed_element_fetch_stopped(embed: &NodeCell,
 /// As for [`rust_html_embed_element_fetch_stopped`], and the caller must keep the response and its URL alive.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_embed_element_process_response(
-    embed: &NodeCell,
+    embed: EntryNode<'_>,
     generation: u64,
     response: &EmbedResponse<'_>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, embed) = unsafe { main_thread_and_node(embed) };
+    let (mut main_thread, embed) = embed.enter();
     let main_thread = &mut main_thread;
     let core = embed_core(&embed);
 
@@ -474,7 +465,11 @@ pub unsafe extern "C" fn rust_html_embed_element_process_response(
     }
 
     // NB: A type that names neither an image nor a type of document that can be loaded is null, as above.
-    if !can_load_document_with_type(&type_) {
+    //     The navigation below goes by the type of the response, whatever type the element declares, and an XML document
+    //     that is not displayed would be downloaded.
+    let response_is_undisplayed_xml = navigable_container::parse_lent_mime_type(response.content_type)
+        .is_some_and(|type_| type_.essence().is_xml() && !can_load_document_with_type(&type_));
+    if response_is_undisplayed_xml || !can_load_document_with_type(&type_) {
         stop_loading(main_thread, embed);
         return;
     }
@@ -571,13 +566,9 @@ fn show_image(
     update_representation(main_thread, embed);
 }
 
-/// # Safety
-///
-/// As for [`rust_html_embed_element_fetch_stopped`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_embed_element_image_request_ended(embed: &NodeCell, generation: u64, loaded: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, embed) = unsafe { main_thread_and_node(embed) };
+pub extern "C" fn rust_html_embed_element_image_request_ended(embed: EntryNode<'_>, generation: u64, loaded: bool) {
+    let (mut main_thread, embed) = embed.enter();
     let core = embed_core(&embed);
     if core.setup_generation.get() != generation {
         return;
@@ -593,13 +584,9 @@ pub unsafe extern "C" fn rust_html_embed_element_image_request_ended(embed: &Nod
     fire_an_event(&mut main_thread, embed, LOAD, 0);
 }
 
-/// # Safety
-///
-/// As for [`rust_html_embed_element_fetch_stopped`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_embed_element_rendering_changed(embed: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, embed) = unsafe { main_thread_and_node(embed) };
+pub extern "C" fn rust_html_embed_element_rendering_changed(embed: EntryNode<'_>) {
+    let (mut main_thread, embed) = embed.enter();
     if !has_attribute(as_element(&main_thread, embed), ak::fly_string_raw!("src")) || !embed.is_connected() {
         return;
     }

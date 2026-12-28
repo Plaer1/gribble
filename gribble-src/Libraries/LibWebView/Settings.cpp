@@ -38,6 +38,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ContentBlockingCatalog.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/StringFFI.h>
 #include <LibWebView/Utilities.h>
 
 namespace WebView {
@@ -554,7 +555,8 @@ static JsonObject serialize_search_engine_record(SearchEngine const& engine, boo
         else if (engine.suggestions->response_format == SearchSuggestionsFormat::Yahoo)
             format = "yahoo"sv;
         record.set(SEARCH_ENGINE_SUGGESTIONS_FORMAT_KEY, format);
-    }
+    } else if (engine.suggestions_url.has_value())
+        record.set(SEARCH_SUGGESTIONS_URL_KEY, *engine.suggestions_url);
     if (include_enabled)
         record.set(SEARCH_ENGINE_ENABLED_KEY, engine.enabled);
     return record;
@@ -1491,6 +1493,7 @@ static bool config_variable_value_is_valid(ConfigVariableDefinition const& varia
 void Settings::load_from_json(JsonValue const& json_value)
 {
     auto const& json = json_value.as_object();
+    m_last_open_directory = json.get_string("lastOpenDirectory"sv).value_or(String {}).to_byte_string();
     m_first_run_complete = json.get_bool(FIRST_RUN_COMPLETE_KEY).value_or(false);
 
     if (auto window_settings = json.get(WINDOW_SETTINGS_KEY); window_settings.has_value())
@@ -1947,7 +1950,85 @@ Settings Settings::create_from_json(JsonValue const& json)
 {
     Settings settings { {} };
     settings.load_from_json(json);
+    settings.start_transport();
     return settings;
+}
+
+Settings Settings::create_from_json(StringView json)
+{
+    auto value = JsonValue::from_string(json);
+    if (value.is_error() || !value.value().is_object())
+        return create_from_json(JsonValue { JsonObject {} });
+    return create_from_json(value.release_value());
+}
+
+ByteString Settings::serialized() const
+{
+    return serialize_json().serialized().to_byte_string();
+}
+
+Settings::Transport::~Transport()
+{
+    FFI::webview_settings_destroy(settings);
+}
+
+ByteString Settings::last_open_directory(IsPrivate is_private) const
+{
+    auto const& directory = is_private == IsPrivate::Yes && !m_private_last_open_directory.is_empty()
+        ? m_private_last_open_directory : m_last_open_directory;
+    return directory.is_empty() || !FileSystem::is_directory(directory) ? Core::StandardPaths::home_directory() : directory;
+}
+
+void Settings::set_last_open_directory(StringView directory, IsPrivate is_private)
+{
+    auto& saved = is_private == IsPrivate::Yes ? m_private_last_open_directory : m_last_open_directory;
+    if (saved == directory)
+        return;
+    saved = directory;
+    if (is_private == IsPrivate::No)
+        persist_settings();
+}
+
+void Settings::start_transport()
+{
+    auto json = serialized();
+    m_transport = make<Transport>(FFI::webview_gribble_settings_create(ffi_bytes(json), ffi_bytes(m_settings_path)));
+}
+
+Optional<Settings::ChangesForHub> Settings::take_changes_for_hub()
+{
+    if (!m_transport)
+        return {};
+    ChangesForHub result;
+    result.id = FFI::webview_settings_take_changes_for_hub(m_transport->settings, &result.json, set_byte_string);
+    if (result.id == 0)
+        return {};
+    return result;
+}
+
+void Settings::apply_changes(StringView serialized_changes)
+{
+    auto changes = JsonValue::from_string(serialized_changes);
+    if (changes.is_error() || !changes.value().is_object())
+        return;
+    auto candidate = serialize_json();
+    apply_changes(candidate.as_object(), changes.value().as_object());
+    replace_with_json(candidate, PersistChange::Yes);
+}
+
+void Settings::follow_hub(StringView json, u64 last_applied_change_id)
+{
+    VERIFY(m_transport);
+    FFI::SettingsChange change {
+        .tag = FFI::SettingsChange::Tag::SettingsOfHub,
+        .settings_of_hub = { .json = ffi_bytes(json), .last_applied_change_id = last_applied_change_id },
+    };
+    FFI::webview_settings_change(m_transport->settings, &change);
+    ByteString synchronized;
+    FFI::webview_settings_serialize(m_transport->settings, &synchronized, set_byte_string);
+    auto document = JsonValue::from_string(synchronized);
+    if (!document.is_error())
+        replace_with_json(document.value(), PersistChange::No);
 }
 
 void Settings::replace_with_json(JsonValue const& json, PersistChange persist_change)
@@ -2101,6 +2182,7 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
     auto settings_json = read_json_file(settings.m_settings_path);
     if (settings_json.is_error()) {
         warnln("Unable to read Ladybird settings: {}", settings_json.error());
+        settings.start_transport();
         return settings;
     }
 
@@ -2123,6 +2205,7 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
     } else if (settings_json.value().get_object("autocompleteEngine"sv).has_value()) {
         search_settings_need_migration = true;
     }
+    settings.start_transport();
     if (search_settings_need_migration)
         settings.persist_settings();
 
@@ -2297,6 +2380,8 @@ void Settings::merge_content_blocking_catalog(ContentBlockingCatalog const& cata
 JsonValue Settings::serialize_json() const
 {
     JsonObject settings;
+    if (!m_last_open_directory.is_empty())
+        settings.set("lastOpenDirectory"sv, m_last_open_directory.view());
     settings.set(SETTINGS_SCHEMA_VERSION_KEY, 2);
     settings.set(FIRST_RUN_COMPLETE_KEY, m_first_run_complete);
     settings.set(NEW_TAB_PAGE_URL_KEY, m_new_tab_page_url.serialize());
@@ -2728,7 +2813,8 @@ ErrorOr<void> Settings::complete_first_run()
 {
     auto was_complete = m_first_run_complete;
     m_first_run_complete = true;
-    auto result = write_settings_file(serialize_json());
+    auto candidate = serialize_json();
+    auto result = write_settings_file(candidate);
     if (result.is_error()) {
         m_first_run_complete = was_complete;
         return result.release_error();
@@ -3173,6 +3259,14 @@ bool Settings::force_dark_for_host(StringView host) const
     return m_content_settings.force_dark_per_host.get(host).value_or(m_content_settings.enable_force_dark);
 }
 
+void Settings::reset_force_dark_for_host(String const& host, IsPrivate is_private)
+{
+    if (is_private == IsPrivate::Yes)
+        reset_private_force_dark_for_host(host);
+    else
+        reset_host_setting(HostSetting::ForceDark, host);
+}
+
 void Settings::set_force_dark_for_host(String const& host, bool enabled)
 {
     set_force_dark_for_host(host, enabled, IsPrivate::No);
@@ -3299,6 +3393,8 @@ void Settings::set_zoom_for_host(String const& host, double zoom_level, IsPrivat
 
 void Settings::forget_private_host_settings()
 {
+    m_private_last_open_directory = {};
+
     m_private_force_dark_per_host.clear();
     m_private_background_only_per_host.clear();
     m_private_zoom_per_host.clear();
@@ -3658,8 +3754,7 @@ ErrorOr<void> Settings::set_hibernation_site_excluded_impl(URL::URL const& url, 
     }
 
     m_tab_settings = move(settings);
-    if (on_persist)
-        on_persist(serialized_settings);
+    notify_persisted(serialized_settings);
     for (auto& observer : m_observers)
         observer.tab_settings_changed();
     return {};
@@ -3681,8 +3776,7 @@ ErrorOr<void> Settings::set_gesture_settings(Web::Interaction::GestureConfigurat
         TRY(write_json_file(m_settings_path, settings_json));
 
     m_gesture_settings = move(gesture_settings);
-    if (on_persist)
-        on_persist(settings_json);
+    notify_persisted(settings_json);
 
     for (auto& observer : m_observers)
         observer.gesture_settings_changed();
@@ -3703,8 +3797,7 @@ ErrorOr<void> Settings::set_mouse_settings(Web::Interaction::MouseConfiguration 
         TRY(write_json_file(m_settings_path, settings_json));
 
     m_mouse_settings = move(mouse_settings);
-    if (on_persist)
-        on_persist(settings_json);
+    notify_persisted(settings_json);
     for (auto& observer : m_observers)
         observer.mouse_settings_changed();
     return {};
@@ -3873,6 +3966,7 @@ Optional<SearchEngine> Settings::parse_custom_search_engine(JsonValue const& val
                 return {};
         }
         engine.suggestions = SearchSuggestions { *suggestions_url, format };
+        engine.suggestions_url = suggestions_url.release_value();
     }
     return engine;
 }
@@ -4478,8 +4572,7 @@ ErrorOr<void> Settings::set_customization_site_enabled_for_site(IsPrivate is_pri
         TRY(write_settings_json_atomically(m_settings_path, serialized_settings, {}));
 
     m_customization_site_settings = move(updated);
-    if (on_persist)
-        on_persist(serialized_settings);
+    notify_persisted(serialized_settings);
     for (auto& observer : m_observers)
         observer.customization_site_settings_changed();
     return {};
@@ -4545,8 +4638,7 @@ ErrorOr<void> Settings::set_content_blocker_preferences(JsonObject const& update
         TRY(write_settings_json_atomically(m_settings_path, serialized_settings, {}));
 
     m_content_blocker_preferences = updated_preferences;
-    if (on_persist)
-        on_persist(serialized_settings);
+    notify_persisted(serialized_settings);
     for (auto& observer : m_observers)
         observer.content_blocker_settings_changed();
     return {};
@@ -4634,6 +4726,7 @@ ErrorOr<void> Settings::add_content_blocker_list_checked(String identifier, Stri
 
     TRY(write_settings_json_atomically(m_settings_path, serialize_json(), {}));
     rollback.disarm();
+    notify_persisted(serialize_json());
     for (auto& observer : m_observers)
         observer.content_blocker_settings_changed();
     return {};
@@ -4785,17 +4878,38 @@ void Settings::set_config_variable(StringView name, JsonValue const& value)
     set_config_variable(*id, value);
 }
 
+void Settings::notify_persisted(JsonValue const& settings)
+{
+    if (m_transport) {
+        auto json = settings.serialized();
+        FFI::webview_gribble_settings_replace(m_transport->settings, ffi_bytes(json), false);
+    }
+    if (on_persist)
+        on_persist();
+}
+
 void Settings::persist_settings()
 {
     auto settings = serialize_json();
+    if (m_transport) {
+        auto json = settings.serialized();
+        auto changes = FFI::webview_gribble_settings_replace(m_transport->settings, ffi_bytes(json), true);
+        if (m_last_save_failed != changes.save_failed) {
+            m_last_save_failed = changes.save_failed;
+            for (auto& observer : m_observers)
+                observer.save_failure_changed();
+        }
+        if (on_persist)
+            on_persist();
+        return;
+    }
 
     if (!m_settings_path.is_empty()) {
         if (auto result = write_settings_file(settings); result.is_error())
             warnln("Unable to persist Ladybird settings: {}", result.error());
     }
 
-    if (on_persist)
-        on_persist(settings);
+    notify_persisted(settings);
 }
 
 ErrorOr<void> Settings::write_settings_file(JsonValue const& settings)

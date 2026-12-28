@@ -24,7 +24,7 @@ use super::css_style_declaration::{
 };
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, allocate, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_into_abi, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::environments::agent_data;
 
@@ -118,17 +118,14 @@ impl CSSPropertyAccessor {
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSStyleProperties {
     pub(crate) declaration: CSSStyleDeclaration,
 }
 
 impl_declaration_wrappable!(CSSStyleProperties);
 
-impl Inherits<CSSStyleDeclaration> for CSSStyleProperties {
-    fn parent(&self) -> &CSSStyleDeclaration {
-        &self.declaration
-    }
-}
+inherits!(CSSStyleProperties, CSSStyleDeclaration, declaration);
 
 /// https://drafts.csswg.org/cssom/#css-property-to-idl-attribute
 fn css_property_to_idl_attribute(property: &str, lowercase_first: bool) -> String {
@@ -212,7 +209,7 @@ impl CSSStyleProperties {
         _: &BrandedCallContext<'_>,
         property: &CSSPropertyAccessor,
     ) -> WebIdlResult<Utf16String> {
-        Ok(self.declaration.get_by_id(property.property))
+        Ok(self.declaration.get_by_id(property.property, property.property_name))
     }
 
     pub(crate) fn set_property_value(
@@ -221,7 +218,8 @@ impl CSSStyleProperties {
         property: &CSSPropertyAccessor,
         value: Utf16String,
     ) -> WebIdlResult<()> {
-        self.declaration.set_by_id(property.property, value)
+        self.declaration
+            .set_by_id(property.property, property.property_name, value)
     }
 
     /// Defines the accessors of the CSS properties on the interface prototype object. Their functions are made when

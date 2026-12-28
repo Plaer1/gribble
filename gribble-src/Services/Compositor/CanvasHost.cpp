@@ -11,9 +11,9 @@
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
-#include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
+#include <LibGfx/DecodedImageFrame.h>
 #include <core/SkCanvas.h>
 #include <core/SkImage.h>
 
@@ -46,17 +46,17 @@ sk_sp<SkImage> image_of_canvas_image_frame(Gfx::DecodedImageFrame const& frame, 
 
 Gfx::Font const* CanvasHost::Canvas2DPainterResources::font(Compositing::FontResourceId id) const
 {
-    return m_host.m_described_canvas_2d_fonts.contains(id) ? &m_host.m_described_canvas_2d_fonts.font(id) : nullptr;
+    return m_host.m_canvas_2d_resources ? m_host.m_canvas_2d_resources->font(id) : nullptr;
 }
 
-Compositing::RegisteredImageFrame const* CanvasHost::Canvas2DPainterResources::image_frame(Compositing::ImageFrameResourceId id) const
+Optional<DrawnImageFrame> CanvasHost::Canvas2DPainterResources::image_frame(Compositing::ImageFrameResourceId id) const
 {
-    return m_host.m_registered_image_frames.image_frame(id).ptr();
+    return m_host.m_canvas_2d_resources ? m_host.m_canvas_2d_resources->image_frame(id) : OptionalNone {};
 }
 
-sk_sp<SkImage> CanvasHost::Canvas2DPainterResources::image_of_image_frame(Compositing::RegisteredImageFrame const& image_frame, Compositing::ImageFrameResourceId) const
+sk_sp<SkImage> CanvasHost::Canvas2DPainterResources::image_of_image_frame(Gfx::DecodedImageFrame const& frame, Compositing::ImageFrameResourceId) const
 {
-    return image_of_canvas_image_frame(image_frame.frame(), m_skia_backend_context);
+    return image_of_canvas_image_frame(frame, m_skia_backend_context);
 }
 
 sk_sp<SkImage> CanvasHost::Canvas2DPainterResources::image_of_canvas(Gfx::PaintingSurface const& surface) const
@@ -80,9 +80,8 @@ struct CanvasHost::VideoFrameImage {
     sk_sp<SkImage> image_in_memory;
 };
 
-CanvasHost::CanvasHost(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, Compositing::RegisteredImageFrames const& registered_image_frames)
+CanvasHost::CanvasHost(RefPtr<Gfx::SkiaBackendContext> skia_backend_context)
     : m_skia_backend_context(move(skia_backend_context))
-    , m_registered_image_frames(registered_image_frames)
 {
 }
 
@@ -103,32 +102,11 @@ void CanvasHost::destroy_webgl_context(Compositing::CanvasId canvas_id)
     m_webgl_contexts.remove(canvas_id);
 }
 
-bool CanvasHost::describe_canvas_2d_fonts(Vector<Compositing::DisplayListFontDescription> const& fonts, Compositing::RegisteredTypefaces const& registered_typefaces)
-{
-    if (!m_described_canvas_2d_fonts.add_described_fonts_made_of_registered_typefaces(fonts, registered_typefaces))
-        return false;
-    Vector<u64> described_font_ids;
-    described_font_ids.ensure_capacity(fonts.size());
-    for (auto const& font : fonts)
-        described_font_ids.unchecked_append(font.id.value());
-    (void)m_described_canvas_2d_fonts.retain_only(described_font_ids);
-    return true;
-}
-
 NonnullOwnPtr<SkiaPainter> CanvasHost::create_2d_painter(Gfx::PaintingSurface& surface)
 {
     Compositing::RustFFI::CanvasAtStart whole_canvas { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = surface.rect(), .allows_lcd_text = false };
     auto& painter_resources = surface.skia_backend_context() ? m_painter_resources_on_gpu : m_painter_resources_in_memory;
     return make<SkiaPainter>(surface, whole_canvas, painter_resources, PainterOptions { .colors_are_in_surface_color_space = true, .draws_text_unhinted_and_uncached = true });
-}
-
-void CanvasHost::write_image_frame(Gfx::PaintingSurface& surface, Compositing::ImageFrameResourceId id, Gfx::IntPoint position) const
-{
-    auto image_frame = m_registered_image_frames.image_frame(id);
-    if (!image_frame)
-        return;
-    auto const& frame = image_frame->frame();
-    surface.write_from_bitmap(*frame.bitmap_sharing_pixels(), position, frame.color_space());
 }
 
 static ErrorOr<NonnullRefPtr<Gfx::Bitmap>> bitmap_over_pixels(Gfx::AlphaType alpha_type, Gfx::IntSize size, void* pixels)
@@ -137,9 +115,9 @@ static ErrorOr<NonnullRefPtr<Gfx::Bitmap>> bitmap_over_pixels(Gfx::AlphaType alp
     return Gfx::Bitmap::create_wrapper(format, alpha_type, size, static_cast<size_t>(size.width()) * sizeof(u32), pixels);
 }
 
-void CanvasHost::write_pixels_into(Gfx::PaintingSurface& surface, ReadonlySpan<u32> pixels, Gfx::IntPoint position, Gfx::IntSize size, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space)
+void CanvasHost::write_pixels_into(Gfx::PaintingSurface& surface, ReadonlySpan<u32> pixels, Gfx::IntPoint position, Gfx::IntSize size, Gfx::ColorSpace const& color_space)
 {
-    auto bitmap = bitmap_over_pixels(alpha_type, size, const_cast<u32*>(pixels.data()));
+    auto bitmap = bitmap_over_pixels(Gfx::AlphaType::Unpremultiplied, size, const_cast<u32*>(pixels.data()));
     if (bitmap.is_error())
         return;
     surface.write_from_bitmap(*bitmap.value(), position, color_space);
@@ -220,39 +198,36 @@ Optional<Gfx::IntSize> CanvasHost::read_back_webgl_drawing_buffer(Compositing::C
     return read_back_surface_into(*surface, rect, Gfx::AlphaType::Premultiplied, {}, pixels);
 }
 
-RustFFI::FfiImageConversionOutcome CanvasHost::convert_image_for_webgl_upload(RustFFI::FfiImageSource source, Gfx::ExportFormat format, int export_flags, Gfx::BitmapExportResult& out_pixels) const
+bool CanvasHost::convert_image_for_webgl_upload(RustFFI::FfiImageSource source, Gfx::ExportFormat format, int export_flags, Gfx::BitmapExportResult& out_pixels) const
 {
     Optional<BitmapInColorSpace> bitmap;
     if (source.canvas_2d_surface) {
         auto canvas_bitmap = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, source.canvas_2d_surface->size());
         if (canvas_bitmap.is_error())
-            return RustFFI::FfiImageConversionOutcome::Failed;
+            return false;
         source.canvas_2d_surface->read_into_bitmap(*canvas_bitmap.value());
         bitmap = BitmapInColorSpace { canvas_bitmap.release_value(), {} };
-    } else if (!source.is_held_video_frame) {
-        auto image_frame = m_registered_image_frames.image_frame(source.image_frame_id);
-        if (!image_frame)
-            return RustFFI::FfiImageConversionOutcome::UnknownImageFrame;
-        bitmap = BitmapInColorSpace { image_frame->frame().bitmap_sharing_pixels(), image_frame->frame().color_space() };
+    } else if (source.image_frame) {
+        bitmap = BitmapInColorSpace { source.image_frame->bitmap_sharing_pixels(), source.image_frame->color_space() };
     } else if (source.video_frame) {
         VideoFrameView video_frame;
         ladybird_media_rust_video_frame_view(source.video_frame, &video_frame);
         auto video_bitmap = bitmap_from_video_frame(video_frame, m_skia_backend_context);
         if (video_bitmap.is_error())
-            return RustFFI::FfiImageConversionOutcome::Failed;
+            return false;
         bitmap = video_bitmap.release_value();
     } else {
         auto missing_frame_bitmap = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, { 1, 1 });
         if (missing_frame_bitmap.is_error())
-            return RustFFI::FfiImageConversionOutcome::Failed;
+            return false;
         bitmap = BitmapInColorSpace { missing_frame_bitmap.release_value(), {} };
     }
 
     auto pixels = Gfx::export_bitmap_to_byte_buffer(*bitmap->bitmap, bitmap->color_space, format, export_flags);
     if (pixels.is_error())
-        return RustFFI::FfiImageConversionOutcome::Failed;
+        return false;
     out_pixels = pixels.release_value();
-    return RustFFI::FfiImageConversionOutcome::Converted;
+    return true;
 }
 
 Optional<Gfx::IntSize> CanvasHost::read_back_surface_into(Gfx::PaintingSurface& surface, Gfx::IntRect rect, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space, Bytes pixels)
@@ -272,19 +247,17 @@ Optional<Gfx::IntSize> CanvasHost::read_back_surface_into(Gfx::PaintingSurface& 
     return clipped_rect.size();
 }
 
-Optional<Gfx::IntSize> CanvasHost::read_image_frame_into(Gfx::DecodedImageFrame const& frame, Bytes pixels)
+bool CanvasHost::read_image_frame_into(Gfx::DecodedImageFrame const& frame, Bytes pixels)
 {
     auto size = frame.size();
     if (size.is_empty())
-        return {};
+        return false;
     auto pitch = static_cast<size_t>(size.width()) * sizeof(u32);
     if (pitch * static_cast<size_t>(size.height()) > pixels.size())
-        return {};
+        return false;
     auto image = image_of_canvas_image_frame(frame, nullptr);
     auto image_info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
-    if (!image || !image->readPixels(nullptr, image_info, pixels.data(), pitch, 0, 0))
-        return {};
-    return size;
+    return image && image->readPixels(nullptr, image_info, pixels.data(), pitch, 0, 0);
 }
 
 }

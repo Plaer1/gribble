@@ -21,7 +21,6 @@
 //!   (`call_site_frames()`, `call_site_frame_arguments()`).
 
 use core::ptr::NonNull;
-use std::collections::HashMap;
 
 use libgc_api::Trace;
 use libjs_abi::register;
@@ -30,14 +29,15 @@ use libjs_jit::snapshot::CellId;
 
 use super::allocation::{clone_function, sample_in};
 use super::code::{
-    CompileState, EXIT_COUNT_BEFORE_DISCARD, FRUITLESS_LOOP_CHECKS_AFTER_EXIT, FrameState, InlinedFunction, JitCode,
-    Site,
+    BuiltinExitSite, CompileState, EXIT_COUNT_BEFORE_DISCARD, FRUITLESS_LOOP_CHECKS_AFTER_EXIT, FrameState,
+    InlinedFunction, JitCode, Site,
 };
 use super::{executable_of, frame_of, visit_frames_above};
 use crate::bytecode::executable::Executable;
 use crate::bytecode::instruction::{OpCode, instruction_length_from_bytes};
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
+use crate::fast_hash::HashMap;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
@@ -213,7 +213,7 @@ impl<'a> SiteValues<'a> {
             root,
             site,
             dump,
-            created: defer_gc.cover(HashMap::new()),
+            created: defer_gc.cover(HashMap::default()),
             remember: false,
             deferred_arguments: None,
         }
@@ -336,8 +336,7 @@ fn deferred_argument_frame_pointer(value: Value) -> Option<u32> {
 
 /// The slot of the first argument of frames of `executable`.
 fn arguments_base_of(executable: &Executable) -> u32 {
-    executable.registers_and_locals_count()
-        + u32::try_from(executable.constants().len()).expect("the constant count fits in u32")
+    executable.argument_index_base()
 }
 
 /// Where `frame_state`, of a frame of `executable`, has the argument `argument`, if it lists it.
@@ -374,7 +373,8 @@ enum CallKind {
 }
 
 /// The argument count, length and kind of the Call, CallConstruct, CallFieldInitializer or SuperCall* instruction at
-/// `pc`, or of the call of a getter a GetById or GetLength instruction or of a setter a PutById instruction makes.
+/// `pc`, or of the call of a getter a GetById, GetLength or GetByValue instruction or of a setter a PutById instruction
+/// makes.
 fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKind) {
     let opcode = executable.bytecode()[pc as usize];
     if opcode == OpCode::GetById as u8 {
@@ -383,6 +383,10 @@ fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKi
     }
     if opcode == OpCode::GetLength as u8 {
         let get = instruction_at::<op::GetLength>(executable, pc);
+        return (0, get.length(), CallKind::Call);
+    }
+    if opcode == OpCode::GetByValue as u8 {
+        let get = instruction_at::<op::GetByValue>(executable, pc);
         return (0, get.length(), CallKind::Call);
     }
     if opcode == OpCode::PutById as u8 {
@@ -409,8 +413,8 @@ fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKi
 }
 
 /// The linkage of the frame of `executable` at the call of `frame_state`: its frame continues after the call (or
-/// CallConstruct, or the GetById or GetLength of a getter or the PutById of a setter) instruction once the callee
-/// returns into its destination.
+/// CallConstruct, or the GetById, GetLength or GetByValue of a getter or the PutById of a setter) instruction once the
+/// callee returns into its destination.
 fn call_linkage(executable: &Executable, frame_state: FrameState<'_>) -> CallLinkage {
     let ResumeMode::ResumeAfter { dst } = frame_state.mode() else {
         unreachable!("frames at calls resume after them");
@@ -448,23 +452,14 @@ fn initialize_frame_preserving(frame: &ExecutionContext, preserved: &[u32]) {
     frame.frame_initialized.set(true);
 }
 
-/// Whether a frame pushed for an inlined call gets its registers, locals and constants.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameSlots {
-    /// Initialize them like the interpreter's Enter does (Full translation writes them afterwards).
-    Initialize,
-    /// Leave the frame uninitialized: only its reserved registers and arguments hold values, which is all the garbage
-    /// collector visits, and a leave initializes it if the slow path does not continue (Header translation).
-    Uninitialized,
-}
-
-/// Pushes the frame of an inlined call, linked to the running frame, `caller`, like an interpreter inline call.
+/// Pushes the frame of an inlined call, linked to the running frame, `caller`, like an interpreter inline call. It
+/// leaves the frame uninitialized: only its reserved registers and arguments hold values, which is all the garbage
+/// collector visits, and `write_frame_state()` initializes it.
 fn push_frame(
     vm: &Vm,
     caller: &ExecutionContext,
     callee: InlinedFunction,
     linkage: CallLinkage,
-    slots: FrameSlots,
 ) -> NonNull<ExecutionContext> {
     // NB: JIT code checks at entry that the interpreter stack has room for every frame it may materialize.
     let frame = match callee {
@@ -515,11 +510,7 @@ fn push_frame(
         }
     }
     .expect("JIT code made room for its materialized frames");
-    let frame_ref = frame_of(frame);
-    if slots == FrameSlots::Initialize {
-        initialize_frame_preserving(frame_ref, &[]);
-    }
-    frame_ref.register(register::THIS_VALUE).set(Value::EMPTY);
+    frame_of(frame).register(register::THIS_VALUE).set(Value::EMPTY);
     frame
 }
 
@@ -576,21 +567,24 @@ fn write_frame_state(
     //     passes/frame_initialization.rs), and pushes the frames of inlined calls for slow paths uninitialized. Until
     //     then nothing wrote the frame's registers and locals, so the ones the frame state lists as held in the frame
     //     hold what the interpreter's Enter put there, not what the frame's memory had before.
-    if !frame.frame_initialized.get() {
-        initialize_frame_preserving(frame, kept.as_slice());
-    }
     let slots = frame.slots();
-    // NB: Frame states list every live slot, so the others are dead. Clearing them keeps the interpreter from seeing
-    //     values the compiled code no longer maintains, and drops references to them. Both lists are in slot order.
-    let registers_and_locals_count = executable_of(frame).registers_and_locals_count();
-    let mut held = frame_state.in_frame().iter().peekable();
-    let mut written = frame_state.slots().iter().peekable();
-    for index in register::RESERVED_REGISTER_COUNT..registers_and_locals_count {
-        let is_held = sorted_slots_contain(&mut held, index);
-        let is_written = sorted_slots_contain(&mut written, index);
-        if !is_held && !is_written && resume_destination != Some(index) {
-            slots[index as usize].set(Value::EMPTY);
+    if frame.frame_initialized.get() {
+        // NB: Frame states list every live slot, so the others are dead. Clearing them keeps the interpreter from
+        //     seeing values the compiled code no longer maintains, and drops references to them. Both lists are in slot
+        //     order.
+        let registers_and_locals_count = executable_of(frame).registers_and_locals_count();
+        let mut held = frame_state.in_frame().iter().peekable();
+        let mut written = frame_state.slots().iter().peekable();
+        for index in register::RESERVED_REGISTER_COUNT..registers_and_locals_count {
+            let is_held = sorted_slots_contain(&mut held, index);
+            let is_written = sorted_slots_contain(&mut written, index);
+            if !is_held && !is_written && resume_destination != Some(index) {
+                slots[index as usize].set(Value::EMPTY);
+            }
         }
+    } else {
+        // NB: This clears all the slots that the loop above would.
+        initialize_frame_preserving(frame, kept.as_slice());
     }
     // NB: Every slot holding the arguments object the code never created holds the same object, which is created from
     //     the frame's arguments once they are written: frames of inlined calls get theirs from the frame state too.
@@ -675,12 +669,13 @@ fn push_site_frames(
                 frame_of(frame),
                 function,
                 linkage.expect("callers of inlined calls link them"),
-                FrameSlots::Initialize,
             );
         }
         let frame_ref = frame_of(frame);
         if !is_root || compiled_function_frame == CompiledFunctionFrame::Write {
-            let destination = if index == 0 {
+            // NB: Nothing wrote a slot of a frame that was just pushed, so only the compiled function's frame can keep
+            //     its destination.
+            let destination = if index == 0 && is_root {
                 innermost_destination
             } else {
                 Destination::WriteOldValue
@@ -802,7 +797,14 @@ pub(super) fn exit(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, ind
     ) {
         false
     } else if matches!(snapshot_executable.function, Some(InlinedFunction::Builtin(_))) {
-        let index = compiled_executable.add_jit_builtin_exit_site((executable, frame_state.pc(), kind));
+        let index = compiled_executable.add_jit_builtin_exit_site(
+            vm,
+            BuiltinExitSite {
+                builtin: executable,
+                pc: frame_state.pc(),
+                kind,
+            },
+        );
         index >= code.snapshot_executable(0).known_builtin_exit_sites
     } else {
         // NB: Sites in inlined callees are their executables', but the compiled code learns from them too.
@@ -901,7 +903,7 @@ pub(super) fn publish(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, 
     for index in (0..frame_count - 1).rev() {
         let frame_state = site.frame(index);
         let function = values.function(code, frame_state);
-        let frame = push_frame(vm, frame_of(caller), function, linkage, FrameSlots::Uninitialized);
+        let frame = push_frame(vm, frame_of(caller), function, linkage);
         caller = frame;
         let frame_ref = frame_of(frame);
         let executable = executable_of(frame_ref);

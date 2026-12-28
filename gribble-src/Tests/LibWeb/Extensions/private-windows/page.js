@@ -15,12 +15,36 @@ const calls = {
         const tab = await browser.tabs.get(tabId);
         return { incognito: tab.incognito, cookieStoreId: tab.cookieStoreId };
     },
+    language: tabId => browser.tabs.detectLanguage(tabId),
+    queryStore: async ({ cookieStoreId, normalTab, privateTab }) => {
+        const tabs = await browser.tabs.query({ cookieStoreId });
+        return { normal: tabs.some(tab => tab.id === normalTab), private: tabs.some(tab => tab.id === privateTab) };
+    },
+    createTab: async properties => {
+        const tab = await browser.tabs.create({ active: false, url: "about:blank", ...properties });
+        await browser.tabs.remove(tab.id);
+        return tab.cookieStoreId;
+    },
     windows: async () => (await browser.windows.getAll()).map(window => window.incognito),
     update: async ({ tabId, url }) => (await browser.tabs.update(tabId, { url })).id === tabId,
     stores: async () => (await browser.cookies.getAllCookieStores()).map(store => `${store.id} ${store.incognito}`),
-    createWindow: async () => (await browser.windows.create({ incognito: true })).incognito,
+    createWindow: async (properties = { incognito: true }) => {
+        const created = await browser.windows.create(properties);
+        await browser.windows.remove(created.id);
+        return created.incognito;
+    },
+    titles: async windowId => {
+        const window = await browser.windows.get(windowId, { populate: true });
+        return [window.title, window.tabs.find(tab => tab.active).title];
+    },
     windowOf: async tabId => (await browser.tabs.get(tabId)).windowId,
     move: async ({ tabId, windowId }) => (await browser.tabs.move(tabId, { windowId, index: 0 })).length,
+    download: async options => {
+        const id = await browser.downloads.download({ url: "data:,test", ...options });
+        const [item] = await browser.downloads.search({ id });
+        await browser.downloads.erase({ id });
+        return [item.incognito, item.cookieStoreId];
+    },
     openOptionsPage: async () => (await browser.runtime.openOptionsPage()) === undefined,
     remove: async tabId => (await browser.tabs.remove(tabId)) === undefined,
 };

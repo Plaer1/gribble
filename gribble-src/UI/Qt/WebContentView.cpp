@@ -21,6 +21,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/Types.h>
 #include <AK/kmalloc.h>
+#include <LibCore/ConfigFile.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Resource.h>
@@ -30,6 +31,7 @@
 #include <LibGfx/Palette.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/SystemTheme.h>
+#include <LibIPC/Limits.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
@@ -45,6 +47,7 @@
 #include <UI/Qt/CrashReportReviewWidget.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/FindInPageWidget.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
 #include <UI/Qt/RadialMenuController.h>
@@ -547,58 +550,67 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             show_tooltip(map_point_to_global_position(position), qstring_from_utf16_string(message), *this);
     };
 
-    on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, auto reply) {
-        if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
-            if (!m_data_list_popup)
-                m_data_list_popup = new DataListPopup(this);
-            m_data_list_popup->on_closed = [reply = AK::move(reply)](u64, Optional<u32> const& choice) { reply(choice); };
-            auto position = mapToGlobal(QPointF(select_rect.x(), select_rect.y()) / device_pixel_ratio());
-            auto size = QSizeF(select_rect.width(), select_rect.height()) / device_pixel_ratio();
-            m_data_list_popup->open(request_id, QRectF(position, size).toAlignedRect(), items);
+    on_request_select_dropdown = [this](Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, auto reply) {
+        reply.on_cancelled([this] { close_select_dropdown(); });
+        ++m_select_dropdown_request_id;
+        show_select_dropdown(select_rect, item_font_size, AK::move(items), AK::move(reply));
+    };
+
+    on_update_select_dropdown = [this](Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
+        show_select_dropdown(select_rect, item_font_size, AK::move(items), {});
+    };
+}
+
+// Without a reply, the items are new ones for the menu that is open.
+void WebContentView::show_select_dropdown(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, Optional<IPC::Reply<Optional<u32>>> reply)
+{
+    if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
+        if (!m_data_list_popup)
+            m_data_list_popup = new DataListPopup(this);
+        if (reply.has_value())
+            m_data_list_popup->on_closed = [reply = reply.release_value()](u64, Optional<u32> const& choice) { reply(choice); };
+        auto position = mapToGlobal(QPointF(select_rect.x(), select_rect.y()) / device_pixel_ratio());
+        auto size = QSizeF(select_rect.width(), select_rect.height()) / device_pixel_ratio();
+        m_data_list_popup->open(m_select_dropdown_request_id, QRectF(position, size).toAlignedRect(), items);
+        return;
+    }
+    // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
+    //     runs with nothing of the request on the stack.
+    QTimer::singleShot(0, m_select_dropdown, [this, request_id = m_select_dropdown_request_id, select_rect, item_font_size, items = AK::move(items), reply = AK::move(reply), crash_count = m_select_dropdown_crash_count]() mutable {
+        // NB: A request from a page that crashed since doesn't open.
+        if (crash_count != m_select_dropdown_crash_count)
             return;
-        }
-        // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
-        //     runs with nothing of the request on the stack.
-        QTimer::singleShot(0, m_select_dropdown, [this, request_id, select_rect, item_font_size, items = AK::move(items), reply = AK::move(reply), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0]() mutable {
-            // NB: A request from a page that crashed since doesn't open, and neither do new options for a menu the user
-            //     has closed since. The page hears that the request closed without a choice, as it can be another
-            //     select's.
-            if (crash_count != m_select_dropdown_crash_count)
-                return;
-            if (refreshes_showing_menu && !m_select_dropdown->isVisible()) {
-                reply({});
-                return;
-            }
-            // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
-            //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
-            if (m_select_dropdown->parentWidget() != this->window())
-                m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
-            auto top_left = map_point_to_global_position(select_rect.top_left());
-            auto bottom_left = map_point_to_global_position(select_rect.bottom_left());
-            auto size = QSize(qRound(select_rect.width() / device_pixel_ratio()), bottom_left.y() - top_left.y());
-            m_select_dropdown->on_closed = [request_id, reply = AK::move(reply)](u64 id, Optional<u32> const& choice) {
+        // The user can have closed the menu before its new items came.
+        if (!reply.has_value() && !m_select_dropdown->is_open())
+            return;
+        // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
+        //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
+        if (m_select_dropdown->parentWidget() != this->window())
+            m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
+        auto top_left = map_point_to_global_position(select_rect.top_left());
+        auto bottom_left = map_point_to_global_position(select_rect.bottom_left());
+        auto size = QSize(qRound(select_rect.width() / device_pixel_ratio()), bottom_left.y() - top_left.y());
+        if (reply.has_value()) {
+            m_select_dropdown->on_closed = [request_id, reply = reply.release_value()](u64 id, Optional<u32> const& choice) {
                 if (id == request_id)
                     reply(choice);
             };
-            m_select_dropdown->open(request_id, { top_left, size }, item_font_size, items);
-        });
-    };
-
-    // NB: The close comes after any request still queued above, so it closes the menu that request shows. And a request
-    //     that comes after it is for a menu of its own, not new options for the menu it closes.
-    on_close_select_dropdown = [this] {
-        if (m_data_list_popup) {
-            m_data_list_popup->close_without_reporting();
-            m_data_list_popup->on_closed = nullptr;
         }
-        ++m_select_dropdown_closes_queued;
-        QTimer::singleShot(0, m_select_dropdown, [this] {
-            --m_select_dropdown_closes_queued;
-            m_select_dropdown->close_without_reporting();
-            m_select_dropdown->on_closed = nullptr;
-        });
-    };
+        m_select_dropdown->open(request_id, { top_left, size }, item_font_size, items);
+    });
+}
 
+void WebContentView::close_select_dropdown()
+{
+    if (m_data_list_popup) {
+        m_data_list_popup->close_without_reporting();
+        m_data_list_popup->on_closed = nullptr;
+    }
+    // NB: The close comes after any request still queued above, so it closes the menu that request shows.
+    QTimer::singleShot(0, m_select_dropdown, [this] {
+        m_select_dropdown->close_without_reporting();
+        m_select_dropdown->on_closed = nullptr;
+    });
 }
 
 WebContentView::~WebContentView()
@@ -1695,6 +1707,12 @@ void WebContentView::dragEnterEvent(QDragEnterEvent* event)
     if (!event->mimeData()->hasUrls())
         return;
 
+    // The page gets every file as an attachment of a single message.
+    if (static_cast<size_t>(event->mimeData()->urls().size()) > IPC::MAX_MESSAGE_FD_COUNT) {
+        event->ignore();
+        return;
+    }
+
     enqueue_native_event(Web::DragEvent::Type::DragStart, *event);
     event->acceptProposedAction();
 }
@@ -1736,6 +1754,7 @@ void WebContentView::dropEvent(QDropEvent* event)
 void WebContentView::focusInEvent(QFocusEvent*)
 {
     update_page_focus();
+    update_input_panel();
 #if !defined(Q_OS_MACOS)
     // Notify Orca that the document now has focus. This handles the case where the user navigates from the address bar
     // to the document area by tabbing or clicking. The 1000ms timer in on_accessibility_tree_received skips this
@@ -1762,19 +1781,18 @@ void WebContentView::focusOutEvent(QFocusEvent*)
     update_page_focus();
 
     // NB: As QWidget::focusOutEvent() does, close the input panel of a field that loses the focus.
-    if (qApp->autoSipEnabled() && wants_input_panel(input_method_state()))
+    if (exchange(m_focused_field_wants_input_panel, false) && qApp->autoSipEnabled())
         QGuiApplication::inputMethod()->hide();
 }
 
-// Closes the input panel when the focus moves from a field that wants one to something that does not, as a native text
-// field does when it loses the focus. Whether text input is enabled at all is Qt::ImEnabled, which updateMicroFocus()
-// has the platform read again.
 void WebContentView::update_input_panel()
 {
+    if (!hasFocus() || !qApp->autoSipEnabled())
+        return;
+
     auto wants_panel = wants_input_panel(input_method_state());
-    auto wanted_panel = exchange(m_focused_field_wants_input_panel, wants_panel);
-    if (wanted_panel && !wants_panel && hasFocus() && qApp->autoSipEnabled())
-        QGuiApplication::inputMethod()->hide();
+    if (exchange(m_focused_field_wants_input_panel, wants_panel) != wants_panel)
+        QGuiApplication::inputMethod()->setVisible(wants_panel);
 }
 
 // Asks for the input panel when a click leaves a field that wants one focused, as a native text field does on each
@@ -1902,11 +1920,6 @@ void WebContentView::did_change_whether_page_host_shows_view()
 #else
     update();
 #endif
-}
-
-void WebContentView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
-{
-    (void)damage_rect;
 }
 
 #if !defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
@@ -2948,6 +2961,7 @@ void WebContentView::did_open_view()
     update_viewport_size();
     set_system_visibility_state(isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     set_has_system_focus(hasFocus());
+    emit view_opened_on_retry();
 }
 
 void WebContentView::update_viewport_size()
@@ -3027,14 +3041,25 @@ void WebContentView::hideEvent(QHideEvent* event)
 #endif
 }
 
+static Core::ConfigFile const& theme_file(bool dark)
+{
+    // The first call loads both files, as a package update can remove them while the browser runs.
+    static auto load = [](StringView uri) -> ErrorOr<NonnullRefPtr<Core::ConfigFile>> {
+        return Core::ConfigFile::open(TRY(Core::Resource::load_from_uri(uri))->filesystem_path());
+    };
+    static NeverDestroyed<ErrorOr<NonnullRefPtr<Core::ConfigFile>>> default_theme { load("resource://themes/Default.ini"sv) };
+    static NeverDestroyed<ErrorOr<NonnullRefPtr<Core::ConfigFile>>> dark_theme { load("resource://themes/Dark.ini"sv) };
+    auto const& theme = dark ? *dark_theme : *default_theme;
+    auto const& other_theme = dark ? *default_theme : *dark_theme;
+    return theme.is_error() ? *other_theme.value() : *theme.value();
+}
+
 static Core::AnonymousBuffer make_system_theme_from_qt_palette(QWidget& widget, WebContentView::PaletteMode mode)
 {
     auto qt_palette = widget.palette();
     auto dark = websites_prefer_dark();
 
-    auto theme_file = mode == WebContentView::PaletteMode::Dark || dark ? "Dark"sv : "Default"sv;
-    auto theme_ini = MUST(Core::Resource::load_from_uri(MUST(String::formatted("resource://themes/{}.ini", theme_file))));
-    auto theme = Gfx::load_system_theme(theme_ini->filesystem_path()).release_value_but_fixme_should_propagate_errors();
+    auto theme = MUST(Gfx::load_system_theme(theme_file(mode == WebContentView::PaletteMode::Dark || dark)));
 
     auto palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(theme);
     auto palette = Gfx::Palette(move(palette_impl));
@@ -3851,6 +3876,10 @@ void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const&
 {
     if (pointer_is_locked())
         return;
+    if (request.hide_default_items && request.extension_menus.is_empty()) {
+        HubConnection::the().async_view_hide_extension_menu(view_id(), request.id);
+        return;
+    }
     auto& menu = create_context_menu(*this, request);
     if (!m_radial_menu_controller || !m_radial_menu_controller->take_context_menu(menu, request))
         show_conventional_context_menu(menu, request.widget_position);

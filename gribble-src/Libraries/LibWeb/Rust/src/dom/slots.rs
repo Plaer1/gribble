@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2023, Tim Flynn <trflynn89@serenityos.org>
+ * Copyright (c) 2025, Shannon Booth <shannon@serenityos.org>
  * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
@@ -27,21 +29,27 @@
 //! signal slots of the similar-origin window agent, is done through SlotHooks, whose callbacks fire only where an
 //! assignment changes.
 
+use crate::css::style::arrival_walk::record_element_assigned_slot_changed;
 use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ops::ControlFlow;
 
 use ak::Utf16StringUnits;
 use hashbrown::HashSet;
 use libgc_api::Trace;
+use libgc_api::visitor::EdgeStores;
 
+use super::anchor_name_map::AnchorNameMapField;
 use super::attributes::fly_string_of;
+use super::blocking_wheel_handlers;
+use super::document_shadow_roots;
+use super::document_shadow_roots::ShadowRootLinks;
+use super::document_shadow_roots::ShadowRootList;
 use super::element_objects::PayloadClass;
 use super::element_objects::RustPayload;
 use super::element_objects::payload_class;
 use super::hooks;
-use super::hooks::SLOT_CHANGE_INVALIDATE;
-use super::hooks::SLOT_CHANGE_SIGNAL;
 use super::id_map::IdMapField;
 use super::links;
 use super::links::SubtreeRoots;
@@ -51,6 +59,8 @@ use super::node_core::NodeMember;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
+use super::rare_extras::ensure_rare_extras;
+use super::rare_extras::rare_extras;
 use super::raw_buffer::RawBuffer;
 use super::rooted_nodes::RootedNodes;
 use super::rooted_nodes::with_rooted_node_list;
@@ -59,12 +69,12 @@ use super::strings::BorrowedString;
 use super::strings::OptionalFlyStringField;
 use super::strings::raw_strings_equal;
 use super::strings::units_equal;
+use super::trace::WrappableMember;
 use crate::css::style::slot_assignment;
 use crate::html::custom_element_registry::CustomElementRegistryMember;
+use crate::html::document_accessibility;
 use crate::html::inertness;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// A list of nodes that the cell which embeds it holds strongly, laid out as C++ reads it: the nodes as GC::Member<Node>s
 /// in a buffer Rust allocates, as many as the size, with room for the capacity. Only Rust writes it, and traces every
@@ -80,6 +90,12 @@ unsafe impl Trace for NodeListField {
         //         while the cell lives, never a finalizer or sweep callback.
         unsafe { visitor.visit_owned_slots(self.pointers()) };
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Every function that changes the list calls reserve_for_new_nodes(), but those that only take nodes
+        //         out of it, which make no edge.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 impl NodeListField {
@@ -92,6 +108,16 @@ impl NodeListField {
     #[cfg(test)]
     pub(crate) const fn new_for_test() -> Self {
         Self::new()
+    }
+
+    /// Makes room for `capacity` nodes, for the functions that put nodes into the list, and has the next minor collection
+    /// visit the cell that embeds it. A list in memory that a cell owns outside the heap has no card, which its edge
+    /// stores account for.
+    #[inline(always)]
+    fn reserve_for_new_nodes(&self, capacity: usize) {
+        // SAFETY: A list in the heap is in a live cell of the heap of this thread, as it is borrowed.
+        unsafe { libgc_api::member::remember(self) };
+        self.0.reserve(capacity, 4);
     }
 
     #[inline(always)]
@@ -157,7 +183,7 @@ impl NodeListField {
     pub(crate) fn insert(&self, index: usize, node: NodeRef) {
         let size = self.len();
         assert!(index <= size);
-        self.0.reserve(size + 1, 4);
+        self.reserve_for_new_nodes(size + 1);
         // SAFETY: The buffer has room for one more node past the `size` it holds, which move up by one from `index`.
         unsafe {
             let items = self.0.as_ptr();
@@ -199,7 +225,7 @@ impl NodeListField {
     /// Makes the list hold the nodes `pointers` names, in that order.
     pub(super) fn set_to(&self, pointers: &[NodePointer]) {
         self.0.clear();
-        self.0.reserve(pointers.len(), 4);
+        self.reserve_for_new_nodes(pointers.len());
         // SAFETY: The buffer has room for every node.
         unsafe {
             let items = self.0.as_ptr();
@@ -282,21 +308,23 @@ impl RustPayload for SlotCore {
 pub(crate) static PAYLOAD: PayloadClass = payload_class::<SlotCore>();
 
 /// Whether a slot of the shadow tree has SLOT_NEEDS_ASSIGNMENT.
-pub const SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT: u8 = 1 << 0;
+pub const SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT: u16 = 1 << 0;
 /// https://dom.spec.whatwg.org/#shadowroot-delegates-focus
-pub const SHADOW_ROOT_DELEGATES_FOCUS: u8 = 1 << 1;
+pub const SHADOW_ROOT_DELEGATES_FOCUS: u16 = 1 << 1;
 /// https://dom.spec.whatwg.org/#shadowroot-available-to-element-internals
-pub const SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS: u8 = 1 << 2;
+pub const SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS: u16 = 1 << 2;
 /// https://dom.spec.whatwg.org/#shadowroot-declarative
-pub const SHADOW_ROOT_DECLARATIVE: u8 = 1 << 3;
+pub const SHADOW_ROOT_DECLARATIVE: u16 = 1 << 3;
 /// https://dom.spec.whatwg.org/#shadowroot-clonable
-pub const SHADOW_ROOT_CLONABLE: u8 = 1 << 4;
+pub const SHADOW_ROOT_CLONABLE: u16 = 1 << 4;
 /// https://dom.spec.whatwg.org/#shadowroot-serializable
-pub const SHADOW_ROOT_SERIALIZABLE: u8 = 1 << 5;
+pub const SHADOW_ROOT_SERIALIZABLE: u16 = 1 << 5;
 /// https://dom.spec.whatwg.org/#shadowroot-keep-custom-element-registry-null
-pub const SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL: u8 = 1 << 6;
+pub const SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL: u16 = 1 << 6;
 /// Whether the shadow tree takes the style sheets of its document, as the tree an SVG `<use>` clones from it does.
-pub const SHADOW_ROOT_USES_DOCUMENT_STYLE_SHEETS: u8 = 1 << 7;
+pub const SHADOW_ROOT_USES_DOCUMENT_STYLE_SHEETS: u16 = 1 << 7;
+/// Whether the shadow tree is one the user agent makes for its host, which script does not see.
+pub const SHADOW_ROOT_IS_USER_AGENT_INTERNAL: u16 = 1 << 8;
 
 /// The values of a shadow root's slot assignment, as C++'s Bindings::SlotAssignmentMode has them.
 /// https://dom.spec.whatwg.org/#shadowroot-slot-assignment
@@ -315,19 +343,27 @@ pub struct ShadowRootCore {
     /// The slots of the shadow tree that need assignment, once each, in the order they came to, which the next flush
     /// brings up to date.
     slots_needing_assignment: NodeListField,
-    /// https://dom.spec.whatwg.org/#shadowroot-slot-assignment, as SLOT_ASSIGNMENT_*.
-    slot_assignment: Cell<u8>,
     /// The SHADOW_ROOT_* flags.
-    flags: Cell<u8>,
+    flags: Cell<u16>,
     /// The flags of the style scope of the shadow root, see css/style/scope_sheets.rs.
     style_scope_flags: Cell<u16>,
     /// https://dom.spec.whatwg.org/#shadowroot-custom-element-registry
     custom_element_registry: CustomElementRegistryMember,
+    /// https://dom.spec.whatwg.org/#shadowroot-slot-assignment, as SLOT_ASSIGNMENT_*.
+    slot_assignment: Cell<u8>,
+    /// The observable array of the adopted style sheets of the shadow root, or none where script did not ask for it,
+    /// see Bindings/Rust/src/dom/adopted_style_sheets.rs.
+    adopted_style_sheets: WrappableMember,
     /// The elements of the shadow tree by their IDs, while it is connected, see id_map.rs.
     #[gc(untraced = "the map holds its elements weakly")]
     ids: IdMapField,
     /// The style sheets of the shadow root, see css/style/scope_sheets.rs.
     style_scope: StyleScopeField,
+    /// See document_shadow_roots.rs.
+    #[gc(untraced = "a document holds its shadow roots weakly")]
+    document_links: ShadowRootLinks,
+    /// The anchor names of the shadow tree, see anchor_name_map.rs.
+    anchor_names: AnchorNameMapField,
 }
 
 impl ShadowRootCore {
@@ -338,12 +374,15 @@ impl ShadowRootCore {
         Self {
             slots: NodeListField::new(),
             slots_needing_assignment: NodeListField::new(),
-            slot_assignment: Cell::new(SLOT_ASSIGNMENT_NAMED),
             flags: Cell::new(0),
             style_scope_flags: Cell::new(STYLE_SCOPE_INITIAL_FLAGS),
             custom_element_registry: CustomElementRegistryMember::null(),
+            slot_assignment: Cell::new(SLOT_ASSIGNMENT_NAMED),
+            adopted_style_sheets: WrappableMember::null(),
             ids: IdMapField::empty(),
             style_scope: StyleScopeField::new(),
+            document_links: ShadowRootLinks::new(),
+            anchor_names: AnchorNameMapField::empty(),
         }
     }
 
@@ -374,6 +413,18 @@ impl ShadowRootCore {
         &self.style_scope_flags
     }
 
+    pub(super) fn anchor_names(&self) -> &AnchorNameMapField {
+        &self.anchor_names
+    }
+
+    pub(super) fn document_links(&self) -> &ShadowRootLinks {
+        &self.document_links
+    }
+
+    pub(crate) fn adopted_style_sheets(&self) -> &WrappableMember {
+        &self.adopted_style_sheets
+    }
+
     /// The field of the custom element registry of the shadow root.
     #[inline(always)]
     pub(crate) fn custom_element_registry(&self) -> &CustomElementRegistryMember {
@@ -382,18 +433,24 @@ impl ShadowRootCore {
 
     /// The SHADOW_ROOT_* flags.
     #[inline(always)]
-    pub(super) fn flags(&self) -> u8 {
+    pub(super) fn flags(&self) -> u16 {
         self.flags.get()
     }
 
     #[inline(always)]
-    pub(super) fn add_flags(&self, flags: u8) {
+    pub(crate) fn add_flags(&self, flags: u16) {
         self.flags.set(self.flags.get() | flags);
     }
 
     #[inline(always)]
-    pub(super) fn remove_flags(&self, flags: u8) {
+    pub(super) fn remove_flags(&self, flags: u16) {
         self.flags.set(self.flags.get() & !flags);
+    }
+
+    /// The slot assignment, as SLOT_ASSIGNMENT_*.
+    #[inline(always)]
+    pub(super) fn slot_assignment(&self) -> u8 {
+        self.slot_assignment.get()
     }
 
     #[inline(always)]
@@ -424,8 +481,36 @@ fn assigned_slot_changed(
     old_slot: Option<NodeRef>,
     new_slot: Option<NodeRef>,
 ) {
-    hooks::assigned_slot_changed(main_thread, slottable, old_slot, new_slot);
+    hooks::keyboard_scroll_dom_tree_changed(main_thread, slottable);
+    slottable.set_assigned_slot(main_thread, new_slot);
+    if slottable.document_core().may_have_blocking_wheel_event_listener() {
+        blocking_wheel_handlers::update_state_for_subtree(main_thread, slottable);
+    }
+    if slottable.is_element() {
+        hooks::note_element_assigned_slot_changed(main_thread, slottable);
+        record_element_assigned_slot_changed(main_thread, slottable, old_slot);
+    }
+    document_accessibility::assigned_slot_changed(main_thread, slottable, old_slot);
     inertness::update_inertness_after_assigned_slot_change(main_thread, slottable, old_slot, new_slot);
+}
+
+/// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
+fn manual_slot_assignment(slottable: NodeRef) -> Option<NodeRef> {
+    let slot = rare_extras(slottable)?.rarer()?.manual_slot_assignment.get()?;
+    // SAFETY: The extras of the slottable keep the slot alive.
+    Some(unsafe { NodeRef::from_pointer(slot) })
+}
+
+/// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
+fn set_manual_slot_assignment(main_thread: &mut MainThread<'_>, slottable: NodeRef, slot: Option<NodeRef>) {
+    // NB: A slottable without extras has no manual slot assignment.
+    if slot.is_none() && manual_slot_assignment(slottable).is_none() {
+        return;
+    }
+    ensure_rare_extras(main_thread, slottable)
+        .ensure_rarer()
+        .manual_slot_assignment
+        .set(slot.map(NodeRef::pointer));
 }
 
 /// Whether `node` is a slot: an HTML slot element.
@@ -443,7 +528,7 @@ fn is_slottable(node: NodeRef) -> bool {
     )
 }
 
-fn slot_core(slot: &NodeRef) -> &SlotCore {
+pub(super) fn slot_core(slot: &NodeRef) -> &SlotCore {
     slot.slot_core().expect("a slot has a slot core")
 }
 
@@ -679,6 +764,11 @@ pub(crate) fn assign_slottables_if_needed(main_thread: &mut MainThread<'_>, shad
     }
     core.flags
         .set(core.flags.get() & !SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT);
+    document_shadow_roots::remove(
+        shadow_root.document(),
+        ShadowRootList::NeedingSlotAssignment,
+        shadow_root,
+    );
     // NB: The list holds its slots strongly while they are settled, and is emptied once all are.
     let mut index = 0;
     while index < core_of(&shadow_root).slots_needing_assignment.len() {
@@ -690,9 +780,17 @@ pub(crate) fn assign_slottables_if_needed(main_thread: &mut MainThread<'_>, shad
     core_of(&shadow_root).slots_needing_assignment.set_to(&[]);
 }
 
+/// AD-HOC: Brings the assigned nodes of `slot` up to date, see the module documentation.
+pub(crate) fn assign_slottables_of_slot_if_needed(main_thread: &mut MainThread<'_>, slot: NodeRef) {
+    let root = slot.root();
+    if root.is_shadow_root() {
+        assign_slottables_if_needed(main_thread, root);
+    }
+}
+
 /// AD-HOC: Has the assigned nodes of `slot`, a slot of the shadow tree of `shadow_root`, recomputed before they are
 ///         next read, see the module documentation.
-fn set_needs_assignment(main_thread: &mut MainThread<'_>, slot: NodeRef, shadow_root: NodeRef) {
+fn set_needs_assignment(slot: NodeRef, shadow_root: NodeRef) {
     let core = slot_core(&slot);
     core.flags.set(core.flags.get() | SLOT_NEEDS_ASSIGNMENT);
     let core = core_of(&shadow_root);
@@ -702,7 +800,11 @@ fn set_needs_assignment(main_thread: &mut MainThread<'_>, slot: NodeRef, shadow_
     if core.flags.get() & SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT == 0 {
         core.flags
             .set(core.flags.get() | SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT);
-        hooks::shadow_root_needs_slot_assignment(main_thread, shadow_root);
+        document_shadow_roots::append(
+            shadow_root.document(),
+            ShadowRootList::NeedingSlotAssignment,
+            shadow_root,
+        );
     }
 }
 
@@ -767,13 +869,14 @@ pub(super) fn assign_slottables(main_thread: &mut MainThread<'_>, slot: NodeRef)
     //         slot projects its slottables, and which Text nodes are among them. A changed assignment also invalidates
     //         the slot's layout and style.
     if assignment_changed {
-        hooks::slot_changed(main_thread, slot, SLOT_CHANGE_SIGNAL);
+        signal_a_slot_change(main_thread, slot);
     }
     if slot.core().style_node_id().is_some() {
         slot_assignment::record_slot_assignment_changed(main_thread, slot);
     }
     if assignment_changed {
-        hooks::slot_changed(main_thread, slot, SLOT_CHANGE_INVALIDATE);
+        document_accessibility::invalidate_node(main_thread, slot);
+        hooks::slot_assignment_changed(main_thread, slot);
     }
 }
 
@@ -864,8 +967,10 @@ fn change_assigned_slot(
         return;
     }
     assigned_slot_changed(main_thread, slottable, old_slot, new_slot);
-    set_needs_assignment(main_thread, changed_slot, shadow_root);
-    hooks::slot_changed(main_thread, changed_slot, SLOT_CHANGE_SIGNAL | SLOT_CHANGE_INVALIDATE);
+    set_needs_assignment(changed_slot, shadow_root);
+    signal_a_slot_change(main_thread, changed_slot);
+    document_accessibility::invalidate_node(main_thread, changed_slot);
+    hooks::slot_assignment_changed(main_thread, changed_slot);
 }
 
 /// https://dom.spec.whatwg.org/#signal-a-slot-change
@@ -873,7 +978,8 @@ fn signal_a_slot_change(main_thread: &mut MainThread<'_>, slot: NodeRef) {
     // To signal a slot change, for a slot slot:
     // 1. Append slot to slot's relevant agent's signal slots.
     // 2. Queue a mutation observer microtask.
-    hooks::slot_changed(main_thread, slot, SLOT_CHANGE_SIGNAL);
+    // NB: The bindings, which keep the agent's signal slots, do both.
+    hooks::signal_a_slot_change(main_thread, slot);
 }
 
 /// Whether `slot`, a slot of the shadow tree of `shadow_root`, has no assigned nodes, which are brought up to date
@@ -1103,40 +1209,31 @@ pub(super) fn run_name_attribute_change_steps(
     assign_a_slot(main_thread, element);
 }
 
-/// Brings the assigned nodes of the slots of the shadow tree of `shadow_root` up to date, for
-/// DOM::ShadowRoot::assign_slottables_if_needed().
-///
-/// # Safety
-///
-/// The shadow root must be live, and the call must be made on the main thread.
+/// Brings the assigned nodes of every slot of `document` up to date.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_assign_slottables_if_needed(shadow_root: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, shadow_root) = unsafe { main_thread_and_node(shadow_root) };
-    assign_slottables_if_needed(&mut main_thread, shadow_root);
+pub extern "C" fn rust_dom_document_assign_slottables_if_needed(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
+    assign_slottables_of_document_if_needed(&mut main_thread, document);
 }
 
-/// Finds a slot given `slottable` and `open`, for DOM::SlottableMixin::assigned_slot().
-///
-/// # Safety
-///
-/// The slottable must be live, and the call must be made on the main thread.
+pub(crate) fn assign_slottables_of_document_if_needed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    while let Some(shadow_root) = document_shadow_roots::first(document, ShadowRootList::NeedingSlotAssignment) {
+        assign_slottables_if_needed(main_thread, shadow_root);
+    }
+}
+
+/// The assigned slot of `text`, a Text node, for DOM::assigned_slot_for_node().
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_find_a_slot(slottable: &NodeCell, open: bool) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (_, slottable) = unsafe { main_thread_and_node(slottable) };
-    find_a_slot(slottable, open).map_or(core::ptr::null(), |slot| slot.cell() as *const NodeCell)
+pub extern "C" fn rust_dom_text_assigned_slot(text: EntryNode<'_>) -> *const NodeCell {
+    let (_, text) = text.enter();
+    text.assigned_slot()
+        .map_or(core::ptr::null(), |slot| slot.cell() as *const NodeCell)
 }
 
 /// Whether finding slottables for `slot` finds any.
-///
-/// # Safety
-///
-/// The slot must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_slot_finds_slottables(slot: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, slot) = unsafe { main_thread_and_node(slot) };
+pub extern "C" fn rust_dom_slot_finds_slottables(slot: EntryNode<'_>) -> bool {
+    let (_, slot) = slot.enter();
     slot_finds_slottables(slot)
 }
 
@@ -1157,13 +1254,13 @@ pub(crate) fn assign(main_thread: &mut MainThread<'_>, slot: NodeRef, nodes: &[N
     }
 
     // NB: A name that comes from content can come from the nodes assigned to a slot.
-    hooks::invalidate_cached_accessibility_data(main_thread, slot);
+    document_accessibility::invalidate_node(main_thread, slot);
 
     // 1. For each node of this's manually assigned nodes, set node's manual slot assignment to null.
     let mut index = 0;
     while index < slot_core(&slot).manually_assigned_nodes().len() {
         let node = slot_core(&slot).manually_assigned_nodes().get(index);
-        hooks::set_manual_slot_assignment(main_thread, node, None);
+        set_manual_slot_assignment(main_thread, node, None);
         index += 1;
     }
 
@@ -1196,7 +1293,7 @@ fn assign_nodes(
     for &node in nodes {
         // 1. If node's manual slot assignment refers to a slot, then remove node from that slot's manually assigned
         //    nodes.
-        if let Some(previous_slot) = hooks::manual_slot_assignment(main_thread, node) {
+        if let Some(previous_slot) = manual_slot_assignment(node) {
             let list = slot_core(&previous_slot).manually_assigned_nodes();
             if let Some(index) = list.position(node) {
                 list.remove(index);
@@ -1209,7 +1306,7 @@ fn assign_nodes(
         }
 
         // 2. Set node's manual slot assignment to this.
-        hooks::set_manual_slot_assignment(main_thread, node, Some(slot));
+        set_manual_slot_assignment(main_thread, node, Some(slot));
 
         // 3. Append node to nodesSet.
         // NB: nodesSet is an ordered set, so a node that is already in it is not appended again.
@@ -1267,9 +1364,18 @@ pub(crate) fn for_each_assigned_node(
 
 #[cfg(test)]
 mod tests {
+    use super::super::attr::NamedNodeMapCore;
     use super::super::node_core::NodeType;
     use super::super::test_tree::node;
     use super::*;
+    use crate::html::select::SelectCore;
+
+    #[test]
+    fn minor_collections_can_skip_the_cells_with_lists() {
+        assert!(SlotCore::edge_stores().are_recorded());
+        assert!(SelectCore::edge_stores().are_recorded());
+        assert!(NamedNodeMapCore::edge_stores().are_recorded());
+    }
 
     #[test]
     fn a_list_of_nodes_inserts_removes_and_compares_in_order() {

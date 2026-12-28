@@ -46,20 +46,20 @@ Vector<IdentityProfile> built_in_identity_profiles()
     // Windows personas, which the original presets do not cover. Their navigator values and client hints are derived
     // from the User-Agent string as the browser they name would report them.
     profiles.append(persona("chrome-windows-desktop"sv, "Chrome Windows Desktop"sv, "Chrome"sv,
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"sv));
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"sv));
     profiles.append(persona("edge-windows-desktop"sv, "Edge Windows Desktop"sv, "Edge"sv,
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36 Edg/153.0.0.0"sv));
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"sv));
     profiles.append(persona("firefox-windows-desktop"sv, "Firefox Windows Desktop"sv, "Firefox"sv,
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:156.0) Gecko/20100101 Firefox/156.0"sv));
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0"sv));
     profiles.append(persona("safari-ipad-tablet"sv, "Safari iPadOS Tablet"sv, "Safari"sv,
-        "Mozilla/5.0 (iPad; CPU OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1"sv));
+        "Mozilla/5.0 (iPad; CPU OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1"sv));
 
     // A Chrome Android persona that states its high-entropy client hints, as a phone model would report them.
     auto pixel = persona("chrome-android-pixel"sv, "Chrome Android Pixel 9"sv, "Chrome"sv,
-        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36"sv);
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"sv);
     IdentityClientHints pixel_hints;
-    pixel_hints.brands = Vector<IdentityProfileBrand> { { "Not)A;Brand"_string, "24"_string }, { "Chromium"_string, "153"_string }, { "Google Chrome"_string, "153"_string } };
-    pixel_hints.full_version_list = Vector<IdentityProfileBrand> { { "Not)A;Brand"_string, "24.0.0.0"_string }, { "Chromium"_string, "153.0.7390.54"_string }, { "Google Chrome"_string, "153.0.7390.54"_string } };
+    pixel_hints.brands = Vector<IdentityProfileBrand> { { "Not)A;Brand"_string, "24"_string }, { "Chromium"_string, "159"_string }, { "Google Chrome"_string, "159"_string } };
+    pixel_hints.full_version_list = Vector<IdentityProfileBrand> { { "Not)A;Brand"_string, "24.0.0.0"_string }, { "Chromium"_string, "159.0.0.0"_string }, { "Google Chrome"_string, "159.0.0.0"_string } };
     pixel_hints.mobile = true;
     pixel_hints.platform = "Android"_string;
     pixel_hints.platform_version = "16.0.0"_string;

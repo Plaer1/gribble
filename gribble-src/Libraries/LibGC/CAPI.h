@@ -92,7 +92,6 @@ typedef struct GCLayout {
     uint32_t local_stride_offset;
     uint32_t heap_allocated_bytes_since_last_gc_offset;
     uint32_t heap_gc_bytes_threshold_offset;
-    uint32_t heap_total_allocated_bytes_offset;
     // A cell's block starts at the cell's address rounded down to a multiple of block_size, and holds the foreign
     // type the cell's allocator was created with at block_foreign_type_offset.
     uint32_t block_size;
@@ -158,6 +157,8 @@ GC_API void gc_heap_register_sweep_callback(GCHeap*, GCCallback, void* context);
 // Runs before every collection that a timer starts, when it is still safe to allocate. There is no way to unregister it.
 GC_API void gc_heap_register_before_timer_collection_callback(GCHeap*, GCCallback, void* context);
 GC_API void gc_heap_did_allocate_external_memory(GCHeap*, size_t);
+// Leaves the collection that the memory may bring about to the next allocation, for code that cannot let one happen.
+GC_API void gc_heap_did_allocate_external_memory_without_collecting(GCHeap*, size_t);
 GC_API void gc_heap_did_free_external_memory(GCHeap*, size_t);
 
 // The type info and the name must outlive the allocator, and the allocator must outlive every heap it allocated from.
@@ -200,6 +201,9 @@ GC_API size_t gc_large_cell_capacity(size_t size);
 
 // Returns uninitialized storage for one cell.
 GC_API GCCell* gc_heap_allocate_cell(GCHeap*, GCAllocator*);
+// After a batch of local cell allocations, catch up on sweeping and arm collection timers.
+// The caller has already counted the bytes and must have finished initializing all cells.
+GC_API void gc_heap_finish_local_allocations(GCHeap*);
 // Like gc_heap_allocate_cell(), for cells that other cells keep their storage in instead of malloc memory: it never
 // collects garbage, so storage can grow while its owner is between states nothing may observe, and callers can hold on
 // to anything across the growth. It still counts towards the next collection, which the next allocation that may
@@ -220,9 +224,9 @@ GC_API bool gc_heap_try_resize_large_storage_cell(GCHeap*, GCCell*, size_t new_s
 //   All of this bookkeeping is outside the heap region.
 // - Before taking a cell of N bytes (the cell size of the allocator), such code checks that the heap's
 //   allocated_bytes_since_last_gc + N stays within its gc_bytes_threshold, and allocates through the heap otherwise
-//   (which may collect garbage). After taking it, it adds N to allocated_bytes_since_last_gc and total_allocated_bytes;
-//   storage cells (see gc_heap_allocate_storage_cell()) skip the check but add N to both as well. These
-//   are size_t fields of the heap, at the offsets gc_get_layout() reports.
+//   (which may collect garbage). After taking it, it adds N to allocated_bytes_since_last_gc; storage cells
+//   (see gc_heap_allocate_storage_cell()) skip the check but add N as well. These are size_t fields of the heap, at
+//   the offsets gc_get_layout() reports.
 // - It then writes every byte of the cell, as after gc_heap_allocate_cell().
 // The returned address stays valid as long as the heap. The range is always empty while the heap collects
 // on every allocation. Returns null if cells must always be allocated through the heap, as in builds

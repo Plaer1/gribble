@@ -10,7 +10,7 @@
 //! dom/element_core.rs, which C++ reads inline, and its cached nearest ancestor select element in its payload, an
 //! OptionCore. The selectedness algorithms of its select element are in select.rs. The rendering of the options of a
 //! select element, its label sizer, its list box and its button, stays in C++, which the steps here reach through
-//! hooks::option_selectedness_changed() and hooks::select_step() where a select element has that rendering to update.
+//! hooks::select_step() where a select element has that rendering to update.
 //!
 //! NB: The steps here follow the spec text from before the select element was reworked for customizable select
 //!     elements, as the C++ code did: the selectedness setting algorithm keeps the option that was selected last
@@ -24,6 +24,7 @@ use core::sync::atomic::Ordering;
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::set_an_attribute_value;
@@ -36,9 +37,7 @@ use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
-use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
@@ -49,6 +48,7 @@ use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal;
 use crate::html::data_list;
+use crate::html::document_accessibility;
 use crate::html::form_owner::form_owner;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
@@ -56,8 +56,6 @@ use crate::html::select;
 use crate::html::select_rendering;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The state of an option element, which C++ reads in place, see HTML/HTMLOptionElementInlines.h.
 #[derive(Trace)]
@@ -138,7 +136,7 @@ pub(crate) fn set_selectedness(main_thread: &mut MainThread<'_>, option: NodeRef
         record_element_state_changed(option, FfiStateFact::Checked, selected);
         record_element_state_changed(option, FfiStateFact::Unchecked, !selected);
         collection_state_changed(main_thread, option, CollectionAttributeType::OptionSelectedness);
-        hooks::option_selectedness_changed(main_thread, option);
+        document_accessibility::invalidate_node(main_thread, option);
         if let Some(select) = cached_nearest_ancestor_select(option) {
             select::selected_option_count_changed(select, selected);
         }
@@ -522,11 +520,11 @@ pub(crate) fn set_member(
     // NB: The label and value members are [ReflectSetter], whose setter steps set the content attribute of the same
     //     name to the given value.
     let local_name = match member {
-        OptionMember::Label => ak::fly_string_raw!("label"),
-        OptionMember::Value => ak::fly_string_raw!("value"),
+        OptionMember::Label => const { BorrowedString::constant("label") },
+        OptionMember::Value => const { BorrowedString::constant("value") },
         OptionMember::Text => return set_text(main_thread, option, &value),
     };
-    set_an_attribute_value(main_thread, option, local_name, value, 0, 0);
+    set_an_attribute_value(main_thread, option, local_name, value, None, None);
 }
 
 /// Has the rendering of the select elements of `option` show its new label, where they render it.
@@ -660,6 +658,7 @@ pub(crate) fn children_changed_steps(
     option: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     update_selection_label(main_thread, option);
 }
@@ -723,7 +722,7 @@ fn update_an_options_nearest_ancestor_select(main_thread: &mut MainThread<'_>, o
         // AD-HOC: Skipping the algorithm skips the validity update it ends with. But an option that isn't selected
         //         changes which option is the placeholder label option when it comes first in the list of options,
         //         and so whether a required select is suffering from being missing.
-        hooks::invalidate_style_after_validity_change(main_thread, new_select);
+        invalidate_after_validity_change(main_thread, new_select);
     }
 
     // 4. Set option's cached nearest ancestor select element to newSelect.
@@ -756,29 +755,11 @@ fn previous_in_pre_order(node: NodeRef) -> Option<NodeRef> {
     Some(previous)
 }
 
-/// The setter steps of the selected IDL attribute of `option`, for C++, which runs them as the user picks an option.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected
-///
-/// # Safety
-///
-/// The element must be a live option element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_set_selected(option: &NodeCell, selected: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
-    set_selected(&mut main_thread, option, selected);
-}
-
-/// Checks ownership without exposing the option payload to the session snapshot reader.
-///
-/// # Safety
-///
-/// Both elements must be live on the main thread and the first must be an option.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_belongs_to_select(option: &NodeCell, select: &NodeCell) -> bool {
-    // SAFETY: The caller holds both elements alive on the main thread.
-    let (main_thread, option) = unsafe { main_thread_and_node(option) };
-    // SAFETY: The select is live on the same thread.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
-    cached_nearest_ancestor_select(option) == Some(select)
+pub extern "C" fn rust_html_option_belongs_to_select(
+    option: crate::dom::entry_node::EntryNode<'_>,
+    select: *const crate::dom::node::NodeCell,
+) -> bool {
+    let (_, option) = option.enter();
+    cached_nearest_ancestor_select(option).is_some_and(|owner| std::ptr::eq(owner.cell(), select))
 }

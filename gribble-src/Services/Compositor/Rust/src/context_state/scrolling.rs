@@ -1024,49 +1024,28 @@ impl ContextState {
 mod tests {
     use super::*;
     use crate::host::{FfiCompositorCoreHost, FfiOverlayLabel};
+    use crate::raster_host::NativeHandle;
     use libcompositing_rust::display_list::commands::{
         ClipNodeIndex, CompositorContextId, ContextRef, EffectNodeIndex, UniqueNodeId,
     };
     use libcompositing_rust::display_list::storage::DisplayListStorage;
     use libcompositing_rust::node_slot_id::NodeSlotId;
     use libcompositing_rust::visual_context::{
-        ScrollData, SpatialData, TransformData, TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
-        scroll_state::NO_SCROLL_STATE_SLOT,
+        ScrollData, SpatialData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, scroll_state::NO_SCROLL_STATE_SLOT,
     };
-    use libgfx_rust::FloatMatrix4x4;
-    use libipc_rust::cpp_connection::RawAttachment;
+    use libipc_rust::transport_handle_ffi::FfiTransportHandle;
     use libipc_rust::wire::{Decoder, EndpointMessage, decode_message_header};
-    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::Arc;
 
-    unsafe extern "C" fn record_completions(
-        host: *mut c_void,
-        _: u64,
-        bytes: ak::Span<'_, u8>,
-        attachments: ak::Span<'_, RawAttachment>,
-    ) {
-        assert!(attachments.as_slice().is_empty());
-        let mut decoder = Decoder::new(bytes.as_slice(), []);
-        let header = decode_message_header(&mut decoder).unwrap();
-        type Updates = compositor_web_content_client::messages::AsyncScrollUpdates;
-        if header == (Updates::ENDPOINT_MAGIC, Updates::MESSAGE_ID) {
-            decoder.decode::<CompositorContextId>().unwrap();
-            let updates = decoder.decode::<PendingAsyncScrollUpdates>().unwrap();
-            // SAFETY: The fixture retains the receiver until after its context and host are dropped.
-            let recorded = unsafe { &*host.cast::<RefCell<RecordedAsyncScrollUpdates>>() };
-            let mut recorded = recorded.borrow_mut();
-            recorded.completed_operation_ids.extend(updates.completed_operation_ids);
-            recorded.scroll_offsets.extend(updates.scroll_offsets);
-        }
-    }
-
+    extern "C" fn worker_started() {}
+    unsafe extern "C" fn create_canvas_host(_: *mut c_void, _: u64) {}
+    unsafe extern "C" fn destroy_canvas_host(_: *mut c_void, _: u64) {}
+    unsafe extern "C" fn set_font_service(_: *mut c_void, _: FfiTransportHandle, _: NativeHandle, _: u64, _: u64) {}
     unsafe extern "C" fn set_timer(_: *mut c_void, _: u64, _: i64) {}
     unsafe extern "C" fn cancel_timer(_: *mut c_void, _: u64) {}
     unsafe extern "C" fn destroy_timer(_: *mut c_void, _: u64) {}
     unsafe extern "C" fn shape_overlay_label(
-        _: *mut c_void,
-        _: u64,
         _: bool,
         _: ak::Span<'_, u8>,
         _: f32,
@@ -1076,8 +1055,6 @@ mod tests {
         _: unsafe extern "C" fn(*mut c_void, *const FfiOverlayLabel<'_>),
     ) {
     }
-    unsafe extern "C" fn video_sinks_may_have_caught_up(_: *mut c_void) {}
-
     #[derive(Default)]
     struct RecordedAsyncScrollUpdates {
         completed_operation_ids: Vec<AsyncScrollOperationID>,
@@ -1087,25 +1064,26 @@ mod tests {
     struct WheelTest {
         context: ContextState,
         node_index: SpatialNodeIndex,
-        recorded_updates: Rc<RefCell<RecordedAsyncScrollUpdates>>,
     }
 
     impl WheelTest {
         fn new(kind: AsyncScrollNodeKind) -> Self {
-            let recorded_updates = Rc::new(RefCell::new(RecordedAsyncScrollUpdates::default()));
-            // SAFETY: The receiver outlives the host, and the callbacks never reenter the context.
+            // SAFETY: The callbacks do nothing.
             let host = unsafe {
-                Host::new(FfiCompositorCoreHost {
-                    host: Rc::as_ptr(&recorded_updates).cast_mut().cast(),
-                    post_message_to_web_content: record_completions,
-                    post_message_to_render_clock_of_web_content: record_completions,
-                    post_message_to_presentation: record_completions,
-                    set_timer,
-                    cancel_timer,
-                    destroy_timer,
-                    shape_overlay_label,
-                    video_sinks_may_have_caught_up,
-                })
+                Host::new(
+                    FfiCompositorCoreHost {
+                        host: std::ptr::null_mut(),
+                        worker_started,
+                        create_canvas_host,
+                        destroy_canvas_host,
+                        set_font_service,
+                        set_timer,
+                        cancel_timer,
+                        destroy_timer,
+                        shape_overlay_label,
+                    },
+                    Rc::default(),
+                )
             };
             let mut context = ContextState::new(
                 CompositorContextId(1),
@@ -1115,16 +1093,7 @@ mod tests {
                 Rc::new(WheelGestureIdAllocator::default()),
                 false,
             );
-            let mut tree = VisualContextTree::create(TransformData {
-                matrix: FloatMatrix4x4::identity(),
-                origin: FloatPoint::default(),
-                sorting_context_root_index: None,
-                flattens_inherited_transform: false,
-                role: TransformDataRole::CssTransform,
-                synthetic_plane: false,
-                establishes_sorting_context: false,
-                bounds: Default::default(),
-            });
+            let mut tree = VisualContextTree::create_identity();
             let node_index = tree.append_spatial(
                 SpatialData::Scroll(ScrollData {
                     state_slot: NO_SCROLL_STATE_SLOT,
@@ -1168,11 +1137,21 @@ mod tests {
                 }],
                 ..Default::default()
             });
-            Self {
-                context,
-                node_index,
-                recorded_updates,
+            Self { context, node_index }
+        }
+
+        fn recorded_updates(&self) -> RecordedAsyncScrollUpdates {
+            type Updates = compositor_web_content_client::messages::AsyncScrollUpdates;
+            let mut recorded = RecordedAsyncScrollUpdates::default();
+            for bytes in self.context.host.unsent_to_web_content.borrow().iter() {
+                let mut decoder = Decoder::new(bytes, []);
+                if decode_message_header(&mut decoder).unwrap() == (Updates::ENDPOINT_MAGIC, Updates::MESSAGE_ID) {
+                    let updates = decoder.decode::<Updates>().unwrap().updates;
+                    recorded.completed_operation_ids.extend(updates.completed_operation_ids);
+                    recorded.scroll_offsets.extend(updates.scroll_offsets);
+                }
             }
+            recorded
         }
 
         fn step(&mut self, now: MonotonicTime) -> AsyncScrollOperationID {
@@ -1192,10 +1171,7 @@ mod tests {
         }
 
         fn assert_only_operation_completed_is(&self, operation: AsyncScrollOperationID) {
-            assert_eq!(
-                self.recorded_updates.borrow().completed_operation_ids.as_slice(),
-                &[operation]
-            );
+            assert_eq!(self.recorded_updates().completed_operation_ids.as_slice(), &[operation]);
             assert!(self.context.smooth_scroll_animations.is_empty());
         }
 
@@ -1326,7 +1302,7 @@ mod tests {
             MonotonicTime::default(),
         );
         assert_eq!(test.offset(), FloatPoint { x: 0.0, y: 300.0 });
-        let recorded = test.recorded_updates.borrow();
+        let recorded = test.recorded_updates();
         assert_eq!(recorded.scroll_offsets.len(), 1);
         assert_eq!(
             recorded.scroll_offsets[0].compositor_scroll_offset,
@@ -1377,16 +1353,13 @@ mod tests {
         test.context
             .advance_smooth_scroll_animations(start + Duration::from_milliseconds(100));
         test.context.publish_pending_async_scroll_updates();
-        let reports_while_animating = test.recorded_updates.borrow().scroll_offsets.len();
+        let reports_while_animating = test.recorded_updates().scroll_offsets.len();
         assert_eq!(reports_while_animating, 1);
 
         test.context
             .advance_smooth_scroll_animations(start + Duration::from_milliseconds(100));
         test.context.publish_pending_async_scroll_updates();
-        assert_eq!(
-            test.recorded_updates.borrow().scroll_offsets.len(),
-            reports_while_animating
-        );
+        assert_eq!(test.recorded_updates().scroll_offsets.len(), reports_while_animating);
         assert!(!test.context.sticky_offsets_are_stale);
     }
 
@@ -1486,14 +1459,14 @@ mod tests {
             let start = MonotonicTime::from_nanoseconds(1_000_000_000);
             let operation = test.step(start);
             assert_eq!(test.offset(), FloatPoint::default());
-            assert!(test.recorded_updates.borrow().completed_operation_ids.is_empty());
+            assert!(test.recorded_updates().completed_operation_ids.is_empty());
 
             test.context
                 .advance_smooth_scroll_animations(start + Duration::from_milliseconds(100));
             let offset = test.offset();
             assert_eq!(offset.x, 0.0);
             assert!(offset.y > 0.0 && offset.y < 120.0);
-            assert!(test.recorded_updates.borrow().completed_operation_ids.is_empty());
+            assert!(test.recorded_updates().completed_operation_ids.is_empty());
 
             test.context
                 .advance_smooth_scroll_animations(start + Duration::from_milliseconds(200));
@@ -1527,7 +1500,7 @@ mod tests {
             test.context.advance_smooth_scroll_animations(second_step_time);
             assert!(test.offset().y > 0.0 && test.offset().y < 120.0);
             assert_eq!(test.step(second_step_time), operation);
-            assert!(test.recorded_updates.borrow().completed_operation_ids.is_empty());
+            assert!(test.recorded_updates().completed_operation_ids.is_empty());
 
             test.context
                 .advance_smooth_scroll_animations(second_step_time + Duration::from_milliseconds(200));
@@ -1612,7 +1585,7 @@ mod tests {
             assert_eq!(test.step(start), operation);
             test.context.advance_smooth_scroll_animations(second_step_time);
             assert!(test.offset().y > 0.0 && test.offset().y < 240.0);
-            assert!(test.recorded_updates.borrow().completed_operation_ids.is_empty());
+            assert!(test.recorded_updates().completed_operation_ids.is_empty());
 
             let mut test = WheelTest::new(kind);
             let operation = test.step(start);

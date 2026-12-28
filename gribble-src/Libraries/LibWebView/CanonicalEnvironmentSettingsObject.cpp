@@ -167,15 +167,23 @@ Web::HTML::SerializedEnvironmentSettingsObject CanonicalWindowEnvironmentSetting
     if (auto const* hosted_window = hosted_settings.global.get_pointer<Web::HTML::HostedEnvironmentSettings::Window>(); hosted_window && hosted_window->document_url.origin().is_same_origin(document.origin()))
         url = hosted_window->document_url;
 
+    auto fallback_base_url = url;
+    if (auto const* navigable = m_window.navigable(); navigable && &navigable->active_document() == &document)
+        fallback_base_url = navigable->fallback_base_url_of_active_document(url);
+
     auto policy_container = hosted_settings.policy_container;
     policy_container.embedder_policy = document.embedder_policy();
 
     Web::HTML::SerializedWindow window {
         .associated_document = {
             .url = move(url),
+            .fallback_base_url = move(fallback_base_url),
             .site_for_cookies = site_for_cookies(),
             .relevant_settings_object_is_secure_context = is_secure_context(),
             .relevant_settings_object_policy_container = policy_container,
+            .ch_ua_high_entropy_values_allowed = hosted_settings.global.get_pointer<Web::HTML::HostedEnvironmentSettings::Window>()
+                && hosted_settings.ch_ua_high_entropy_values_allowed
+                && document.is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature::ChUaHighEntropyValues),
         },
         .navigable_is_top_level = document.is_top_level(),
     };
@@ -232,6 +240,8 @@ Web::HTML::SerializedEnvironmentSettingsObject CanonicalWorkerEnvironmentSetting
         .site_for_cookies = m_site_for_cookies,
         .relevant_settings_object_is_secure_context = m_is_secure_context,
         .relevant_settings_object_policy_container = hosted_settings.policy_container,
+        .ch_ua_high_entropy_values_allowed = hosted_settings.global.get_pointer<Web::HTML::HostedEnvironmentSettings::Worker>()
+            && hosted_settings.ch_ua_high_entropy_values_allowed,
         .is_supported_animation_frame_provider = worker.is_supported_animation_frame_provider,
     };
 

@@ -534,7 +534,7 @@ private:
         return MUST(ByteBuffer::copy(ReadonlyBytes { encoded, sizeof(encoded) }));
     }
 
-    ByteString run_download(TestHttpServer& server, StringView destination_directory, StringView file_name, Function<void(u64, DownloadWatcher&)> during_download = {}, Optional<WebView::DownloadRequestContext> request_context = {}, WebView::IsPrivate is_private = WebView::IsPrivate::No)
+    ByteString run_download(TestHttpServer& server, StringView destination_directory, StringView file_name, Function<void(u64, DownloadWatcher&)> during_download = {}, Optional<WebView::ManagedDownloadRequestContext> request_context = {}, WebView::IsPrivate is_private = WebView::IsPrivate::No)
     {
         auto& downloader = WebView::Application::the().file_downloader();
 
@@ -687,7 +687,7 @@ void retry_download(u64 id)
         auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/context", server.port()));
         VERIFY(url.has_value());
 
-        WebView::DownloadRequestContext context {
+        WebView::ManagedDownloadRequestContext context {
             .headers = {
                 { "User-Agent"sv, ""sv },
                 { "Accept"sv, "application/x-ladybird-download-test"sv },
@@ -712,7 +712,7 @@ void retry_download(u64 id)
         VERIFY(request_has_header(observed[0], "Sec-Fetch-Site"sv, "same-origin"sv));
     }
 
-    static WebView::DownloadRequestContext test_download_context();
+    static WebView::ManagedDownloadRequestContext test_download_context();
 
     void expect_download_referrer_uses_strict_origin_when_cross_origin(StringView destination_directory)
     {
@@ -746,7 +746,7 @@ void retry_download(u64 id)
         }
     }
 
-    static WebView::DownloadRequestContext test_download_context()
+    static WebView::ManagedDownloadRequestContext test_download_context()
     {
         return {
             .headers = {
@@ -1015,9 +1015,9 @@ void retry_download(u64 id)
         auto instance = MUST(WebView::RequestServerManager::the().browser_instance(WebView::Application::default_session()));
         auto ordinary_connection = MUST(WebView::RequestServerManager::the().connect_new_client(
             *instance, WebView::Application::default_session(), RequestServer::SiteBinding::Bound));
-        auto ordinary = make_ref_counted<Requests::RequestClient>(MUST(ordinary_connection.handle.create_transport()), ordinary_connection.client_id);
+        auto ordinary = MUST(ordinary_connection.end.connect<Requests::RequestClient>(ordinary_connection.client_id));
         auto site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-            ordinary_connection.client_id, *site, Optional<Utf16String> { *site }, true, true);
+            ordinary_connection.client_id, RequestServer::SiteGrant { .top_level_site = *site, .frame_site = *site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true });
         VERIFY(site_binding);
         auto& issuer = instance->ui_client();
         auto owner = MUST(WebView::BrowserOwnedNavigation::create(
@@ -1242,7 +1242,7 @@ void retry_download(u64 id)
             auto site = URL::Site::serialize_for_partitioning(url->origin());
             VERIFY(site.has_value());
             auto site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-                permitted.client_id, *site, Optional<Utf16String> { *site }, true, true);
+                permitted.client_id, RequestServer::SiteGrant { .top_level_site = *site, .frame_site = *site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true });
             VERIFY(site_binding);
             HTTP::NetworkIsolationKey key {
                 .top_level_site = *site,
@@ -1326,7 +1326,7 @@ void retry_download(u64 id)
         auto canceled_site = URL::Site::serialize_for_partitioning(canceled_url->origin());
         VERIFY(canceled_site.has_value());
         auto canceled_site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-            permitted.client_id, *canceled_site, Optional<Utf16String> { *canceled_site }, true, true);
+            permitted.client_id, RequestServer::SiteGrant { .top_level_site = *canceled_site, .frame_site = *canceled_site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true });
         VERIFY(canceled_site_binding);
         HTTP::NetworkIsolationKey canceled_key {
             .top_level_site = *canceled_site,
@@ -1454,7 +1454,7 @@ void retry_download(u64 id)
         auto permitted_consumer = MUST(WebView::RequestServerManager::the().connect_new_client(
             *instance, session, RequestServer::SiteBinding::Bound));
         auto site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-            permitted_consumer.client_id, *site, Optional<Utf16String> { *site }, true, true);
+            permitted_consumer.client_id, RequestServer::SiteGrant { .top_level_site = *site, .frame_site = *site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true });
         VERIFY(site_binding);
         auto& issuer = instance->ui_client();
         prime_test_disk_cache(issuer, server, *url, key, response_body.bytes());
@@ -2188,7 +2188,7 @@ TEST_CASE(file_downloader)
 
     {
         TestHttpServer server { body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::None, {}, {}, {}, 500 };
-        WebView::DownloadRequestContext request_context {
+        WebView::ManagedDownloadRequestContext request_context {
             .headers = { HTTP::Header::isomorphic_encode("User-Agent"sv, "Download Center retry test"sv) },
             .include_credentials = HTTP::Cookie::IncludeCredentials::No,
             .maximum_retries = 0,
@@ -2207,7 +2207,7 @@ TEST_CASE(file_downloader)
 
     {
         TestHttpServer server { body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::None, {}, {}, {}, 500 };
-        WebView::DownloadRequestContext request_context {
+        WebView::ManagedDownloadRequestContext request_context {
             .headers = { HTTP::Header::isomorphic_encode("User-Agent"sv, "Download Center retry test"sv) },
             .include_credentials = HTTP::Cookie::IncludeCredentials::No,
             .maximum_retries = 1,
@@ -2226,7 +2226,7 @@ TEST_CASE(file_downloader)
 
     {
         TestHttpServer server { body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::DropFirstFullResponse };
-        WebView::DownloadRequestContext request_context {
+        WebView::ManagedDownloadRequestContext request_context {
             .headers = { HTTP::Header::isomorphic_encode("User-Agent"sv, "Download Center partial retry test"sv) },
             .include_credentials = HTTP::Cookie::IncludeCredentials::No,
             .maximum_retries = 1,

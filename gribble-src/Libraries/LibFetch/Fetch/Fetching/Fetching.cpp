@@ -1026,7 +1026,11 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
             response->set_status_message("OK"sv);
 
             // 3. Set response’s body to bodyWithType’s body.
-            response->set_body(Infrastructure::byte_sequence_as_response_body(blob_bytes));
+            // AD-HOC: The body stays null for a caller that takes it from the blob URL entry.
+            if (fetch_params.caller_takes_body_from_blob_url_entry())
+                response->set_body_sizes(0, full_length);
+            else
+                response->set_body(Infrastructure::byte_sequence_as_response_body(blob_bytes));
 
             // 4. Set response’s header list to « (`Content-Length`, serializedFullLength), (`Content-Type`, type) ».
             auto content_length_header = HTTP::Header::isomorphic_encode("Content-Length"sv, serialized_full_length);
@@ -1153,11 +1157,11 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
             return error;
 
         auto origin_is_allowed = [&] {
-            // Only a client that itself came from a file:// URL may reach the local file system. Traversing back to a
-            // file:// entry fetches it with the client of the document it replaces, though, and the UI process reads
-            // the file of an entry that held local file content.
+            // Only a client that itself came from a file:// URL may reach the local file system. Traversing to a file://
+            // entry or reloading it fetches it with the client of the document it replaces, though, which can be an
+            // error page or the PDF viewer. The Hub process decides whether the entry may read the file.
             if (request->current_url().scheme() == "file"sv)
-                return origin->is_file_origin() || (request->mode() == Infrastructure::Request::Mode::Navigate && request->history_navigation());
+                return origin->is_file_origin() || (request->mode() == Infrastructure::Request::Mode::Navigate && (request->history_navigation() || request->reload_navigation()));
 
             return can_load_bundled_resources(request);
         };
@@ -1411,7 +1415,7 @@ static bool is_safe_content_blocker_redirect_mime(Web::Fetch::Infrastructure::Da
             "audio/mp3"sv, "audio/mpeg"sv, "video/mp4"sv,
             "text/plain"sv, "text/css"sv))
         return true;
-    return essence.is_one_of("application/javascript"sv, "text/javascript"sv) && data_url.body.is_empty();
+    return essence.is_one_of("application/javascript"sv, "text/javascript"sv, "text/html"sv) && data_url.body.is_empty();
 }
 
 static Optional<URL::URL> validated_content_blocker_rewrite(URL::URL const& original_url, StringView rewritten_url)
@@ -1873,8 +1877,7 @@ RedirectHopPreparation prepare_redirect_hop(Infrastructure::FetchParams const& f
 
     // 18. Append locationURL to request’s URL list.
     request->url_list().append(location_url);
-    auto const& transport = internal_response->network_transport();
-    request->set_redirected_by_extension(transport.has_value() && transport->handle->request()->redirected_by_extension());
+    request->set_redirected_by_extension(internal_response->redirected_by_extension());
 
     // 19. Invoke set request’s referrer policy on redirect on request and internalResponse.
     ReferrerPolicy::set_request_referrer_policy_on_redirect(request, internal_response);
@@ -2828,7 +2831,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     }
     // NB: The document of a navigation is the one that started it, not the one that it navigates to.
     if (auto const& client = request->client_snapshot()) {
-        load_request.set_web_request_document_url(client->content_blocker_source_url);
+        load_request.set_web_request_document_url(client->web_request_document_url);
         load_request.set_requesting_document_url(client->requesting_document_url);
     }
     load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
@@ -3385,7 +3388,11 @@ void set_sec_fetch_mode_header(Infrastructure::Request& request)
     // FIXME: This is handled below, as Serenity doesn't have APIs for RFC 8941.
 
     // 3. Set header’s value to r’s mode.
-    auto value = Infrastructure::request_mode_to_string(request.mode());
+    // INTEROP: Chrome and Firefox send "navigate" for a hyperlink's download, and servers reject "no-cors" ones as
+    //          hotlinking. See https://github.com/whatwg/html/issues/5548.
+    auto value = request.initiator() == Infrastructure::Request::Initiator::Download
+        ? Infrastructure::request_mode_to_string(Infrastructure::Request::Mode::Navigate)
+        : Infrastructure::request_mode_to_string(request.mode());
 
     // 4. Set a structured field value `Sec-Fetch-Mode`/header in r’s header list.
     request.header_list()->append({ "Sec-Fetch-Mode"sv, value });

@@ -11,6 +11,7 @@
 //! css::image_resources, list by list in the order of [`StyleImageList`], with an entry for each item of a list whether
 //! or not it names an image resource.
 
+use crate::dom::entry_node::EntryHost;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -32,7 +33,6 @@ use crate::html::image_provider::{
 use crate::layout::replaced_sizing::{SizeWithAspectRatio, run_default_sizing_algorithm};
 use crate::layout::tree_update_marks::{FfiBoxMarks, render_state_mark_row_box};
 use crate::painting::host::{FfiLayerImageList, FfiNaturalSize};
-use crate::painting::image_content::ImageContent;
 use crate::painting::layer_image_paint_facts::{LayerImagePaintFacts, LayerImagePaintFactsEntry};
 use crate::painting::paint_changes::set_layer_image_paint_facts;
 use crate::painting::style_queries::{comma_items, handle_value, is_abstract_image};
@@ -117,8 +117,7 @@ impl StyleImage {
                 StyleImageKind::ImageSet(Some((index, _, _))) => Some(index),
                 _ => None,
             },
-            // SAFETY: The frame of the content, if any, is live for the call.
-            content: unsafe { ImageContent::from_ffi(&content) },
+            content,
             // SAFETY: The image data is live, and the images are only used on the main thread.
             single_pixel_color: image_data
                 .and_then(|image_data| unsafe { single_pixel_color_of_image_data(image_data) }),
@@ -347,7 +346,7 @@ unsafe extern "C" fn style_image_did_update(
 /// CSS image resources of the document, and `style` null or the live style of the box.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layout_attach_style_images(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     slot: NodeSlotId,
     style: Option<&StyleRecordGroups>,
     document: &NodeCell,
@@ -355,6 +354,7 @@ pub unsafe extern "C" fn layout_attach_style_images(
     device_pixels_per_css_pixel: f64,
     background_image_element: Option<&NodeCell>,
 ) {
+    let (mut main_thread, host) = host.enter();
     let host_tables = host.host_tables();
     let Some(style) = style.map(ComputedValuesView::of_record_groups) else {
         host_tables.drop_style_images(slot);
@@ -440,8 +440,6 @@ pub unsafe extern "C" fn layout_attach_style_images(
             0
         };
         let mut image_data: SmallVec<[_; INLINE_IMAGES]> = smallvec![core::ptr::null_mut(); urls.len()];
-        // SAFETY: Guaranteed by the caller.
-        let mut main_thread = unsafe { main_thread(host) };
         let owner = NonNull::from(&*style_images).cast();
         // SAFETY: Guaranteed by the caller. The images drop the client set before they go, and the host tables keep them
         //         where they are.

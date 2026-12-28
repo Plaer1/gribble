@@ -7,13 +7,12 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/FileAPI/File.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/FormControlInfrastructure.h>
 #include <LibWeb/HTML/FormDataEvent.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/XHR/FormData.h>
 
 namespace Web::HTML {
@@ -32,31 +31,8 @@ void fire_formdata_event(HTMLFormElement& form, XHR::FormData& form_data)
 {
     // 7. Fire an event named formdata at form using FormDataEvent, with the formData attribute initialized to form data
     //    and the bubbles attribute initialized to true.
-    auto form_data_event = create_form_data_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(form)), HTML::EventNames::formdata, { .bubbles = true }, form_data);
+    auto form_data_event = create_form_data_event(HTML::EventNames::formdata, { .bubbles = true }, form_data);
     form.dispatch_event(form_data_event);
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-submit
-DOM::RustFFI::ChosenNavigable choose_a_navigable_for_form(HTMLFormElement& form, DOM::Document& form_document, size_t form_target, void const* rust_url)
-{
-    URL::URL parsed_action;
-    URL::URL::set_from_rust_callback(&parsed_action, static_cast<URL::FFI::RustUrl const*>(rust_url));
-    Optional<Utf16String> form_target_string;
-    if (form_target)
-        form_target_string = Utf16String::from_raw(form_target);
-
-    // 20. Let target be the result of getting an element's target given submitter's form owner and formTarget.
-    auto target = form.get_an_elements_target(move(form_target_string));
-
-    // 21. Let noopener be the result of getting an element's noopener with form, parsed action, and target.
-    auto no_opener = form.get_an_elements_noopener(parsed_action, target);
-
-    // 22. Let targetNavigable be the first return value of applying the rules for choosing a navigable given target,
-    //     form's node navigable, and noopener.
-    auto target_navigable = form_document.navigable()->choose_a_navigable(target, no_opener).navigable;
-    if (!target_navigable)
-        return { .navigable = nullptr, .active_document_is_form_document = false };
-    return { .navigable = target_navigable.ptr(), .active_document_is_form_document = target_navigable->active_document_is(form_document) };
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#plan-to-navigate
@@ -65,7 +41,7 @@ u64 plan_form_navigation(HTMLFormElement& form, DOM::RustFFI::FormNavigation con
 {
     URL::URL url;
     URL::URL::set_from_rust_callback(&url, static_cast<URL::FFI::RustUrl const*>(navigation.url));
-    GC::Ref target_navigable = *static_cast<Navigable*>(navigation.target_navigable);
+    auto target_navigable = navigation.target_navigable;
     GC::Ref submitter = submitter_element;
     auto history_handling = navigation.replace ? NavigationHistoryBehavior::Replace : NavigationHistoryBehavior::Auto;
     auto referrer_policy = navigation.no_referrer ? ReferrerPolicy::ReferrerPolicy::NoReferrer : ReferrerPolicy::ReferrerPolicy::EmptyString;
@@ -115,16 +91,10 @@ GC::RootVector<GC::Ref<DOM::Element>> form_submittable_elements(HTMLFormElement 
     GC::RootVector<GC::Ref<DOM::Element>> submittable_elements;
     for (auto const& node : form_associated_elements_in_tree_order(form)) {
         auto& element = as<HTMLElement>(*node);
-        if (element.is_submittable())
+        if (is_submittable(element))
             submittable_elements.append(element);
     }
     return submittable_elements;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected
-void option_set_selected(HTMLOptionElement& option, bool selected)
-{
-    DOM::RustFFI::rust_html_option_set_selected(&option, selected);
 }
 
 void web_html_form_element_submittable_elements(HTMLFormElement& form, void* elements, void (*on_element)(void*, DOM::Element*))

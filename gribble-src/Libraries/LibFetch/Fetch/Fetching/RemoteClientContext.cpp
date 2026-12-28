@@ -68,7 +68,8 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
         // A client another process hosts makes no subresource requests here, which alone read this.
         .active_service_worker = {},
         .referrer_source = referrer_source_of_client(settings),
-        .content_blocker_source_url = window ? window->associated_document.url : settings.api_base_url,
+        .content_blocker_source_url = window ? window->associated_document.fallback_base_url : settings.api_base_url,
+        .web_request_document_url = window ? window->associated_document.url : settings.api_base_url,
         .requesting_document_url = window ? Optional<URL::URL> { window->associated_document.url } : Optional<URL::URL> {},
         .keepalive_quota_accountant = Infrastructure::KeepaliveQuotaAccountant::create(),
     });

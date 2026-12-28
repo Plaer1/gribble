@@ -544,8 +544,7 @@ pub unsafe extern "C" fn rust_dom_html_fragment_serialization(
 ) -> usize {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let node = NodeRef::from_cell(node, &main_thread);
     // SAFETY: Guaranteed by the caller.
     let shadow_roots = unsafe { ak::slice_from_raw_parts(shadow_roots, shadow_root_count) };
     let mut markup = Vec::new();

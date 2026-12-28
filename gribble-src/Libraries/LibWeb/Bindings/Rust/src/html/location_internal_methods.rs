@@ -24,7 +24,6 @@ use crate::html::cross_origin::{
 };
 use crate::html::location::Location;
 
-/// The hooks of the host class of the wrappers of Location objects, which the generated bindings name.
 #[allow(non_upper_case_globals, reason = "the hooks keep the name that C++ gave them")]
 pub(crate) static web_html_location_wrapper_hooks: JSHostObjectHooks = JSHostObjectHooks {
     get_prototype_of: Some(get_prototype_of),
@@ -42,6 +41,7 @@ pub(crate) static web_html_location_wrapper_hooks: JSHostObjectHooks = JSHostObj
     error_data: None,
     get_indexed_value: None,
     has_own_index: None,
+    index_of_object: None,
     preserve_identity: Some(web_bindings_preserve_identity_of_platform_object),
 };
 

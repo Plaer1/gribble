@@ -8,7 +8,7 @@
 
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
-#include <AK/Badge.h>
+#include <AK/ByteBuffer.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Mutex.h>
@@ -101,8 +101,7 @@ struct VideoFrameSink final : public RefCounted<VideoFrameSink> {
     Function<void()> on_output_change;
 };
 
-// What a track that MediaDevices made captures from. What follows from the kind, such as the permission it needs, is
-// stated in MediaDevices.cpp, by properties_of().
+// What a track that MediaDevices made captures from. Bindings/Rust/src/media_capture/media_devices.rs shares the values.
 enum class CaptureDeviceKind : u8 {
     Microphone,
     Camera,
@@ -134,7 +133,7 @@ public:
 
     // Ties a device-backed track to the MediaDevices that made it, which ends the track, and any clone of it, with the
     // permission. A display that the user selected has no device id.
-    void set_media_devices(Badge<MediaDevices>, MediaDevices&, CaptureDeviceKind, Optional<Utf16String> platform_device_id);
+    void set_media_devices(MediaDevices&, CaptureDeviceKind, Optional<Utf16String> platform_device_id);
     Optional<CaptureDeviceKind> capture_device_kind() const { return m_capture_device_kind; }
     Optional<Utf16String> const& device_id() const { return m_platform_device_id; }
 
@@ -183,6 +182,8 @@ private:
     void deliver_encoded_video_picture(EncodedVideoFrame const&);
     // Each sink takes frames from a key frame on. Returns whether a sink is waiting for one.
     bool give_video_frame_to_sinks(EncodedVideoFrame const&, bool is_rendering, Optional<Media::CodecID> codec_of_sinks);
+    void keep_video_frame_for_new_sinks(EncodedVideoFrame const&, bool is_rendering);
+    void forget_kept_video_frames();
     void stop_unwanted_video_encoders();
     void remove_detached_video_sinks();
 
@@ -200,6 +201,13 @@ private:
 
     RefPtr<VideoPictureSource> m_video_picture_source;
     RefPtr<EncodedVideoSource> m_encoded_video_source;
+    struct KeptVideoFrame {
+        Media::CodecID codec_id;
+        MonotonicTime captured_at;
+        ByteBuffer data;
+    };
+    Vector<KeptVideoFrame> m_video_frames_since_key_frame;
+    size_t m_video_byte_count_since_key_frame { 0 };
     // One for each codec that the track's sinks take its pictures in.
     HashMap<Media::CodecID, NonnullRefPtr<VideoTrackEncoder>> m_video_encoders;
 

@@ -16,7 +16,6 @@
 #include <AK/Weakable.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Timer.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibRequests/CacheSizes.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
@@ -25,6 +24,12 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
 #include <RequestServer/SiteBinding.h>
+
+namespace RequestServer {
+
+struct SiteGrant;
+
+}
 
 namespace WebView {
 
@@ -69,6 +74,7 @@ public:
     HashTable<int> const& client_ids() const { return m_client_ids; }
     bool is_retired() const { return m_retired; }
     bool has_client(int client_id) const { return m_client_ids.contains(client_id); }
+    bool has_client_or_ui_client(int client_id) const;
 
     // Whether the client is one this RequestServer handed out for a navigation that the UI process fetches.
     bool has_navigation_client(int client_id) const { return m_navigation_clients.contains(client_id); }
@@ -130,7 +136,7 @@ public:
     RefPtr<RequestServerInstance> instance_for_client(int client_id);
     void for_each_instance(Function<IterationDecision(RequestServerInstance&)> const&);
 
-    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<Utf16String> const& top_level_site = {});
+    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<Utf16String> const& top_level_site = {}, Vector<RequestServer::SiteGrant> const& sites = {}, bool is_browser = false);
 
     // Connects a client for the requests of a navigation the UI process fetches, bound to the given sites, or to none on
     // the session's RequestServer with no site.

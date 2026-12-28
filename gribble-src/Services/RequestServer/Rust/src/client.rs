@@ -179,7 +179,6 @@ pub struct Client {
     /// Background revalidations of stored responses, which the client does not know about.
     pub revalidation_requests: RefCell<HashMap<u64, RequestRef>>,
     next_revalidation_request_id: Cell<u64>,
-    pub pending_prompts_for_credentials: RefCell<HashSet<u64>>,
     /// Counts the requests that the client starts in one go, for the wire-activity logging.
     pub request_bursts: BurstCounter,
 
@@ -258,7 +257,6 @@ impl Client {
             requests: RefCell::default(),
             revalidation_requests: RefCell::default(),
             next_revalidation_request_id: Cell::new(0),
-            pending_prompts_for_credentials: RefCell::default(),
             request_bursts: BurstCounter::default(),
             websockets: RefCell::default(),
             pending_websockets: RefCell::default(),
@@ -841,6 +839,9 @@ impl Client {
         easy.set_list(CURLOPT_RESOLVE, resolve_list);
         // SAFETY: The callback takes the body, which the fetch keeps where it is for as long as it has the handle.
         unsafe { easy.set_body_callback(on_aia_body_received, (&raw const *body).cast()) };
+        if let Some(certificate_path) = &server.options.certificate_path {
+            tls::trust_root_certificates_in(&easy, certificate_path);
+        }
         let result = tls::configure_tls_handshake(&easy);
         if result != CURLE_OK {
             ak::warnln!("RequestServer: AIA fetch failed to configure its TLS handshake: {result}");

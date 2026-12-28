@@ -16,18 +16,16 @@ use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell,
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::interface::report_an_exception;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::wrapper::main_world_wrapper;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::callback_map::CallbackMap;
+use crate::html::dedicated_worker_global_scope::DedicatedWorkerGlobalScope;
 
 unsafe extern "C" {
     fn web_html_run_animation_frame_steps(steps: *mut c_void, now: f64);
     fn web_html_window_did_request_animation_frame(window: *mut c_void, callback_count: usize);
     fn web_html_window_did_cancel_animation_frame(window: *mut c_void, callback_count: usize);
-    fn web_html_dedicated_worker_global_scope_is_supported(global_scope: *mut c_void) -> bool;
-    fn web_html_dedicated_worker_global_scope_will_request_animation_frame(global_scope: *mut c_void) -> bool;
 }
 
 /// A callback that runs when the animation frame callbacks run.
@@ -46,10 +44,8 @@ pub(crate) struct AnimationFrameCallbacks {
     animation_frame_callback_identifier: Cell<u32>,
     /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#list-of-animation-frame-callbacks
     callbacks: GcRefCell<CallbackMap<AnimationFrameCallback>>,
-    executing_callbacks: GcRefCell<CallbackMap<AnimationFrameCallback>>,
-    /// AD-HOC: Steps of WebDriver that run after the animation frame callbacks, in the same rendering update.
-    after_callbacks: GcRefCell<CallbackMap<AnimationFrameCallback>>,
-    executing_after_callbacks: GcRefCell<CallbackMap<AnimationFrameCallback>>,
+    after_callbacks: GcRefCell<CallbackMap<CppCell>>,
+    executing_after_callbacks: GcRefCell<CallbackMap<CppCell>>,
 }
 
 static ANIMATION_FRAME_CALLBACKS_CLASS: EmbedderClass<AnimationFrameCallbacks> =
@@ -62,49 +58,44 @@ impl EmbedderValue for AnimationFrameCallbacks {
 pub(crate) type AnimationFrameCallbacksRef = Gc<EmbedderCell<AnimationFrameCallbacks>>;
 
 impl AnimationFrameCallbacks {
-    fn callback_count(&self) -> usize {
+    pub(super) fn callback_count(&self) -> usize {
         self.callbacks.borrow().len() + self.after_callbacks.borrow().len()
     }
 
-    fn add(&self, vm: &Vm, callback: AnimationFrameCallback, after_callbacks: bool) -> u32 {
+    fn next_handle(&self) -> u32 {
         let handle = self.animation_frame_callback_identifier.get().wrapping_add(1);
         self.animation_frame_callback_identifier.set(handle);
-        let map = if after_callbacks {
-            &self.after_callbacks
-        } else {
-            &self.callbacks
-        };
-        map.borrow_mut(vm).push(handle, callback);
         handle
     }
 
     fn remove(&self, vm: &Vm, handle: u32) {
-        for map in [
-            &self.callbacks,
-            &self.executing_callbacks,
-            &self.after_callbacks,
-            &self.executing_after_callbacks,
-        ] {
-            if map.borrow_mut(vm).take(handle).is_some() {
-                return;
-            }
+        if self.callbacks.borrow_mut(vm).take(handle).is_some() {
+            return;
+        }
+        if self.after_callbacks.borrow_mut(vm).take(handle).is_none() {
+            self.executing_after_callbacks.borrow_mut(vm).take(handle);
         }
     }
 
-    /// Runs the callbacks of the map that are executing, one at a time, as a callback may cancel one that comes after it.
-    fn run_executing(vm: &Vm, map: &GcRefCell<CallbackMap<AnimationFrameCallback>>, now: f64) {
-        loop {
-            let Some(callback) = map.borrow_mut(vm).take_first() else {
-                return;
+    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+    pub(super) fn run_the_animation_frame_callbacks(&self, vm: &Vm, now: f64) {
+        // 1. Let callbacks be target's map of animation frame callbacks.
+        let callbacks = &self.callbacks;
+
+        // 2. Let callbackHandles be the result of getting the keys of callbacks.
+        let callback_handles = callbacks.borrow().keys();
+
+        // 3. For each handle in callbackHandles, if handle exists in callbacks:
+        for handle in callback_handles {
+            // 1. Let callback be callbacks[handle].
+            // 2. Remove callbacks[handle].
+            let Some(callback) = callbacks.borrow_mut(vm).take(handle) else {
+                continue;
             };
+
+            // 3. Invoke callback with « now » and "report".
             match callback {
-                AnimationFrameCallback::Script(callback) => {
-                    // Invoke callback with « now » and "report".
-                    // NB: What the callback throws is reported to the console of the realm of the callback function.
-                    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (now,)) {
-                        report_an_exception(callback.callback_realm(), error.value());
-                    }
-                }
+                AnimationFrameCallback::Script(callback) => callback.invoke_and_report(vm, (), (now,)),
                 // SAFETY: The callback keeps the steps alive for the call.
                 AnimationFrameCallback::Steps(steps) => unsafe {
                     web_html_run_animation_frame_steps(steps.as_ptr(), now);
@@ -131,7 +122,9 @@ unsafe fn relevant_realm(global_scope: NonNull<c_void>) -> Option<Gc<Realm>> {
 /// # Safety
 ///
 /// `global_scope` must be the start of the cell of a Window or a DedicatedWorkerGlobalScope that is not swept yet.
-unsafe fn animation_frame_callbacks_if_any(global_scope: NonNull<c_void>) -> Option<AnimationFrameCallbacksRef> {
+pub(super) unsafe fn animation_frame_callbacks_if_any(
+    global_scope: NonNull<c_void>,
+) -> Option<AnimationFrameCallbacksRef> {
     // SAFETY: Guaranteed by the caller.
     unsafe { relevant_realm(global_scope) }?
         .embedder_data::<RealmData>()?
@@ -174,7 +167,11 @@ unsafe fn request_window_animation_frame(vm: &Vm, window: NonNull<c_void>, callb
     //        animation frame callbacks'.
     // SAFETY: Guaranteed by the caller.
     let animation_frame_callbacks = unsafe { animation_frame_callbacks_of(vm, window) };
-    let handle = animation_frame_callbacks.add(vm, callback, false);
+    let handle = animation_frame_callbacks.next_handle();
+    animation_frame_callbacks
+        .callbacks
+        .borrow_mut(vm)
+        .push(handle, callback);
     // SAFETY: Guaranteed by the caller.
     unsafe { web_html_window_did_request_animation_frame(window.as_ptr(), animation_frame_callbacks.callback_count()) };
     handle
@@ -224,12 +221,14 @@ pub(crate) unsafe fn request_animation_frame(
     //        animation frame callbacks'.
 
     // 1. If this is not supported, then throw a "NotSupportedError" DOMException.
-    // NB: A supported DedicatedWorkerGlobalScope schedules its rendering update as well, which runs the callback added
-    //     below as it comes later.
     // SAFETY: Guaranteed by the caller.
-    if !unsafe { web_html_dedicated_worker_global_scope_will_request_animation_frame(global_scope.as_ptr()) } {
+    let dedicated_worker_global_scope = unsafe { DedicatedWorkerGlobalScope::of(global_scope.as_ptr()) };
+    if !dedicated_worker_global_scope.is_supported() {
         return Err(not_supported_error("requestAnimationFrame"));
     }
+
+    // NB: The rendering update comes later, and runs the callback that is added below.
+    DedicatedWorkerGlobalScope::schedule_rendering_update(dedicated_worker_global_scope);
 
     // 2. Let target be this's target object.
     // NB: For a DedicatedWorkerGlobalScope, the target object is the DedicatedWorkerGlobalScope itself.
@@ -239,7 +238,11 @@ pub(crate) unsafe fn request_animation_frame(
     // 5. Set callbacks[handle] to callback.
     // SAFETY: Guaranteed by the caller.
     let animation_frame_callbacks = unsafe { animation_frame_callbacks_of(vm, global_scope) };
-    let handle = animation_frame_callbacks.add(vm, AnimationFrameCallback::Script(callback), false);
+    let handle = animation_frame_callbacks.next_handle();
+    animation_frame_callbacks
+        .callbacks
+        .borrow_mut(vm)
+        .push(handle, AnimationFrameCallback::Script(callback));
 
     // 6. Return handle.
     Ok(handle)
@@ -265,7 +268,7 @@ pub(crate) unsafe fn cancel_animation_frame(
 
     // 1. If this is not supported, then throw a "NotSupportedError" DOMException.
     // SAFETY: Guaranteed by the caller.
-    if !unsafe { web_html_dedicated_worker_global_scope_is_supported(global_scope.as_ptr()) } {
+    if !unsafe { DedicatedWorkerGlobalScope::of(global_scope.as_ptr()) }.is_supported() {
         return Err(not_supported_error("cancelAnimationFrame"));
     }
 
@@ -288,35 +291,29 @@ pub extern "C" fn web_html_global_scope_has_animation_frame_callbacks(
         .is_some_and(|animation_frame_callbacks| animation_frame_callbacks.callback_count() != 0)
 }
 
-/// Runs the animation frame callbacks of the Window or the DedicatedWorkerGlobalScope with the timestamp, and then the
-/// steps of WebDriver that run after them. Returns the number of callbacks and steps that are left once the callbacks
-/// ran, which were added while they ran.
-///
-/// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_global_scope_run_the_animation_frame_callbacks(
     global_scope: &LentCppCell<cpp_class::EventTarget>,
     now: f64,
 ) -> usize {
     let vm = global_scope.vm();
-    // SAFETY: C++ lends a live Window or DedicatedWorkerGlobalScope.
-    let Some(animation_frame_callbacks) =
-        (unsafe { animation_frame_callbacks_if_any(NonNull::from(global_scope).cast()) })
-    else {
+    // SAFETY: C++ lends a live Window.
+    let Some(target) = (unsafe { animation_frame_callbacks_if_any(NonNull::from(global_scope).cast()) }) else {
         return 0;
     };
 
-    // FIXME: Bring this closer to the spec.
-    *animation_frame_callbacks.executing_callbacks.borrow_mut(vm) =
-        core::mem::take(&mut *animation_frame_callbacks.callbacks.borrow_mut(vm));
-    // NB: Work added while callbacks run waits for the next invocation of the algorithm.
-    *animation_frame_callbacks.executing_after_callbacks.borrow_mut(vm) =
-        core::mem::take(&mut *animation_frame_callbacks.after_callbacks.borrow_mut(vm));
+    // NB: WebDriver steps registered during this frame wait for the next rendering update.
+    *target.executing_after_callbacks.borrow_mut(vm) = core::mem::take(&mut *target.after_callbacks.borrow_mut(vm));
+    target.run_the_animation_frame_callbacks(vm, now);
+    let callback_count = target.callback_count();
 
-    AnimationFrameCallbacks::run_executing(vm, &animation_frame_callbacks.executing_callbacks, now);
-    let callback_count = animation_frame_callbacks.callback_count();
-    AnimationFrameCallbacks::run_executing(vm, &animation_frame_callbacks.executing_after_callbacks, now);
-    callback_count
+    loop {
+        let Some(steps) = target.executing_after_callbacks.borrow_mut(vm).take_first() else {
+            return callback_count;
+        };
+        // SAFETY: The callback keeps the steps alive for the call.
+        unsafe { web_html_run_animation_frame_steps(steps.as_ptr(), now) };
+    }
 }
 
 /// Requests an animation frame of the Window, as requestAnimationFrame() does, for steps of LibWeb's C++ code, and
@@ -355,11 +352,20 @@ pub extern "C" fn web_html_window_add_animation_frame_steps(
     let vm = window.vm();
     // SAFETY: C++ lends a live Window.
     let animation_frame_callbacks = unsafe { animation_frame_callbacks_of(vm, NonNull::from(window).cast()) };
-    animation_frame_callbacks.add(
-        vm,
-        AnimationFrameCallback::Steps(CppCell::from_lent(steps)),
-        after_callbacks,
-    )
+    let handle = animation_frame_callbacks.next_handle();
+    let steps = CppCell::from_lent(steps);
+    if after_callbacks {
+        animation_frame_callbacks
+            .after_callbacks
+            .borrow_mut(vm)
+            .push(handle, steps);
+    } else {
+        animation_frame_callbacks
+            .callbacks
+            .borrow_mut(vm)
+            .push(handle, AnimationFrameCallback::Steps(steps));
+    }
+    handle
 }
 
 /// Removes the steps of WebDriver with the handle from those the Window runs with its animation frame callbacks.

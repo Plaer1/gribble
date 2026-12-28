@@ -70,6 +70,11 @@ public:
         Optional<u64> private_session_id {};
         URL::URL url;
         LexicalPath destination;
+        String redirected_url {};
+        String mime_type {};
+        Optional<u32> http_error_status {};
+        bool failed_to_save { false };
+        ByteString temporary_directory {};
         DownloadStatus status { DownloadStatus::InProgress };
         u64 downloaded_size { 0 };
         Optional<u64> total_size;
@@ -97,6 +102,12 @@ public:
         Yes,
     };
 
+    enum class HTTPResponsePolicy : u8 {
+        Default,
+        RequireContent,
+        AllowErrors,
+    };
+
     enum class RequestCredentials : u8 {
         Omit,
         SameOrigin,
@@ -107,7 +118,7 @@ public:
         // An empty optional denotes a standalone or ordinary download. An expired session cannot be retried.
         Optional<WeakPtr<BrowsingSession>> private_session {};
         HTTP::Cookie::SameSiteContext same_site_context;
-        Optional<DownloadRequestContext> context {};
+        Optional<ManagedDownloadRequestContext> context {};
         RequestCredentials credentials { RequestCredentials::Include };
         MayReplaceDestination may_replace_destination { MayReplaceDestination::No };
     };
@@ -122,10 +133,11 @@ public:
         RefPtr<BrowsingSession> private_session;
     };
 
+    LexicalPath free_destination(ByteString const&, StringView) const;
     using RedirectPolicy = Function<bool(URL::URL const&)>;
     using DownloadAllocatedCallback = Function<void(u64)>;
     using ResponseMetadataCallback = Function<ErrorOr<Optional<LexicalPath>>(URL::URL const&, HTTP::HeaderList const&)>;
-    u64 download_file(DownloadSource const&, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<DownloadRequestContext> = {}, ResponseMetadataCallback = {});
+    u64 download_file(DownloadSource const&, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<ManagedDownloadRequestContext> = {}, ResponseMetadataCallback = {}, HTTPResponsePolicy = HTTPResponsePolicy::Default, StringView temporary_directory = {});
     using ResponseFinished = Function<void(u64 decoded_body_size, Requests::RequestTimingInfo const*,
         Optional<StringView> error)>;
     // Whether an adopted download may make requests of its own.
@@ -133,9 +145,10 @@ public:
         No,
         Yes,
     };
-    ErrorOr<u64> adopt_browser_owned_download(RequestServerInstance&, u64 original_request_id, LexicalPath, DownloadRequestContext, HTTP::Cookie::SameSiteContext, ReadonlyBytes native_body_prefix = {}, ResponseFinished = {});
-    u64 adopt_download(BrowsingSession&, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, Optional<RequestCredentials> retry_credentials = {}, ResponseFinished = {}, MayReplaceDestination = MayReplaceDestination::No, Optional<DownloadRequestContext> = {});
-    u64 start_download(DownloadSource const&, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No, Optional<RetryRequest> = {}, DownloadAllocatedCallback = {});
+    ErrorOr<u64> adopt_browser_owned_download(RequestServerInstance&, u64 original_request_id, LexicalPath, ManagedDownloadRequestContext, HTTP::Cookie::SameSiteContext, ReadonlyBytes native_body_prefix = {}, ResponseFinished = {});
+    u64 adopt_download(BrowsingSession&, URL::URL const&, LexicalPath, Optional<u64> total_size, DownloadRequestContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, Optional<RequestCredentials> retry_credentials = {}, ResponseFinished = {}, MayReplaceDestination = MayReplaceDestination::No);
+    u64 adopt_download(BrowsingSession&, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, Optional<RequestCredentials> retry_credentials = {}, ResponseFinished = {}, MayReplaceDestination = MayReplaceDestination::No, Optional<ManagedDownloadRequestContext> = {});
+    u64 start_download(DownloadSource const&, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No, Optional<RetryRequest> = {}, DownloadAllocatedCallback = {}, StringView temporary_directory = {});
     // Lists a download that failed before any of it was received.
     u64 add_failed_download(DownloadSource const&, URL::URL const&, LexicalPath, String error);
     // A hyperlink download starts before the response determines its filename and destination.

@@ -8,6 +8,7 @@
 //! which contexts present their new frames, and what their processes hear of them.
 
 use super::CompositorCore;
+use super::screenshots::CaptureId;
 use crate::context_state::ContextState;
 use crate::host::{PresentationId, Timer, WebContentClientId};
 use crate::video_frame_holds::VideoFrameHolds;
@@ -25,8 +26,8 @@ use libmedia_rust::video_presentation::video_presentation_client_connection::{
 };
 use libmedia_rust::video_sink_handle::VideoSinkHandle as MediaVideoSinkHandle;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +68,7 @@ impl VideoSinksOfClient {
     }
 }
 
-type VideoSinkOfClient = (WebContentClientId, VideoSinkHandle);
+pub(super) type VideoSinkOfClient = (WebContentClientId, VideoSinkHandle);
 
 #[derive(Default)]
 pub struct VideoSinks {
@@ -75,7 +76,6 @@ pub struct VideoSinks {
     /// Each edge gets a sender ID that is unique in the process, which tells the surfaces of its frames apart.
     last_sender_id: Arc<AtomicU64>,
     update_of_unpainted_sinks_is_scheduled: Cell<bool>,
-    sinks_caught_up_for_screenshots: RefCell<HashMap<u64, HashSet<VideoSinkOfClient>>>,
 }
 
 impl VideoSinks {
@@ -172,7 +172,7 @@ impl CompositorCore {
         if let Some(reply) = removed_state.and_then(|state| state.up_to_date_reply) {
             reply.send(BringVideoSinkUpToDateResponse {});
         }
-        self.host.video_sinks_may_have_caught_up();
+        self.check_waiting_screenshots_soon();
     }
 
     pub fn forget_video_sinks_of_client(&self, client: WebContentClientId) {
@@ -299,7 +299,7 @@ impl CompositorCore {
 
     fn publish_video_sink_freshness(&self, client: WebContentClientId, handle: VideoSinkHandle) {
         // Whatever changed the sink's frame may also have finished a screenshot's wait for it.
-        self.host.video_sinks_may_have_caught_up();
+        self.check_waiting_screenshots_soon();
 
         let reply = {
             let mut clients = self.video_sinks.clients.borrow_mut();
@@ -363,7 +363,7 @@ impl CompositorCore {
     }
 
     pub(super) fn clear_video_interpolation(&self, presentation_id: PresentationId, now: MonotonicTime) {
-        if self.raster.interpolates_video(presentation_id) {
+        if self.interpolates_video(presentation_id) {
             return;
         }
         for client in self.video_sinks.clients.borrow_mut().values_mut() {
@@ -411,10 +411,7 @@ impl CompositorCore {
                         continue;
                     }
                     is_painted = true;
-                    if self
-                        .root_presentation(id)
-                        .is_some_and(|p| self.raster.interpolates_video(p))
-                    {
+                    if self.root_presentation(id).is_some_and(|p| self.interpolates_video(p)) {
                         state.interpolated_contexts.push(id);
                         refresh_hz = refresh_hz.max(self.display_of(id).1);
                     }
@@ -491,16 +488,13 @@ impl CompositorCore {
 
     /// Has the video sinks that a screenshot of the context draws catch up to their clocks, ticking or not, and answers
     /// whether all of them have. The sinks are those that the context and the contexts nested in it draw now, which can
-    /// change while the screenshot waits. Each is caught up once, as a sink that isn't ticking falls behind its clock
-    /// again as soon as it plays on.
-    pub fn catch_up_video_sinks_for_screenshot(
+    /// change while the screenshot waits.
+    pub(super) fn catch_up_video_sinks_for_screenshot(
         &self,
-        screenshot_id: u64,
+        request_id: CaptureId,
         context_id: CompositorContextId,
         now: MonotonicTime,
     ) -> bool {
-        let _entered = self.enter();
-
         let mut drawn_sinks: HashMap<VideoSinkOfClient, VideoPresentationSink> = HashMap::new();
         for (&id, context) in &self.contexts {
             if id != context_id && !self.is_nested_in(context_id, context) {
@@ -521,29 +515,15 @@ impl CompositorCore {
         }
         for (&(client, handle), sink) in &drawn_sinks {
             // A sink found before its ticking was decided is caught up once it can be.
-            let is_caught_up_now = sink.ticking_is_decided()
-                && self
-                    .video_sinks
-                    .sinks_caught_up_for_screenshots
-                    .borrow_mut()
-                    .entry(screenshot_id)
-                    .or_default()
-                    .insert((client, handle));
+            let is_caught_up_now =
+                sink.ticking_is_decided() && self.sink_is_first_caught_up_for_screenshot(request_id, (client, handle));
             if is_caught_up_now && !sink.frame_is_up_to_date() {
                 for effect in sink.catch_up_to_clock() {
                     self.apply_video_sink_effect(client, handle, effect, now);
                 }
             }
         }
-        self.finish_entry(now);
         // A catch-up that waits for data keeps the last frame shown until the data arrives, so it is not waited for.
         drawn_sinks.values().all(|sink| !sink.is_catching_up())
-    }
-
-    pub fn forget_video_sinks_caught_up_for_screenshot(&self, screenshot_id: u64) {
-        self.video_sinks
-            .sinks_caught_up_for_screenshots
-            .borrow_mut()
-            .remove(&screenshot_id);
     }
 }

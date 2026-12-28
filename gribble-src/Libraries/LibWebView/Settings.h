@@ -14,6 +14,7 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/Platform.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
@@ -34,6 +35,10 @@
 #include <LibWebView/SearchEngine.h>
 
 namespace WebView {
+
+namespace FFI {
+struct Settings;
+}
 
 enum class IsPrivate : u8;
 
@@ -625,6 +630,16 @@ public:
 
     // Settings that live in another process, and are never read from or written to a file here.
     static Settings create_from_json(JsonValue const&);
+    static Settings create_from_json(StringView);
+
+    struct ChangesForHub {
+        u64 id { 0 };
+        ByteString json;
+    };
+    ByteString serialized() const;
+    Optional<ChangesForHub> take_changes_for_hub();
+    void apply_changes(StringView);
+    void follow_hub(StringView, u64 last_applied_change_id);
     enum class PersistChange {
         No,
         Yes,
@@ -632,7 +647,7 @@ public:
     void replace_with_json(JsonValue const&, PersistChange);
 
     // Called with the settings as they are, whenever they have changed.
-    Function<void(JsonValue const&)> on_persist;
+    Function<void()> on_persist;
     // Called with each change to the force-dark choices of private windows, which are never persisted: the host, and
     // its choice, or none once reset.
     Function<void(String const& host, Optional<bool> enabled)> on_private_force_dark_change;
@@ -650,6 +665,9 @@ public:
     ErrorOr<void> complete_first_run();
 
     static WindowSettings parse_window_settings(JsonValue const&);
+    ByteString last_open_directory(IsPrivate) const;
+    void set_last_open_directory(StringView, IsPrivate);
+
     WindowSettings const& window_settings() const { return m_window_settings; }
     void set_window_settings(WindowSettings);
 
@@ -700,6 +718,7 @@ public:
     HashMap<String, bool> force_dark_per_host(IsPrivate) const;
     bool has_private_force_dark_for_host(StringView host) const { return m_private_force_dark_per_host.contains(host); }
     void reset_private_force_dark_for_host(StringView host);
+    void reset_force_dark_for_host(String const& host, IsPrivate is_private);
     double zoom_for_host(StringView host, IsPrivate) const;
     void set_zoom_for_host(String const& host, double zoom_level, IsPrivate);
     // Runs as the private session ends, so no private view is left to tell.
@@ -817,6 +836,7 @@ public:
     DNSSettings const& dns_settings() const { return m_dns_settings; }
     // is_automatic: the settings page shows the server under the "Auto" type, which found or was given its transport.
     void set_dns_settings(DNSSettings const&, bool override_by_command_line = false, bool is_automatic = false);
+    void set_dns_settings_of_command_line(DNSSettings const& settings) { set_dns_settings(settings, true); }
     bool dns_settings_are_automatic() const { return m_dns_settings_are_automatic; }
 
     // Domains whose names are looked up with the system resolver instead of a custom DNS server.
@@ -854,10 +874,23 @@ private:
     void reset_to_defaults();
     void load_from_json(JsonValue const&);
 
+    struct Transport {
+        AK_ALLOC_WITH_KMALLOC;
+
+        explicit Transport(FFI::Settings* settings)
+            : settings(settings) { }
+        ~Transport();
+        FFI::Settings* settings;
+    };
+    void start_transport();
+    void notify_persisted(JsonValue const&);
     void persist_settings();
     ErrorOr<void> write_settings_file(JsonValue const&);
 
     ByteString m_settings_path;
+    ByteString m_last_open_directory;
+    ByteString m_private_last_open_directory;
+    OwnPtr<Transport> m_transport;
     bool m_last_save_failed { false };
     bool m_dns_override_by_command_line { false };
 

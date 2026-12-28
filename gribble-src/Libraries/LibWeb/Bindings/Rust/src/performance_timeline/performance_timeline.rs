@@ -14,11 +14,13 @@ use core::cell::Cell;
 use std::collections::VecDeque;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, Trace, Vm};
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm,
+};
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{
-    Ref, realm_is_window, report_an_exception, with_temporary_execution_context_and_callbacks,
+    Ref, realm_is_window, report_an_exception_to_global_object, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task, queue_a_task};
 use crate::bindings::realm_data::realm_data;
@@ -38,7 +40,7 @@ pub(crate) struct PerformanceTimeline {
     realm: Gc<Realm>,
 
     // https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
-    performance: Cell<Option<Ref<Performance>>>,
+    performance: RecordedCell<Option<Ref<Performance>>>,
 
     // https://w3c.github.io/performance-timeline/#performance-timeline
     // Each global object has:
@@ -89,7 +91,7 @@ impl PerformanceTimeline {
         }
         let timeline = PERFORMANCE_TIMELINE_CLASS.allocate(vm, |defer_gc| Self {
             realm,
-            performance: Cell::new(None),
+            performance: RecordedCell::new(None),
             performance_observer_task_queued: Cell::new(false),
             registered_performance_observer_objects: GcRefCell::default(),
             performance_entry_buffer_map: GcRefCell::new(
@@ -423,7 +425,7 @@ impl PerformanceTimeline {
                 observer_entry_list,
                 dropped_entries_count,
             ) {
-                report_an_exception(self.realm, throw.value());
+                report_an_exception_to_global_object(self.realm, throw.value());
             }
         }
     }
@@ -489,7 +491,7 @@ impl PerformanceTimeline {
 
             // 2. If can add resource timing entry returns false, then fire an event named resourcetimingbufferfull at the Performance object.
             if !self.can_add_resource_timing_entry() {
-                let full_event = Event::create(self.realm, "resourcetimingbufferfull", false, false, false);
+                let full_event = Event::create("resourcetimingbufferfull", false, false, false);
                 self.performance(vm).event_target().dispatch_event(full_event);
             }
 

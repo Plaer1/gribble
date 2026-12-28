@@ -354,28 +354,18 @@ impl PendingPayload {
         self.payload = Some(std::sync::Arc::new(payload));
     }
 
-    fn variant_mut<Variant>(
-        &mut self,
-        empty: fn() -> FcPayload,
-        variant: fn(&mut FcPayload) -> Option<&mut Variant>,
-    ) -> &mut Variant {
+    pub(crate) fn svg_mut(&mut self) -> &mut SvgPayload {
+        let empty = || FcPayload::Svg(Default::default());
         let payload = std::sync::Arc::make_mut(self.payload.get_or_insert_with(|| std::sync::Arc::new(empty())));
-        let holds_other_kind = variant(payload).is_none();
-        debug_assert!(!holds_other_kind, "the fragment of a box gets payloads of two kinds");
-        if holds_other_kind {
+        let holds_svg = matches!(payload, FcPayload::Svg(_));
+        debug_assert!(holds_svg, "the fragment of a box gets payloads of two kinds");
+        if !holds_svg {
             *payload = empty();
         }
-        variant(payload).expect("the payload is of the kind just made")
-    }
-
-    pub(crate) fn svg_mut(&mut self) -> &mut SvgPayload {
-        self.variant_mut(
-            || FcPayload::Svg(Default::default()),
-            |payload| match payload {
-                FcPayload::Svg(svg) => Some(std::sync::Arc::make_mut(svg)),
-                _ => None,
-            },
-        )
+        let FcPayload::Svg(svg) = payload else {
+            unreachable!("the payload is of the kind just made");
+        };
+        std::sync::Arc::make_mut(svg)
     }
 }
 
@@ -843,6 +833,10 @@ impl PendingLink {
         }
     }
 
+    pub(super) fn fragment(&self) -> &Fragment {
+        &self.fragment
+    }
+
     pub(crate) fn placement(&self) -> &LinkPlacement {
         &self.placement
     }
@@ -1005,8 +999,14 @@ impl Fragment {
     }
 
     /// Whether the fragment holds the very lines and child fragments `previous` holds, placed the same way.
+    // NB: Where the lines of a vertical writing mode are on the physical plane depends on the size of the content box.
     pub(crate) fn holds_same_contents_as(&self, previous: &Fragment) -> bool {
         same_allocation(self.line_data.as_ref(), previous.line_data.as_ref())
+            && (self.sides.content_size == previous.sides.content_size
+                || self
+                    .line_data
+                    .as_ref()
+                    .is_none_or(|lines| lines.writing_mode == crate::css::css_enums::writing_mode::HORIZONTAL_TB))
             && self.children.len() == previous.children.len()
             && self
                 .children
@@ -1094,7 +1094,6 @@ pub(crate) struct LinkChange {
     pub(crate) inline_content_changed: bool,
     pub(crate) inline_item_order_changed: bool,
     pub(crate) child_sequence_changed: bool,
-    pub(crate) child_placements_changed: bool,
     pub(crate) offset_changed: bool,
     pub(crate) placement_changed: bool,
     pub(crate) shown_as_changed: bool,
@@ -1192,7 +1191,6 @@ impl FragmentLink {
             inline_item_order_changed: inline_content_changed
                 && new_fragment_differs_in(Fragment::has_same_inline_item_order),
             child_sequence_changed: new_fragment_differs_in(Fragment::has_same_child_sequence),
-            child_placements_changed: new_fragment_differs_in(Fragment::has_same_child_placements),
             offset_changed: previous.is_none_or(|previous| previous.offset != self.offset),
             placement_changed: previous.is_none_or(|previous| !self.has_same_placement(previous)),
             shown_as_changed: previous
@@ -1805,11 +1803,7 @@ fn snapshot_fragment(
         //               hold for as long as it lives. Where they were collected at their exact count, this does nothing.
         children: children.into_boxed_slice(),
     };
-    fragment.scrollable_overflow = fragment_overflow::scrollable_overflow_of(
-        pass.arena(),
-        &fragment,
-        fragment_overflow::contained_links(&fragment),
-    );
+    fragment.scrollable_overflow = fragment_overflow::initial_scrollable_overflow(pass.arena(), &fragment);
     if let Some(previous) = previously_committed_fragment_like(pass, &fragment) {
         if previous.scrollable_overflow == fragment.scrollable_overflow {
             return previous;
@@ -2901,6 +2895,97 @@ impl RunFragmentBuilder {
             && !inner.pending_fragments.contains_key(&node.slot_index())
     }
 
+    fn record_direct_placement(
+        &self,
+        pass: &LayoutPass<'_>,
+        inner: &mut RunFragmentBuilderInner,
+        node: Node,
+        placement: run_state::BoxPlacement,
+        physical_content_size: FfiCssPixelSize,
+        cells_for_abspos: Option<CellsInFrame>,
+    ) {
+        let was_placed =
+            pass.fragment_builder_scratch()
+                .place(self.builder, node, placement, Some(physical_content_size));
+        debug_assert!(!was_placed, "a box is placed once");
+        inner.placed_boxes.placed_slots.push(node.slot_index());
+        if let Some(cells) = cells_for_abspos {
+            inner
+                .placed_boxes
+                .cells_of_abspos_containing_blocks
+                .insert(node.slot_index(), cells);
+        }
+    }
+
+    fn attach_direct_link(&self, pass: &LayoutPass<'_>, inner: &mut RunFragmentBuilderInner, link: PendingLink) {
+        let block = link.placement.containing_block;
+        if block == self.root_node && !self.is_entry_accumulator {
+            inner.top_scope_links.push(link);
+        } else {
+            self.attach(pass, inner, link, (!block.is_invalid()).then_some(block));
+        }
+    }
+
+    /// The line root holds the pieces of an ordinary inline. When the box itself
+    /// has no sides or insets, its own fragment is empty even if all its lines
+    /// have changed. Reuse that fragment without building a new one to compare.
+    pub(super) fn try_place_plain_inline(
+        &self,
+        run: &formatting_context::FormattingContextRun<'_>,
+        node: Node,
+    ) -> bool {
+        let pass = &run.pass;
+        let data = pass.node_data(node);
+        // Only boxes can be anchor candidates or have SVG resources to lay out.
+        if data.kind.get() != NodeKind::InlineNode
+            || !pass.has_committed_fragment_link(node)
+            || !self.can_place_directly(node, None)
+        {
+            return false;
+        }
+        let Some(fragment) = pass.arena().with_committed_fragment_link(node, |previous| {
+            let fragment = &previous?.fragment;
+            (fragment.node == node
+                && fragment.children.is_empty()
+                && fragment.line_data.is_none()
+                && fragment.payload.is_none()
+                && fragment.line_clamp == LineClampFacts::default()
+                && !fragment.breaks.box_is_broken()
+                && fragment.outer_links == OuterLinks::None
+                && fragment.sides == BoxSides::default()
+                && fragment.scrollable_overflow == Default::default())
+            .then(|| fragment.clone())
+        }) else {
+            return false;
+        };
+
+        // The containing block and its frame can have changed. Place and attach
+        // a fresh link in this run, just as for every other direct placement.
+        let containing_block = run.in_flow_containing_block(node);
+        let placement = run_state::BoxPlacement {
+            content_offset_in_containing_block: Default::default(),
+            containing_block,
+        };
+        let cells = formatting_context::cells_kept_for_contained_abspos(run, node, data, &Default::default());
+        let mut inner = self.inner.borrow_mut();
+        self.record_direct_placement(pass, &mut inner, node, placement, Default::default(), cells);
+        let link = PendingLink::new(
+            fragment,
+            Default::default(),
+            pass.frame,
+            LinkPlacement::new(
+                Default::default(),
+                Default::default(),
+                None,
+                None,
+                None,
+                containing_block,
+            ),
+        );
+        self.attach_direct_link(pass, &mut inner, link);
+        true
+    }
+
     /// Places a box with no pending children, propagated payloads, anchor or contents shift.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn place_directly(
@@ -2919,17 +3004,14 @@ impl RunFragmentBuilder {
         let mut inner = self.inner.borrow_mut();
         let content_size = (geometry.cells.content_inline_size, geometry.cells.content_block_size);
         let physical_content_size = pass.frame.size_to_physical(content_size.0, content_size.1);
-        let was_placed =
-            pass.fragment_builder_scratch()
-                .place(self.builder, node, placement, Some(physical_content_size));
-        debug_assert!(!was_placed, "a box is placed once");
-        inner.placed_boxes.placed_slots.push(node.slot_index());
-        if let Some(cells) = cells_for_abspos {
-            inner
-                .placed_boxes
-                .cells_of_abspos_containing_blocks
-                .insert(node.slot_index(), cells);
-        }
+        self.record_direct_placement(
+            pass,
+            &mut inner,
+            node,
+            placement,
+            physical_content_size,
+            cells_for_abspos,
+        );
         let link_placement = LinkPlacement::of_box(
             &facts,
             &geometry.cells,
@@ -2954,12 +3036,7 @@ impl RunFragmentBuilder {
             placement: link_placement,
             containing_block_size: None,
         };
-        let block = placement.containing_block;
-        if block == self.root_node && !self.is_entry_accumulator {
-            inner.top_scope_links.push(link);
-        } else {
-            self.attach(pass, &mut inner, link, (!block.is_invalid()).then_some(block));
-        }
+        self.attach_direct_link(pass, &mut inner, link);
         PlacedFragment {
             fragment,
             exports_payloads: false,
@@ -3068,7 +3145,7 @@ impl RunFragmentBuilder {
                 &mut candidate,
                 node,
                 containing_block,
-                content_offset,
+                offset_in_frame,
                 frames,
             );
             match inner

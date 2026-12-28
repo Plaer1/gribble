@@ -89,6 +89,9 @@ struct CAPI {
     static_assert(offsetof(ForeignCell, m_cell_kind) == offsetof(Cell, m_cell_kind));
     static_assert(offsetof(Cell, m_identity_hash_state) == IdentityHashState::offset);
     static_assert(IdentityHashState::offset == FFI::IDENTITY_HASH_STATE_OFFSET);
+    static_assert(offsetof(Cell, m_state) == FFI::CELL_STATE_OFFSET);
+    static_assert(to_underlying(Cell::State::Live) == FFI::CELL_STATE_LIVE);
+    static_assert(to_underlying(Cell::State::Dead) == FFI::CELL_STATE_DEAD);
     static_assert(IdentityHashState::hashed == FFI::IDENTITY_HASH_HASHED);
     static_assert(IdentityHashState::moved == FFI::IDENTITY_HASH_MOVED);
 
@@ -107,7 +110,6 @@ struct CAPI {
             .local_stride_offset = offsetof(CellAllocator::LocalFreeCells, stride),
             .heap_allocated_bytes_since_last_gc_offset = offsetof(Heap, m_allocated_bytes_since_last_gc),
             .heap_gc_bytes_threshold_offset = offsetof(Heap, m_gc_bytes_threshold),
-            .heap_total_allocated_bytes_offset = offsetof(Heap, m_total_allocated_bytes),
             .block_size = HeapBlockBase::BLOCK_SIZE,
             .block_foreign_type_offset = offsetof(HeapBlockBase, m_foreign_type),
             .heap_region_offset_mask = HEAP_REGION_OFFSET_MASK,
@@ -122,6 +124,11 @@ struct CAPI {
     static Cell* allocate_cell(Heap& heap, CellAllocatorDescriptorBase& descriptor)
     {
         return heap.allocate_cell(descriptor);
+    }
+
+    static void finish_local_allocations(Heap& heap)
+    {
+        heap.pace_sweeping_and_schedule_collections(Heap::TriggersCollection::Yes);
     }
 
     static Cell* allocate_storage_cell(Heap& heap, CellAllocatorDescriptorBase& descriptor)
@@ -141,7 +148,6 @@ struct CAPI {
 
     static_assert(sizeof(Heap::m_allocated_bytes_since_last_gc) == sizeof(size_t));
     static_assert(sizeof(Heap::m_gc_bytes_threshold) == sizeof(size_t));
-    static_assert(sizeof(Heap::m_total_allocated_bytes) == sizeof(size_t));
 
     // Foreign code reads the local allocation cursor, end and stride as pointer-sized words.
     static_assert(min_cell_size > sizeof(FlatPtr));
@@ -368,6 +374,11 @@ void gc_heap_did_allocate_external_memory(GCHeap* heap, size_t size)
     as_heap(heap).did_allocate_external_memory(size);
 }
 
+void gc_heap_did_allocate_external_memory_without_collecting(GCHeap* heap, size_t size)
+{
+    as_heap(heap).did_allocate_external_memory_without_collecting(size);
+}
+
 void gc_heap_did_free_external_memory(GCHeap* heap, size_t size)
 {
     as_heap(heap).did_free_external_memory(size);
@@ -423,6 +434,11 @@ GCCell* gc_heap_allocate_cell(GCHeap* heap, GCAllocator* allocator)
 {
     auto& descriptor = *reinterpret_cast<CAPICellAllocator*>(allocator);
     return as_gc_cell(CAPI::allocate_cell(as_heap(heap), descriptor));
+}
+
+void gc_heap_finish_local_allocations(GCHeap* heap)
+{
+    CAPI::finish_local_allocations(as_heap(heap));
 }
 
 GCCell* gc_heap_allocate_storage_cell(GCHeap* heap, GCAllocator* allocator)

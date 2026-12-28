@@ -16,7 +16,10 @@ use super::bloom::AncestorFilter;
 use super::matching::{ElementMatch, Matcher};
 use super::records::{MatchList, RetainedRecords};
 use super::rules::{BoundSegment, RuleIndex, ScopeGroupID};
-use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+use crate::css::property_metadata::{
+    FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, longhand_is_logical_alias, property_logical_group,
+};
+use crate::css::style_value::StyleValueData;
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
 
@@ -345,6 +348,11 @@ impl RuleIndexChanges {
         !self.died.is_empty()
     }
 
+    /// Whether `entry` died or moved against another in the cascade order.
+    pub(super) fn entry_left(&self, entry: u32) -> bool {
+        self.before[entry as usize]
+    }
+
     /// The entries that died.
     pub(super) fn died(&self) -> &[u32] {
         &self.died
@@ -634,14 +642,6 @@ fn loses_every_longhand(
         return false;
     }
     let rule = index.rule_of_view(view);
-    *reads_left = reads_left.saturating_sub(stayed.len());
-    // NB: The entries of a rule decide by the greatest specificity among them.
-    if stayed
-        .iter()
-        .any(|&other| index.rule_of_view(entries.view(other as usize)) == rule)
-    {
-        return false;
-    }
     let declared = state.rules.declared_properties_of(rule);
     if declared.is_empty()
         || !declared.iter().all(|declaration| {
@@ -650,10 +650,16 @@ fn loses_every_longhand(
     {
         return false;
     }
-    let priority = cascade_key_of(placement, view, false);
-    // NB: Collect only the stayed entries that outrank `entry` once rather than re-reading views
-    //     and placements for every declaration in `declared`.
-    let mut above_rules: SmallVec<[RuleID; 8]> = SmallVec::new();
+    // NB: Entries of one group, origin and layer cascade by these alone.
+    let order = |placement: &super::rules::EntryPlacement, view: super::rules::EntryView<'_>| {
+        (view.specificity(), placement.sheet_rank, view.rule_rank())
+    };
+    let own_order = order(placement, view);
+    // OPTIMIZATION: Most entries that lose do so to one of the first above them, so stop as soon as each
+    //               longhand is taken rather than find everything above `entry` first.
+    // NB: Another entry of the same rule may stay. Above `entry`, it counts as those of other rules do. Below it,
+    //     the rule still loses each longhand to the same entries without `entry`.
+    let mut kept: SmallVec<[u16; 8]> = declared.iter().map(|declaration| declaration.property()).collect();
     for &other in stayed.iter().rev() {
         if *reads_left == 0 {
             return false;
@@ -665,49 +671,47 @@ fn loses_every_longhand(
             || other_placement.group != placement.group
             || other_placement.origin != placement.origin
             || other_placement.layer_rank != placement.layer_rank
-            || cascade_key_of(other_placement, other_view, false) <= priority
+            || order(other_placement, other_view) <= own_order
         {
             continue;
         }
-        above_rules.push(index.rule_of_view(other_view));
+        let above_rule = index.rule_of_view(other_view);
+        let above = state.rules.declared_properties_of(above_rule);
+        *reads_left = reads_left.saturating_sub(above.len() * kept.len());
+        kept.retain(|property| !takes_longhand(state, above_rule, above, *property));
+        if kept.is_empty() {
+            return true;
+        }
     }
-    if above_rules.is_empty() {
-        return false;
-    }
-    declared.iter().all(|declaration| {
-        let property = declaration.property();
-        above_rules.iter().any(|&above_rule| {
-            if *reads_left == 0 {
-                return false;
-            }
-            let above = state.rules.declared_properties_of(above_rule);
-            *reads_left = reads_left.saturating_sub(above.len());
-            above
-                .iter()
-                .any(|above| above.property() == property && !above.important())
-        })
-    })
+    false
 }
 
-fn cascade_key_of(
-    placement: &super::rules::EntryPlacement,
-    entry: super::rules::EntryView<'_>,
-    important: bool,
-) -> (ScopeGroupID, CascadePriority) {
-    (
-        placement.group,
-        CascadePriority::new(PriorityInputs {
-            origin: placement.origin,
-            important,
-            context_depth: 0,
-            element_attachment: ElementAttachment::Rule,
-            layer_rank: placement.layer_rank,
-            specificity: entry.specificity(),
-            scope_proximity: u32::MAX,
-            sheet_rank: placement.sheet_rank,
-            rule_rank: entry.rule_rank(),
-        }),
-    )
+/// Whether the longhand `property` goes to `rule`, which declares `declared`, or to what is above it.
+fn takes_longhand(state: &RetainedState, rule: RuleID, declared: &[DeclarationEntry], property: u16) -> bool {
+    // NB: Of a logical property and its physical counterpart, a rule decides both with the later one. Which of its
+    //     group is the counterpart depends on the writing mode, so take each of the other kind for it.
+    let may_decide = |other: u16| {
+        other == property
+            || (property_logical_group(property).is_some()
+                && property_logical_group(property) == property_logical_group(other)
+                && longhand_is_logical_alias(property) != longhand_is_logical_alias(other))
+    };
+    // `revert-rule` leaves the longhand to the next rule below, and a value may become it once substituted.
+    let may_revert_rule = |index: usize, declaration: &DeclarationEntry| match declaration.operator() {
+        CascadeOperator::RevertRule => true,
+        CascadeOperator::Declared => matches!(
+            state.rules.declarations_of(rule).written(index).data(),
+            StyleValueData::Unresolved(_) | StyleValueData::PendingSubstitution { .. }
+        ),
+        _ => false,
+    };
+    declared
+        .iter()
+        .any(|declaration| declaration.property() == property && !declaration.important())
+        && !declared
+            .iter()
+            .enumerate()
+            .any(|(index, declaration)| may_decide(declaration.property()) && may_revert_rule(index, declaration))
 }
 
 /// Where the declarations of `entry` of the given importance stand in the cascade order against

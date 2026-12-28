@@ -19,7 +19,7 @@ use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::{PendingRejection, RealmData, realm_data};
 use crate::dom::event::EventInit;
 use crate::html::environments::realm_execution_context;
-use crate::html::exception_reporting::{ExceptionLocation, report_exception_at, web_html_script_has_muted_errors};
+use crate::html::exception_reporting::{ExceptionLocation, report_exception_at};
 use crate::html::microtask_queue::did_reject_promise_without_handler;
 use crate::html::promise_rejection_event::{PromiseRejectionEvent, PromiseRejectionEventInit};
 
@@ -46,14 +46,12 @@ fn global_event_target(realm: Gc<Realm>) -> CppEventTarget {
 ///     of the window's principal realm, but script of another world must not see what a promise was rejected with.
 fn create_promise_rejection_event(
     vm: &Vm,
-    realm: Gc<Realm>,
     event_name: &str,
     cancelable: bool,
     promise: Gc<Promise>,
 ) -> Ref<PromiseRejectionEvent> {
     let event = PromiseRejectionEvent::create(
         vm,
-        realm,
         &Utf16String::from_utf8(event_name),
         PromiseRejectionEventInit {
             parent: EventInit {
@@ -86,11 +84,12 @@ pub(crate) fn host_promise_rejection_tracker(vm: &Vm, promise: Gc<Promise>, oper
     let script_or_module = unsafe { running_execution_context.as_ref() }.script_or_module();
 
     // 2. If script is a classic script and script's muted errors is true, then return.
-    if let ScriptOrModule::Script(script) = script_or_module
-        && let Some(classic_script) = script.host_defined()
-        // SAFETY: LibWeb puts the live HTML::ClassicScript in the [[HostDefined]] field of every script record.
-        && unsafe { web_html_script_has_muted_errors(classic_script.as_ptr()) }
-    {
+    // NB: The code that is running tells whether that is so, since a built-in function that it calls to reject or handle
+    //     the promise has an execution context with no script.
+    // AD-HOC: The spec returns for either operation. But a promise that such a script handles right away would then
+    //         still count as unhandled, so for "handle", only the rejectionhandled event is left out.
+    let script_has_muted_errors = vm.is_running_code_with_muted_errors();
+    if script_has_muted_errors && operation == RejectionOperation::Reject {
         return;
     }
 
@@ -149,6 +148,9 @@ pub(crate) fn host_promise_rejection_tracker(vm: &Vm, promise: Gc<Promise>, oper
                 };
                 weak_set.remove(index);
             }
+            if script_has_muted_errors {
+                return;
+            }
 
             // 4. Queue a global task on the DOM manipulation task source given global to fire an event named
             //    rejectionhandled at global, using PromiseRejectionEvent, with the promise attribute initialized to
@@ -160,7 +162,7 @@ pub(crate) fn host_promise_rejection_tracker(vm: &Vm, promise: Gc<Promise>, oper
                 TaskSource::DOMManipulation,
                 (realm, promise),
                 |vm, (realm, promise)| {
-                    let event = create_promise_rejection_event(vm, realm, "rejectionhandled", false, promise);
+                    let event = create_promise_rejection_event(vm, "rejectionhandled", false, promise);
                     global_event_target(realm).dispatch_event(event);
                 },
             );
@@ -229,7 +231,7 @@ fn fire_unhandled_rejection_events(vm: &Vm, (realm, list): (Gc<Realm>, Vec<Pendi
         //    PromiseRejectionEvent, with the cancelable attribute initialized to true, the promise attribute
         //    initialized to p, and the reason attribute initialized to the value of p's [[PromiseResult]] internal
         //    slot.
-        let event = create_promise_rejection_event(vm, realm, "unhandledrejection", true, promise);
+        let event = create_promise_rejection_event(vm, "unhandledrejection", true, promise);
         let not_handled = global_event_target(realm).dispatch_event(event);
 
         // 3. If notHandled is false, then the promise rejection is handled. Otherwise, the promise rejection is not

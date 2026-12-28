@@ -8,11 +8,11 @@
 
 use super::css_grouping_rule::CSSGroupingRule;
 use super::css_rule::impl_rule_wrappable;
-use super::css_rule::{CSSRule, RuleText, native_rules_of_sheet, selector_list_text};
+use super::css_rule::{CSSRule, RuleText};
 use super::css_style_properties::CSSStyleProperties;
 use super::style_property_map::StylePropertyMap;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, allocate};
+use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::GcRefCell;
@@ -21,6 +21,7 @@ use libweb_rust::NativeRule;
 use std::rc::Rc;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSStyleRule {
     grouping_rule: CSSGroupingRule,
     /// The StylePropertyMap of the rule, once it is asked for.
@@ -29,11 +30,7 @@ pub(crate) struct CSSStyleRule {
 
 impl_rule_wrappable!(CSSStyleRule);
 
-impl Inherits<CSSGroupingRule> for CSSStyleRule {
-    fn parent(&self) -> &CSSGroupingRule {
-        &self.grouping_rule
-    }
-}
+inherits!(CSSStyleRule, CSSGroupingRule, grouping_rule);
 
 impl CSSStyleRule {
     pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
@@ -54,10 +51,8 @@ impl CSSStyleRule {
     fn serialized_selector_text(&self) -> Utf16String {
         // The selectorText attribute, on getting, must return the result of serializing the associated group of
         // selectors.
-        selector_list_text(
-            self.rule().native_rule().style_selector_list(),
-            self.rule().parent_sheet().as_ref(),
-        )
+        let sheet_rules = self.rule().rules_of_parent_sheet();
+        self.rule().native_rule().style_selector_text(sheet_rules.as_deref())
     }
 
     // https://drafts.csswg.org/cssom-1/#dom-cssstylerule-selectortext
@@ -74,18 +69,17 @@ impl CSSStyleRule {
     // https://drafts.csswg.org/cssom-1/#dom-cssstylerule-selectortext
     pub(crate) fn replace_selectors(&self, value: &Utf16String) {
         // 1. Run the parse a group of selectors algorithm on the given value.
-        let sheet = self.rule().parent_sheet();
-        let sheet_rules = sheet.as_ref().map(native_rules_of_sheet);
+        let sheet_rules = self.rule().rules_of_parent_sheet();
 
         // 2. If the algorithm returns a non-null value replace the associated group of selectors with the returned
         //    value.
         let native_rule = self.rule().native_rule();
         if native_rule.cssom_set_selector_text(value, sheet_rules.as_deref())
-            && let Some(sheet) = &sheet
+            && let Some(sheet) = self.rule().parent_sheet()
         {
             libweb_rust::sheet_input::style_rule_selector_changed(
                 super::css_rule::on_main_thread(),
-                super::css_rule::css_style_sheet(sheet).native(),
+                sheet.native(),
                 native_rule,
             );
         }

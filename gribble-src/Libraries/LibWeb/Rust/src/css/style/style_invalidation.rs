@@ -66,21 +66,22 @@ pub(crate) struct ElementDamageFacts {
     verifies_reads: bool,
 }
 
+/// What a change of a style damages, as the host's `CSS::RequiredInvalidationAfterStyleChange` names it.
 #[derive(Clone, Copy, Default)]
-struct StyleInvalidation {
+pub(crate) struct StyleInvalidation {
     level: u8,
     visual_context: u8,
     rebuild_root: u8,
     rebuild_stacking_context: bool,
-    resnap_scroll_container: bool,
+    pub(crate) resnap_scroll_container: bool,
     recompute_descendants: bool,
     inherited_groups: u8,
     repaint_text_decorations: bool,
     non_inherited_inheritance_source: bool,
     any_computed_value_changed: bool,
     affects_hit_testing: bool,
-    repaint_highlights: bool,
-    white_space_collapse_changed: bool,
+    pub(crate) repaint_highlights: bool,
+    pub(crate) white_space_collapse_changed: bool,
     cursor_changed: bool,
     background_visibility_changed: bool,
 }
@@ -88,6 +89,53 @@ struct StyleInvalidation {
 impl StyleInvalidation {
     fn is_none(self) -> bool {
         self.pack() == 0
+    }
+
+    /// A change of the cursor, or only of computed values, damages nothing.
+    pub(crate) fn damages_nothing(self) -> bool {
+        Self {
+            rebuild_root: 0,
+            any_computed_value_changed: false,
+            cursor_changed: false,
+            ..self
+        }
+        .is_none()
+    }
+
+    pub(crate) fn needs_repaint(self) -> bool {
+        self.level >= INVALIDATION_REPAINT || self.rebuild_stacking_context
+    }
+
+    pub(crate) fn needs_relayout(self) -> bool {
+        self.level >= INVALIDATION_RELAYOUT
+    }
+
+    pub(crate) fn needs_layout_tree_rebuild(self) -> bool {
+        self.level >= INVALIDATION_REBUILD_LAYOUT_TREE
+    }
+
+    pub(crate) fn layout_tree_rebuild_root(self) -> super::bridge::LayoutTreeRebuildRoot {
+        assert!(self.needs_layout_tree_rebuild());
+        super::bridge::LayoutTreeRebuildRoot::from_raw(self.rebuild_root)
+    }
+
+    pub(crate) fn needs_stacking_context_tree_rebuild(self) -> bool {
+        self.rebuild_stacking_context
+    }
+
+    pub(crate) fn updates_visual_contexts(self) -> bool {
+        self.visual_context != 0
+    }
+
+    pub(crate) fn rebuilds_visual_contexts(self) -> bool {
+        self.visual_context == VISUAL_CONTEXT_REBUILD
+    }
+
+    pub(crate) fn invalidates_hit_test_display_list(self) -> bool {
+        self.affects_hit_testing
+            || self.needs_relayout()
+            || self.needs_stacking_context_tree_rebuild()
+            || self.rebuilds_visual_contexts()
     }
 
     fn ensure_level(&mut self, level: u8) {
@@ -114,7 +162,7 @@ impl StyleInvalidation {
         Self::rebuild_layout_tree_from(REBUILD_ROOT_PARENT)
     }
 
-    fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         if other.level >= INVALIDATION_REBUILD_LAYOUT_TREE {
             self.rebuild_root = if self.level >= INVALIDATION_REBUILD_LAYOUT_TREE {
                 self.rebuild_root.max(other.rebuild_root)
@@ -152,7 +200,7 @@ impl StyleInvalidation {
             && !self.repaint_text_decorations
     }
 
-    fn unpack(packed: u32) -> Self {
+    pub(crate) fn unpack(packed: u32) -> Self {
         let has = |field: FfiStyleInvalidationField| packed & field as u32 != 0;
         Self {
             level: (packed & FfiStyleInvalidationField::LevelMask as u32) as u8,
@@ -176,7 +224,7 @@ impl StyleInvalidation {
         }
     }
 
-    fn pack(self) -> u32 {
+    pub(crate) fn pack(self) -> u32 {
         let mut packed = u32::from(self.level) & FfiStyleInvalidationField::LevelMask as u32;
         packed |= u32::from(self.visual_context) << FfiStyleInvalidationField::VisualContextShift as u32;
         packed |= u32::from(self.rebuild_root) << FfiStyleInvalidationField::RebuildRootShift as u32;
@@ -210,8 +258,14 @@ pub(super) fn main_effects_of_damage(
 ) -> (super::bridge::MainEffects, super::bridge::LayoutTreeRebuildRoot, u32) {
     use super::bridge::{LayoutTreeRebuildRoot, MainEffects};
     let mut damage = element.map_or_else(StyleInvalidation::full, StyleInvalidation::unpack);
+    let box_appears_or_goes =
+        damage.level >= INVALIDATION_REBUILD_LAYOUT_TREE && damage.rebuild_root == REBUILD_ROOT_BOX_PRESENCE_CHANGE;
     for packed in pseudo_elements {
         damage.merge(StyleInvalidation::unpack(packed));
+    }
+    // NB: The boxes of the pseudo-elements come and go with the element's own.
+    if box_appears_or_goes {
+        damage.rebuild_root = REBUILD_ROOT_BOX_PRESENCE_CHANGE;
     }
     let rebuilds = damage.level >= INVALIDATION_REBUILD_LAYOUT_TREE;
     let effects = MainEffects::NONE
@@ -550,6 +604,10 @@ fn viewport_propagated_overflow_invalidation() -> StyleInvalidation {
 fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: ComputedValuesView<'_>) -> StyleInvalidation {
     let old_display = old.display();
     let new_display = new.display();
+    // NB: content-visibility has no effect on an element without a principal box, whose children keep their boxes.
+    if property == property_id::CONTENT_VISIBILITY && old_display.is_contents() && new_display.is_contents() {
+        return StyleInvalidation::default();
+    }
     if property == property_id::POSITION && old.is_absolutely_positioned() != new.is_absolutely_positioned() {
         return StyleInvalidation::full();
     }
@@ -592,6 +650,11 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
             | property_id::TEXT_TRANSFORM
             | property_id::_WEBKIT_TEXT_SECURITY
     ) {
+        return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
+    }
+    // NB: Only the content of a pseudo-element opens or closes quotes, which spells the quotation marks its style names.
+    if property == property_id::QUOTES && (old.content_opens_or_closes_quotes() || new.content_opens_or_closes_quotes())
+    {
         return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
     }
     if matches!(
@@ -700,8 +763,16 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
         if (old.visibility() == collapse) != (new.visibility() == collapse) {
             result.ensure_level(INVALIDATION_RELAYOUT);
         }
-        // Only a visible box has its backdrop filtered.
         let visible = crate::css::css_enums::visibility::VISIBLE;
+        // https://drafts.csswg.org/css-anchor-position-1/#valdef-position-visibility-anchor-visible
+        // NB: A box whose default anchor box is invisible is hidden as it is laid out, so it is laid out again as an
+        //     anchor becomes visible or invisible.
+        if (old.visibility() == visible) != (new.visibility() == visible)
+            && (!old.anchor().anchor_names.as_slice().is_empty() || !new.anchor().anchor_names.as_slice().is_empty())
+        {
+            result.ensure_level(INVALIDATION_RELAYOUT);
+        }
+        // Only a visible box has its backdrop filtered.
         if (old.visibility() == visible) != (new.visibility() == visible)
             && (old.effects().backdrop_filter.operations.length != 0
                 || new.effects().backdrop_filter.operations.length != 0)
@@ -723,6 +794,15 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
         // https://drafts.csswg.org/css-shapes-1/#shapes-from-box-values
         // NB: The corners of the float area of a float whose shape-outside is a box take the box's border-radius, so
         //     the line boxes beside the float are laid out again.
+        result.ensure_level(INVALIDATION_RELAYOUT);
+    }
+    // https://drafts.csswg.org/css-shapes-1/#shapes-from-image
+    // NB: The float area of a float whose shape-outside is a gradient follows the colors of the gradient, which may be
+    //     currentcolor or depend on the color scheme, so the line boxes beside the float are laid out again.
+    if matches!(property, property_id::COLOR | property_id::COLOR_SCHEME)
+        && (crate::css::computed_values::has_gradient_float_shape(old)
+            || crate::css::computed_values::has_gradient_float_shape(new))
+    {
         result.ensure_level(INVALIDATION_RELAYOUT);
     }
     if property_metadata::property_affects_scrollable_overflow(property)
@@ -1574,7 +1654,17 @@ fn pseudo_element_record_damage_of_views(
     originating: StyleRecordView<'_>,
     counter_styles_changed: bool,
 ) -> u32 {
-    use super::publication::pseudo_kind::{AFTER, BEFORE, MARKER};
+    use super::publication::pseudo_kind::{AFTER, BEFORE, FIRST_LINE, MARKER};
+    // NB: A ::first-line has no box. The layout tree compares the styles of the lines after each style update, and lays
+    //     out those whose style changed again.
+    if pseudo_kind == FIRST_LINE {
+        return StyleInvalidation {
+            level: INVALIDATION_REPAINT,
+            any_computed_value_changed: true,
+            ..StyleInvalidation::default()
+        }
+        .pack();
+    }
     let old_values = record_move.old.map(|record| record.computed_values());
     let new_values = record_move.new.map(|record| record.computed_values());
     let originating_values = originating.computed_values();

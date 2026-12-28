@@ -38,7 +38,7 @@ static RefPtr<Typeface> adopt_typeface_or_null(Typeface const* typeface)
     return adopt_ref(*const_cast<Typeface*>(typeface));
 }
 
-ErrorOr<void> install_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
+ErrorOr<void> install_font_service(IPC::ChannelEnd<FontClientEndpoint> const& end, IPC::File catalog, u64 catalog_size, u64 generation)
 {
     // A replacement connection can arrive after another client installed the process database.
     static NeverDestroyed<Mutex> install_mutex;
@@ -46,7 +46,7 @@ ErrorOr<void> install_font_service(IPC::TransportHandle handle, IPC::File catalo
     if (is_installed())
         return {};
     bool connected = false;
-    TRY(handle.hand_over_to_rust([&](LadybirdIPCTransportHandle transport) {
+    TRY(end.handle().hand_over_to_rust([&](LadybirdIPCTransportHandle transport) {
         connected = FFI::font_database_rust_install_font_service(transport, release_handle(catalog.take_handle()), catalog_size, generation);
     }));
     if (!connected)
@@ -72,12 +72,6 @@ RefPtr<Font> get(Utf16FlyString const& family, float point_size, u16 weight, u16
     if (!font)
         return nullptr;
     return adopt_ref(*const_cast<Font*>(font));
-}
-
-RefPtr<Typeface> get_typeface_by_id(SystemFontIdentifier identifier)
-{
-    auto ffi_identifier = bit_cast<FFI::FfiSystemFontIdentifier>(identifier);
-    return adopt_typeface_or_null(FFI::font_database_rust_typeface_by_id(&ffi_identifier));
 }
 
 RefPtr<Typeface> get_typeface_by_local_name(Utf16FlyString const& name)
@@ -107,7 +101,7 @@ RefPtr<Typeface> fallback_typeface(u32 code_point, Font const& base_font, FaceSt
 RefPtr<Typeface> system_ui_typeface(SystemUIFontStyle style)
 {
     FFI::FfiFaceStyle ffi_style { .weight = style.weight, .width = style.width, .slope = style.slope };
-    return adopt_typeface_or_null(FFI::system_fonts_rust_system_ui_typeface(to_underlying(style.kind), &ffi_style));
+    return adopt_typeface_or_null(FFI::system_fonts_rust_system_ui_typeface(static_cast<FFI::SystemUiFontKind>(style.kind), &ffi_style));
 }
 
 size_t fallback_typeface_count()

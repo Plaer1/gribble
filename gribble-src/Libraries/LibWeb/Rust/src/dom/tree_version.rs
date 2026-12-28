@@ -26,10 +26,10 @@
 //! and its element tree version whenever an element does. These move as the child is linked or unlinked, before any
 //! step that could run script follows.
 
-use super::node::NodeCell;
 use super::node_core::COLLECTION_ATTRIBUTE_TYPE_COUNT;
 use super::node_core::TreeVersions;
 use super::node_ref::NodeRef;
+use crate::dom::entry_node::EntryNode;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -242,45 +242,35 @@ pub(crate) fn bump_dom_tree_version(main_thread: &mut MainThread<'_>, node: Node
 
 /// Moves the character data version of the tree `node` is in.
 #[inline(always)]
-fn bump_character_data_version(main_thread: &mut MainThread<'_>, node: NodeRef) {
+pub(super) fn bump_character_data_version(main_thread: &mut MainThread<'_>, node: NodeRef) {
     bump_tree_version(main_thread, node, TreeVersions::set_character_data_version);
 }
 
 /// Moves the DOM tree version of the tree `node` is in, for DOM::Node.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_bump_dom_tree_version(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_bump_dom_tree_version(node: EntryNode<'_>) {
+    let (mut main_thread, node) = node.enter();
     bump_dom_tree_version(&mut main_thread, node);
 }
 
-/// Moves the character data version of the tree `node` is in, for DOM::Node.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
+/// See [`dom_tree_version`], for DOM::Node.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_bump_character_data_version(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
-    bump_character_data_version(&mut main_thread, node);
+pub extern "C" fn rust_dom_dom_tree_version(node: EntryNode<'_>) -> u64 {
+    let (_, node) = node.enter();
+    dom_tree_version(node)
+}
+
+/// See [`character_data_version`], for DOM::Node.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_character_data_version(node: EntryNode<'_>) -> u64 {
+    let (_, node) = node.enter();
+    character_data_version(node)
 }
 
 /// Starts both version counters of the tree `shadow_root` heads over, with a stamp no tree has had, as it leaves the
-/// document whose counters its tree followed while it was connected, for DOM::Node.
-///
-/// # Safety
-///
-/// The shadow root must be live and not connected, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_restart_tree_versions(shadow_root: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, shadow_root) = unsafe { main_thread_and_node(shadow_root) };
-    let stamp = take_next_stamp(&mut main_thread);
+/// document whose counters its tree followed while it was connected.
+pub(super) fn restart_tree_versions(main_thread: &mut MainThread<'_>, shadow_root: NodeRef) {
+    let stamp = take_next_stamp(main_thread);
     let versions = shadow_root
         .tree_versions()
         .expect("a shadow root is a DocumentFragment");
@@ -288,32 +278,12 @@ pub unsafe extern "C" fn rust_dom_restart_tree_versions(shadow_root: &NodeCell) 
     versions.set_character_data_version(stamp);
 }
 
-/// The version counters of the trees whose root is an element whose node document is `document`, for DOM::Node.
-///
-/// # Safety
-///
-/// The document must be live, the call must be made on the main thread, and the counters may only be read for as long
-/// as the document lives.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_rooted_tree_versions(document: &NodeCell) -> &TreeVersions {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    let versions: *const TreeVersions = document.document_core().element_rooted_tree_versions();
-    // SAFETY: The counters are part of the document, which the caller keeps alive while it reads them.
-    unsafe { &*versions }
-}
-
 /// Starts the node and element tree versions of `document`, and the versions of its trees whose root is an element, with
 /// a stamp no document has had, as C++ constructs it, so that what a cache found under another document's versions is
 /// never taken to hold under this one's, and no version of the latter trees equals a version of the document's tree.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_start_tree_versions_of_document(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_dom_start_tree_versions_of_document(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     let stamp = take_next_stamp(&mut main_thread);
     let document_core = document.document_core();
     document_core.set_tree_versions(stamp, true);

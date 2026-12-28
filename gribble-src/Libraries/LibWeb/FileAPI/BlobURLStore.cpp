@@ -9,8 +9,8 @@
 #include <AK/Utf16StringBuilder.h>
 #include <LibGC/RootHashMap.h>
 #include <LibURL/Origin.h>
+#include <LibURL/RustIntegration.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
@@ -86,7 +86,7 @@ ErrorOr<Utf16String> add_entry_to_blob_url_store(BlobURLEntry::Object object)
 }
 
 // https://www.w3.org/TR/FileAPI/#check-for-same-partition-blob-url-usage
-bool check_for_same_partition_blob_url_usage(URL::Origin const& blob_url_entry_origin, GC::Ref<HTML::Environment> environment)
+bool check_for_same_partition_blob_url_usage(URL::Origin const& blob_url_entry_origin, GC::Ref<HTML::EnvironmentSettingsObject> environment)
 {
     // 2. Let environmentStorageKey be the result of obtaining a storage key for non-storage purposes with environment.
     auto environment_storage_key = StorageAPI::obtain_a_storage_key_for_non_storage_purposes(environment);
@@ -200,6 +200,17 @@ Optional<SerializedBlobURLEntry> blob_url_entry_in_the_user_agent_store(Page& pa
     return page.client().page_did_request_blob_url_entry(url_string, token);
 }
 
+// The origin of the environment of url's blob URL entry. The browser process gives it for every entry, including those
+// whose object this process may not obtain.
+Optional<URL::Origin> blob_url_entry_origin(Page& page, URL::URL const& url)
+{
+    if (url.scheme() != "blob"sv)
+        return {};
+    if (auto const& entry = url.blob_url_entry(); entry.has_value())
+        return entry->environment.origin;
+    return page.client().page_did_request_blob_url_entry_origin(utf16_string_from_url_ascii(url.serialize(URL::ExcludeFragment::Yes)));
+}
+
 // The entry as this process's own store has it, for callers that need the object itself and not a copy of its bytes.
 Optional<BlobURLEntry const&> local_blob_url_entry(URL::URL const& url)
 {
@@ -221,6 +232,18 @@ Optional<Utf16String> add_url_for_blob_of_revoked_url(DOM::Document& document, U
     auto& settings = document.relevant_settings_object();
     entry->environment_policy_container = settings.policy_container()->serialize();
     return page.client().page_did_add_blob_url_entry(settings, *entry).map([](auto const& added_entry) { return added_entry.url; });
+}
+
+// Called by Bindings/Rust/src/page/page.rs.
+extern "C" void web_page_blob_url_entry_origin(Page&, URL::FFI::RustUrl const*, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
+
+// Calls on_origin with the origin of the environment of the blob URL entry of the URL, if it has one.
+void web_page_blob_url_entry_origin(Page& page, URL::FFI::RustUrl const* rust_url, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*))
+{
+    URL::URL url;
+    url.set_from_rust(*rust_url);
+    if (auto entry_origin = blob_url_entry_origin(page, url); entry_origin.has_value())
+        URL::RustIntegration::lend_origin_to_ffi(*entry_origin, [&](auto const& ffi_origin) { on_origin(origin, &ffi_origin); });
 }
 
 }

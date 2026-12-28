@@ -50,6 +50,7 @@ pub(crate) fn producer_kinds(producer: PaintProducer) -> SmallVec<[ProducerKind;
         PaintProducer::SvgBoxForeground => smallvec::smallvec![Svg],
         PaintProducer::ScopePreamble => smallvec::smallvec![ScopePreamble],
         PaintProducer::ForegroundHitTest => SmallVec::new(),
+        PaintProducer::FirstLineBackground => smallvec::smallvec![FirstLineBackground],
         PaintProducer::ForegroundCommands => smallvec::smallvec![DrawForeground],
         PaintProducer::InlinePiece(index) => smallvec::smallvec![InlinePiece(index)],
         PaintProducer::TextFragment(index) => smallvec::smallvec![TextFragment(index)],
@@ -893,7 +894,7 @@ mod tests {
 
         fn take_run_chunk(&mut self) -> Option<Arc<RecordedChunk>> {
             let chunk = self.output.take_chunk();
-            (!chunk.records.is_empty()).then(|| RecordedChunk::new(chunk, false, Box::default()))
+            (!chunk.records.is_empty()).then(|| RecordedChunk::new(chunk, false))
         }
 
         fn bound_of_item(&mut self, _scope: PaintScope, item: PaintOrderItem) -> Option<InkBound> {

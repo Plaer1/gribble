@@ -19,6 +19,7 @@ use crate::css::css_pixels::{CssPixelPoint, CssPixels};
 use crate::css::style::hover_lane::{HoverBoxRebuild, HoverInstall, hover_row_generated_for};
 use crate::css::style::style_job::SealedStyleInputs;
 use crate::css::style::tree::StyleNodeID;
+use crate::html::hover_link::{DocumentHoverLinks, HoverLinkReporter, PageHoverLink};
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::tree_mutation::{HostCalls, OwedHostWork};
 use crate::painting::ffi::FfiChromeMetrics;
@@ -37,8 +38,9 @@ pub struct FfiHoverPlanInputs {
     pub chrome_metrics: FfiChromeMetrics,
     /// The cursor of the document's page, which the hover asks to show the cursor of what it hovers.
     pub page_cursor: FfiPageCursor,
-    /// What tells the document's page the link the hover is over.
-    pub link_reporter: FfiHoverLinkReporter,
+    /// The link of the document's page, which the hover tells of what it is over, and the links of the document.
+    pub page_hover_link: *const PageHoverLink,
+    pub document_hover_links: *const DocumentHoverLinks,
     /// The timings the host runs the effects of elements on without sampling them, as the compositor runs them: the
     /// element's style node, the effect's identity, and the timing, an `EffectTimingSnapshot`, by effect.
     pub effect_timing_nodes: *const u32,
@@ -56,26 +58,9 @@ pub struct FfiHoverPlanInputs {
     pub selection_drag_scrollport: crate::layout::svg_formatting_context::FfiFloatRect,
 }
 
-unsafe extern "C" {
-    /// Hands the render clock a pointer move over the compositor context of a same-process iframe's document, as the
-    /// compositor hands it those over the page's: the context, the position in the context's device pixels, or none
-    /// where the pointer left it, the buttons held, whether the compositor scrolled since the frame, and the input
-    /// event id. Any thread may call it, and it ignores a context it has no lane for.
-    safe fn web_render_clock_hand_pointer_move(
-        context: u64,
-        has_position: bool,
-        x: f32,
-        y: f32,
-        buttons: u32,
-        scrolled_since_frame: bool,
-        input_event_id: u64,
-    );
-}
-
 /// The cursors a page can ask its client to show, as Gfx::StandardCursor numbers them.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "the client shows the cursors that no CSS cursor maps to")]
 pub enum StandardCursor {
     None,
     Hidden,
@@ -145,7 +130,8 @@ pub(crate) fn standard_cursor_for_css_cursor(css_cursor: u8) -> StandardCursor {
     }
 }
 
-fn resolve_predefined_cursor(cursor: u8, shows_text: bool, writing_mode: u8) -> u8 {
+/// The CSS predefined cursor that `cursor` stands for over text, or over anything else.
+pub(crate) fn resolve_predefined_cursor(cursor: u8, shows_text: bool, writing_mode: u8) -> u8 {
     use crate::css::css_enums::{cursor_predefined, writing_mode};
     match cursor {
         cursor_predefined::AUTO if !shows_text => cursor_predefined::DEFAULT,
@@ -160,15 +146,6 @@ fn resolve_predefined_cursor(cursor: u8, shows_text: bool, writing_mode: u8) -> 
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_standard_cursor_for_css_cursor(
-    css_cursor: u8,
-    shows_text: bool,
-    writing_mode: u8,
-) -> StandardCursor {
-    standard_cursor_for_css_cursor(resolve_predefined_cursor(css_cursor, shows_text, writing_mode))
-}
-
 /// The cursor of a page, which the host hands a hover with its plan: what the page asks its client to show, and the
 /// calls that reach it from any thread. The cursor is retained for as long as a plan holds it.
 #[repr(C)]
@@ -179,6 +156,16 @@ pub struct FfiPageCursor {
     pub release: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
     /// Asks the page to show a cursor.
     pub request: Option<unsafe extern "C" fn(*const std::ffi::c_void, StandardCursor)>,
+}
+
+impl FfiPageCursor {
+    /// Asks the live cursor of the page to show `cursor`, as an event of the main thread does.
+    pub fn request_on_main_thread(&self, cursor: StandardCursor) {
+        if let Some(request) = self.request {
+            // SAFETY: C++ lends the live cursor of the page.
+            unsafe { request(self.cursor, cursor) };
+        }
+    }
 }
 
 /// The cursor of a page a plan holds a reference to.
@@ -219,87 +206,6 @@ impl Drop for PageCursor {
         if let Some(release) = self.0.release {
             // SAFETY: The reference was retained in `retained`, and is released once.
             unsafe { release(self.0.cursor) };
-        }
-    }
-}
-
-/// What tells a document's page the link a hover is over, which the host hands a hover with its plan: the calls that
-/// reach it from any thread. It is retained for as long as a plan holds it.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiHoverLinkReporter {
-    pub reporter: *const std::ffi::c_void,
-    pub retain: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
-    pub release: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
-    /// Whether the given style node is a link.
-    pub is_link: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool>,
-    /// Tells the page of the link the given style node is, or of no link where it is none.
-    pub report: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32, u64)>,
-    /// Tells the page that the pointer left the document, which ends the link it showed over the document.
-    pub withdraw: Option<unsafe extern "C" fn(*const std::ffi::c_void, u64)>,
-}
-
-/// What tells a document's page the link a hover is over, which a plan holds a reference to.
-struct HoverLinkReporter(FfiHoverLinkReporter);
-
-// SAFETY: The reporter takes calls from any thread, and is retained and released atomically.
-unsafe impl Send for HoverLinkReporter {}
-// SAFETY: As above.
-unsafe impl Sync for HoverLinkReporter {}
-
-impl HoverLinkReporter {
-    /// A reference to the reporter `ffi` names, or none where it names none.
-    ///
-    /// # Safety
-    ///
-    /// `ffi.reporter` must point at a live reporter, which `ffi.retain` and `ffi.release` reference, or be null.
-    unsafe fn retained(ffi: FfiHoverLinkReporter) -> Option<Self> {
-        if ffi.reporter.is_null()
-            || ffi.release.is_none()
-            || ffi.is_link.is_none()
-            || ffi.report.is_none()
-            || ffi.withdraw.is_none()
-        {
-            return None;
-        }
-        let retain = ffi.retain?;
-        // SAFETY: Guaranteed by the caller.
-        unsafe { retain(ffi.reporter) };
-        Some(Self(ffi))
-    }
-
-    /// Whether `element` is a link.
-    fn is_link(&self, element: StyleNodeID) -> bool {
-        // SAFETY: The reference keeps the reporter live.
-        self.0
-            .is_link
-            .is_some_and(|is_link| unsafe { is_link(self.0.reporter, element.raw()) })
-    }
-
-    /// Tells the page of the link `link` describes, as an element's lookup answers: the link, none for no link, and
-    /// nothing at all where only the host knows, which tells as it handles the move.
-    fn report(&self, link: Option<Option<StyleNodeID>>, input_event_id: u64) {
-        let (Some(link), Some(report)) = (link, self.0.report) else {
-            return;
-        };
-        // SAFETY: The reference keeps the reporter live.
-        unsafe { report(self.0.reporter, link.map_or(0, StyleNodeID::raw), input_event_id) };
-    }
-
-    /// Tells the page that the pointer left the document.
-    fn withdraw(&self, input_event_id: u64) {
-        if let Some(withdraw) = self.0.withdraw {
-            // SAFETY: The reference keeps the reporter live.
-            unsafe { withdraw(self.0.reporter, input_event_id) };
-        }
-    }
-}
-
-impl Drop for HoverLinkReporter {
-    fn drop(&mut self) {
-        if let Some(release) = self.0.release {
-            // SAFETY: The reference was retained in `retained`, and is released once.
-            unsafe { release(self.0.reporter) };
         }
     }
 }
@@ -351,8 +257,8 @@ impl HoverPlan {
     /// # Safety
     ///
     /// The effect timing arrays of `inputs` must point at `inputs.effect_timing_count` entries each, or be null,
-    /// `inputs.page_cursor` must name a live page cursor, or none, and `inputs.link_reporter` a live link reporter, or
-    /// none.
+    /// `inputs.page_cursor` must name a live page cursor, or none, and its links must be null or held by a live
+    /// page and document.
     pub(crate) unsafe fn from_ffi(inputs: &FfiHoverPlanInputs, scroll_offsets: Vec<FloatPoint>) -> Self {
         let effect_timings = if inputs.effect_timing_count == 0 {
             Vec::new()
@@ -384,7 +290,7 @@ impl HoverPlan {
             // SAFETY: Guaranteed by the caller.
             page_cursor: unsafe { PageCursor::retained(inputs.page_cursor) },
             // SAFETY: Guaranteed by the caller.
-            link_reporter: unsafe { HoverLinkReporter::retained(inputs.link_reporter) },
+            link_reporter: unsafe { HoverLinkReporter::retained(inputs.page_hover_link, inputs.document_hover_links) },
             effect_timings,
             selection_drag: super::selection::SelectionDrag::new(
                 inputs.selection_drag_anchor,
@@ -499,15 +405,9 @@ impl HoverPlan {
 /// Hands the render clock the pointer move `pointer` over the compositor context `context`, at `position` in its device
 /// pixels, or out of it.
 fn hand_pointer_to_context(context: u64, position: Option<FloatPoint>, pointer: PendingPointer) {
-    let position_or_origin = position.unwrap_or(FloatPoint { x: 0.0, y: 0.0 });
-    web_render_clock_hand_pointer_move(
-        context,
-        position.is_some(),
-        position_or_origin.x,
-        position_or_origin.y,
-        pointer.buttons,
-        pointer.scrolled_since_frame,
-        pointer.input_event_id,
+    super::render_clock::hand_pointer_move(
+        libcompositing_rust::display_list::commands::CompositorContextId(context),
+        PendingPointer { position, ..pointer },
     );
 }
 
@@ -810,17 +710,17 @@ fn monotonic_milliseconds() -> f64 {
         .map_or(0.0, |time| time.as_secs_f64() * 1000.0)
 }
 
-/// The transform reference box of the box of the element `node` names, as the frame the lane presented last laid it
-/// out, if it has one.
-pub(super) fn transform_reference_box(
+/// The size of the transform reference box of the box of the element `node` names, as the frame the lane presented last
+/// laid it out, if it has one.
+pub(super) fn transform_reference_box_size(
     arena: &crate::layout::LayoutNodeArena,
     node: StyleNodeID,
-) -> Option<crate::css::css_pixels::CssPixelRect> {
+) -> Option<crate::css::css_pixels::CssPixelSize> {
     let row = arena.bound_row(node);
     if row.is_invalid() {
         return None;
     }
-    crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), row)
+    crate::painting::ffi::committed_transform_reference_box_size(&arena.paintable_rows(), row)
 }
 
 impl Lane {
@@ -1120,7 +1020,7 @@ impl Lane {
                     &mut composed_beside,
                     arena.may_have_scroll_snap_areas(),
                     timestamp,
-                    |node| transform_reference_box(arena, node),
+                    |node| transform_reference_box_size(arena, node),
                     |node| self.lane_transitions(node),
                 )
             };
@@ -1438,8 +1338,8 @@ impl Lane {
                 }
                 false => tree,
             };
-            let absolute_rects = std::cell::RefCell::default();
-            let source = PaintSource::over_rows(&frame.rows, &absolute_rects);
+            let page_rects = std::cell::RefCell::default();
+            let source = PaintSource::over_rows(&frame.rows, &page_rects);
             let offsets = self.scroll_offsets_on_screen(&source, &frame.visual_context, &plan);
             let callbacks =
                 FfiHitTestQueryCallbacks::sealed(plan.device_pixels_per_css_pixel, &offsets, plan.chrome_metrics);
@@ -1472,12 +1372,13 @@ impl Lane {
                     .navigable_container()
                     .filter(|facts| facts.has_composited_context)?;
                 let container = source.node(item.paintable)?.style_node?;
-                let origin = crate::painting::paintable_geometry::absolute_rect(&source, item.paintable);
+                let origin = crate::painting::paintable_geometry::page_rect(&source, item.paintable).location();
+                let position = hit.page_point.offset_from(origin);
                 nested = Some((
                     facts.composited_context_id,
                     FloatPoint {
-                        x: (hit.local_point.x - origin.x).to_float() * ratio,
-                        y: (hit.local_point.y - origin.y).to_float() * ratio,
+                        x: position.x.to_float() * ratio,
+                        y: position.y.to_float() * ratio,
                     },
                     container,
                 ));
@@ -1486,7 +1387,7 @@ impl Lane {
             if kind == NodeKind::ImageBox && frame.image_map_areas.has_areas(item.paintable) {
                 return None;
             }
-            let resolved = crate::painting::hit_test::resolve::resolve_hit(&source, &hit.item, hit.local_point);
+            let resolved = crate::painting::hit_test::resolve::resolve_hit(&source, &hit.item, hit.page_point);
             let (target, cursor_target) = if kind == NodeKind::Viewport {
                 plan.style.as_ref().map(|&(root, _)| (root, root))
             } else {
@@ -1649,13 +1550,14 @@ impl Lane {
             let (Some(facts), Some(container)) = (facts, arena.dom_node_style_node(paintable)) else {
                 return Ok(HoverTarget::Unchanged);
             };
-            let origin = crate::painting::paintable_geometry::absolute_rect(arena, paintable);
+            let origin = crate::painting::paintable_geometry::page_rect(arena, paintable).location();
+            let position = topmost.page_point.offset_from(origin);
             return Ok(HoverTarget::Nested {
                 container,
                 context: facts.composited_context_id,
                 position: FloatPoint {
-                    x: (topmost.local_point.x - origin.x).to_float() * pixel_ratio,
-                    y: (topmost.local_point.y - origin.y).to_float() * pixel_ratio,
+                    x: position.x.to_float() * pixel_ratio,
+                    y: position.y.to_float() * pixel_ratio,
                 },
             });
         }
@@ -1663,7 +1565,7 @@ impl Lane {
         if paintable_kind == NodeKind::ImageBox && arena.image_map_areas().has_areas(paintable) {
             return Err(HoverDeclined::Unmoved("an image map"));
         }
-        let resolved = crate::painting::hit_test::resolve::resolve_hit(arena, item, topmost.local_point);
+        let resolved = crate::painting::hit_test::resolve::resolve_hit(arena, item, topmost.page_point);
         let identity = if paintable_kind == NodeKind::Viewport {
             // The viewport stands for the document, and a hit that falls through to it hits the root element, the root
             // of the style updates the hover takes its own with. The cursor is the viewport's, as the host's is.
@@ -1833,7 +1735,7 @@ fn cursor_for_hit(state: &mut RenderState, hit: CursorHit) -> Option<u8> {
 }
 
 /// Hands the clock lanes of `host`'s document that the pointer rests where the compositor's animations move what is
-/// under it, ticks them at `frame_time_nanoseconds`, and waits as [`document_host_inject_pointer`] does. For a test.
+/// under it, ticks them at `frame_time_nanoseconds`, and waits as [`inject_pointer_for_testing`] does. For a test.
 pub(crate) fn inject_pointer_rest_for_testing(host: &crate::render_state::DocumentHost, frame_time_nanoseconds: i64) {
     super::settle_lanes_for_testing();
     host.clock_ticks().inject_pointer_rest(frame_time_nanoseconds);
@@ -1843,13 +1745,7 @@ pub(crate) fn inject_pointer_rest_for_testing(host: &crate::render_state::Docume
 /// Hands the clock lanes of `host`'s document a pointer move to `x`, `y` in device pixels, as the compositor would,
 /// beside the mouse event with the input event id `input_event_id`, or none for 0, which the next tick hovers. For a
 /// test, whose clock ticks only where it injects them.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_move_pointer(
-    host: &crate::render_state::DocumentHost,
-    x: f32,
-    y: f32,
-    input_event_id: u64,
-) {
+pub(crate) fn move_pointer_for_testing(host: &crate::render_state::DocumentHost, x: f32, y: f32, input_event_id: u64) {
     let _ = host.clock_ticks().pointer_moved(PendingPointer {
         position: Some(FloatPoint { x, y }),
         buttons: 0,
@@ -1861,8 +1757,7 @@ pub extern "C" fn document_host_move_pointer(
 /// Hands the clock lanes of `host`'s document a pointer move to `x`, `y` in device pixels, with `buttons` held, beside the
 /// mouse event with the input event id `input_event_id`, or none for 0, ticks them at `frame_time_nanoseconds`, and waits
 /// until the Render thread has run the tick and the Paint thread the recording of the frame it presents. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_inject_pointer(
+pub(crate) fn inject_pointer_for_testing(
     host: &crate::render_state::DocumentHost,
     x: f32,
     y: f32,
@@ -1884,7 +1779,7 @@ pub extern "C" fn document_host_inject_pointer(
 }
 
 /// Hands the clock lanes of `host`'s document the pointer leaving it, ticks them at `frame_time_nanoseconds`, and waits
-/// as [`document_host_inject_pointer`] does. For a test.
+/// as [`inject_pointer_for_testing`] does. For a test.
 pub(crate) fn inject_pointer_left_for_testing(host: &crate::render_state::DocumentHost, frame_time_nanoseconds: i64) {
     super::settle_lanes_for_testing();
     host.clock_ticks().inject_pointer(

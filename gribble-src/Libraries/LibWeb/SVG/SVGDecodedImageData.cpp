@@ -7,7 +7,7 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibAudio/RecordStream.h>
-#include <LibCompositing/DisplayList/RegisteredImageFrames.h>
+#include <LibCompositing/RustFFI.h>
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
@@ -52,10 +52,27 @@ extern "C" {
 HTML::DecodedImageData* web_rust_decoded_image_data_create_vector(SVGSVGElement&);
 }
 
-static GC::Ref<SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host_page)
+static GC::WeakHashMap<Page, SVGPageClient>& shared_svg_page_clients()
 {
     static NeverDestroyed<GC::WeakHashMap<Page, SVGPageClient>> page_clients;
-    if (auto* page_client = page_clients->get(host_page))
+    return *page_clients;
+}
+
+void redraw_svg_images_for_environment_change(Page& host_page, DOM::StyleEnvironmentChange changes)
+{
+    GC::Ptr<SVGPageClient> page_client = shared_svg_page_clients().get(host_page);
+    if (!page_client)
+        return;
+    // NB: The SVG page hosts the images that its images draw themselves.
+    redraw_svg_images_for_environment_change(page_client->page(), changes);
+    page_client->record_style_environment_change(changes);
+    page_client->request_frame();
+}
+
+static GC::Ref<SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host_page)
+{
+    auto& page_clients = shared_svg_page_clients();
+    if (auto* page_client = page_clients.get(host_page))
         return *page_client;
 
     auto page_client = SVGPageClient::create(*host_page);
@@ -63,7 +80,7 @@ static GC::Ref<SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host
     page->set_is_scripting_enabled(false);
     page_client->m_svg_page = page.ptr();
     page->set_top_level_traversable(HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {}));
-    page_clients->set(host_page, page_client);
+    page_clients.set(host_page, page_client);
     return page_client;
 }
 
@@ -139,7 +156,7 @@ NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, U
     auto page_client = shared_svg_page_client_for_page(host_page);
     auto& page = page_client->page();
 
-    auto document = DOM::XMLDocument::create(page, page_client->window(), url);
+    auto document = DOM::Document::create<DOM::XMLDocument>(page, page_client->window(), url);
     document->set_content_type("image/svg+xml"_utf16_fly_string);
     document->set_encoding(Utf16String::from_utf8(encoding));
     document->set_origin(URL::Origin::create_opaque());
@@ -299,6 +316,11 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     document.set_needs_media_query_evaluation();
     Layout::ForcedReadScope read { document };
     document.update_layout(DOM::UpdateLayoutReason::SVGDecodedImageDataRender);
+    // NB: No rendering update determines which elements with content-visibility: auto are relevant to the user here.
+    if (document.has_boxes_with_auto_content_visibility()) {
+        DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(&document);
+        document.update_layout(DOM::UpdateLayoutReason::SVGDecodedImageDataRender);
+    }
     // Only native themes transform individual SVG paint roles.
     auto recording_config = key.paint_config.native_appearance_theme.has_value() ? key.paint_config : HTML::PaintConfig {};
     if (!document.record_display_list(read, recording_config, Painting::PaintCommandCacheMode::ReadWrite))
@@ -307,7 +329,9 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     VERIFY(document.has_committed_viewport_box());
     auto* host = document.layout_node_arena().host();
     if (!document.decoded_svg_holds_foreign_content()) {
-        Layout::RustFFI::render_state_keep_last_recording_as_vector_image(host, read, &ffi_key);
+        // NB: A document whose style follows the viewport, or that animates, needs more than a layout at another size.
+        bool only_host_renders = document.style_follows_viewport(read) || document.has_associated_animations() || document.has_boxes_with_auto_content_visibility();
+        Layout::RustFFI::render_state_keep_last_recording_as_vector_image(&document, host, read, &ffi_key, only_host_renders);
         return host;
     }
 
@@ -394,7 +418,7 @@ i8 web_svg_image_classify_for_force_dark(SVGSVGElement& root, i32 css_width, i32
         auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
         if (frame.is_error())
             return -1;
-        verdict = Compositing::classify_image_frame_for_force_dark(frame.value()).as_image ? 1 : 0;
+        verdict = Compositing::RustFFI::ladybird_web_force_dark_should_filter_image(&frame.value()) ? 1 : 0;
     }
     Layout::RustFFI::render_state_set_vector_image_force_dark(host, &ffi_key, verdict != 0);
     return verdict;
@@ -424,6 +448,12 @@ void SVGPageClient::visit_edges(Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_host_page);
     visitor.visit(m_svg_page);
+}
+
+void SVGPageClient::record_style_environment_change(DOM::StyleEnvironmentChange changes)
+{
+    for (auto& svg_image_data : m_svg_image_data)
+        svg_image_data.svg_document().record_style_environment_change(changes);
 }
 
 void SVGPageClient::register_svg_image_data(HTML::DecodedImageData& svg_image_data)

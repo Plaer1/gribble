@@ -15,8 +15,7 @@ ErrorOr<NonnullRefPtr<PartitionedRequestServerClient>> PartitionedRequestServerC
     if (!Application::the().has_request_server_manager())
         return Error::from_string_literal("RequestServer is not available");
     auto connection = TRY(RequestServerManager::the().connect_navigation_client(session, sites, performance_owner, frame));
-    auto transport = TRY(connection.handle.create_transport());
-    auto client = make_ref_counted<Requests::RequestClient>(move(transport), connection.client_id);
+    auto client = TRY(connection.end.connect<Requests::RequestClient>(connection.client_id));
     return adopt_ref(*new PartitionedRequestServerClient(move(client), connection.client_id, move(sites)));
 }
 

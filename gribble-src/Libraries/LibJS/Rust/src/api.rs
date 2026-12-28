@@ -27,9 +27,9 @@ pub use crate::embedding::abi_types::{
     JSSourceCode, completion_from_abi, completion_into_abi, object_from_abi, vm_from_abi,
 };
 pub use crate::embedding::async_wait::{AsyncWaitHostHooks, AsyncWaitQueue};
-pub use crate::embedding::compile::{EmbedderCompiledProgram, EmbedderProgram, clear_jit_hints};
+pub use crate::embedding::compile::{EmbedderCompiledProgram, EmbedderProgram, HintSource, clear_jit_hints};
 pub use crate::embedding::completion::{log_exception_if_enabled, set_log_all_exceptions};
-pub use crate::embedding::function::functions_share_code;
+pub use crate::embedding::function::{compile_function_now, functions_share_code};
 pub use crate::embedding::host::hook_arguments::{
     append_to_sink_of_hook, get_cache_metadata_lent_to_hook, lookup_phase_lent_to_hook, property_descriptor_for_hook,
     property_descriptor_lent_to_hook, property_key_lent_to_hook, set_cache_metadata_lent_to_hook,
@@ -74,11 +74,11 @@ pub use crate::layout::host_class::{
     JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
 pub use crate::layout::host_object::{JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET};
-pub use crate::layout::member::Member;
+pub use crate::layout::member::{Member, NullableMember};
+pub use crate::layout::member::{RecordedCell, RecordedOnceCell};
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
 pub use crate::parser_error::ParserError;
-pub use crate::raw_native;
 pub use crate::runtime::abstract_operations::{
     CanonicalIndexMode, call, can_be_held_weakly, canonical_numeric_index_string, construct,
     create_list_from_array_like, get_function_realm, length_of_array_like, max_js_string_length,
@@ -91,6 +91,7 @@ pub use crate::runtime::array_buffer::{
     ArrayBuffer, DataBlock, DataBlockStorage, ExternalPrimitiveStorage, Order as ArrayBufferOrder, OutOfMemory,
     OwnedBackingStore, Shared as ArrayBufferShared, clone_array_buffer, create_byte_data_block, detach_array_buffer,
 };
+pub use crate::runtime::array_iterator::{iterated_array_like_element, packed_array_iteration_is_unobservable};
 pub use crate::runtime::async_generator::AsyncGenerator;
 pub use crate::runtime::big_int::BigInt;
 pub use crate::runtime::big_int_object::BigIntObject;
@@ -105,7 +106,10 @@ pub use crate::runtime::data_view::{
     DataView, DataViewWithBufferWitness, get_view_byte_length, is_view_out_of_bounds,
     make_data_view_with_buffer_witness_record,
 };
-pub use crate::runtime::date::{Date, clear_system_time_zone_cache, make_date, make_day, make_time, time_clip};
+pub use crate::runtime::date::{
+    Date, clear_system_time_zone_cache, date_from_time, hour_from_time, local_time, make_date, make_day, make_time,
+    min_from_time, month_from_time, sec_from_time, time_clip, year_from_time,
+};
 pub use crate::runtime::environment::InitializeBindingHint;
 pub use crate::runtime::error::{Error, ErrorKind};
 pub use crate::runtime::error_data::{CompactTraceback, ErrorData, ErrorDataCell, StackFrameSyntax};
@@ -122,7 +126,6 @@ pub use crate::runtime::iterator::{
 };
 pub use crate::runtime::job_callback::JobCallback;
 pub use crate::runtime::json_object::JSONObject;
-pub use crate::runtime::json_text_parser::parse_json_text;
 pub use crate::runtime::map::Map;
 pub use crate::runtime::map_iterator::MapIterator;
 pub use crate::runtime::module::{Module, finish_loading_imported_module};
@@ -133,7 +136,7 @@ pub use crate::runtime::native_function::{DirectGetterFunction, NativeFunction, 
 pub use crate::runtime::number_object::NumberObject;
 pub use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, IntegrityLevel, NativeIntrinsicAccessor, Object,
-    PropertyKind, PropertyLookupPhase, ShouldThrowExceptions,
+    PropertyKind, PropertyLookupPhase, SetResult, ShouldThrowExceptions,
 };
 pub use crate::runtime::object_environment::ObjectEnvironment;
 pub use crate::runtime::primitive_string::PrimitiveString;
@@ -143,7 +146,7 @@ pub use crate::runtime::promise_capability::{PromiseCapability, new_promise_capa
 pub use crate::runtime::promise_jobs::PromiseJob;
 pub use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 pub use crate::runtime::property_descriptor::{PropertyDescriptor, from_property_descriptor, to_property_descriptor};
-pub use crate::runtime::property_key::PropertyKey;
+pub use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 pub use crate::runtime::proxy_object::ProxyObject;
 pub use crate::runtime::realm::{Realm, SharedArrayBufferBinding};
 pub use crate::runtime::regexp_object::{RegExpObject, regexp_create};
@@ -172,12 +175,15 @@ pub use crate::standard_output;
 pub use crate::terminal::escape_for_terminal;
 pub use crate::token::TokenCategory;
 pub use crate::tokenize::{SourceToken, tokenize};
+pub use crate::unicode::intl::parse_unicode_locale_id;
 pub use crate::utf16::{
     Utf16Display, Utf16StringBuilder, Utf16View, to_well_formed, utf16_formatted, utf16_from_wtf8,
     utf16_string_external_memory_size,
 };
 pub use crate::utilities::js::{error_code_to_string, system_error_string};
+pub use crate::{raw_native, raw_native_returning_result};
 pub use libgc_api::{Trace, Visitor};
 pub use libjs_abi::direct_getter::{
-    DirectGetter, DirectGetterClass, DirectIndexedGetter, FixedIndexedStorage, WrapperOffsets,
+    ClassIdRange, DirectGetter, DirectGetterClass, DirectIndexedGetter, FixedIndexedStorage, WrapperOffsets,
 };
+pub use libjs_abi::host_member::{HostAddress, HostMember, HostMemberKind, HostReceiver, NodeClassIds};

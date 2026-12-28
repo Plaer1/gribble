@@ -15,10 +15,10 @@ use super::generated_image::GeneratedImage;
 use super::layout_node_arena::{FfiStyleRecordHostCallbacks, ShellFactory};
 use super::node_data::{NodeKind, NodeSlotId};
 use super::style_images::StyleImages;
-use super::trace::DescribeNode;
 use super::update_layout::FfiLayoutUpdateHostCallbacks;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::painting::host::{FfiGeometryHostCallbacks, FfiPaintPreparationHostCallbacks};
+use libgc_api::WeakImpl;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -42,8 +42,8 @@ pub(crate) struct HostTables {
     pub(crate) geometry_host: Cell<Option<FfiGeometryHostCallbacks>>,
     /// What preparing the paint and hit testing properties asks of the document, and tells it.
     pub(crate) paint_preparation_host: Cell<Option<FfiPaintPreparationHostCallbacks>>,
-    /// How the host names a node a layout trace mentions, set when tracing begins.
-    pub(super) layout_trace_describe_node: Cell<Option<DescribeNode>>,
+    /// The document, once a trace of its layout began, for naming the boxes the trace mentions.
+    pub(super) layout_traced_document: RefCell<Option<WeakImpl>>,
     /// The image of generated content each row whose image comes from its style owns, made for the
     /// row and destroyed when the row is freed.
     pub(super) owned_image_providers: RefCell<HashMap<NodeSlotId, Box<GeneratedImage>>>,
@@ -167,6 +167,10 @@ impl HostTables {
 
     /// Drops the images the style of `slot` asks for, if any.
     pub(crate) fn drop_style_images(&self, slot: NodeSlotId) {
+        // OPTIMIZATION: Every row that is freed comes here, and most documents have no such images.
+        if self.style_images.borrow().is_empty() {
+            return;
+        }
         // NB: The images drop their client set as they go, which never re-enters the arena.
         let images = self.style_images.borrow_mut().remove(&slot);
         drop(images);
@@ -197,6 +201,18 @@ impl ArenaHandle {
             arena: self.arena.fork(engine),
             layout_scratch: self.layout_scratch.fork(),
         }
+    }
+
+    /// A fork of this fork that shares no row with it or with the arena it was made from, linked to `engine`, the detached
+    /// fork of its style engine. A fork of a fork takes rows of its own, but for the memos of the layout passes, which it
+    /// starts without.
+    pub(crate) fn detached_fork(&self, engine: crate::css::style::StyleEngineHandle) -> Self {
+        let mut fork = Self {
+            arena: self.arena.fork(engine),
+            layout_scratch: Default::default(),
+        };
+        fork.layout_scratch.apply_memo_invalidations(&mut fork.arena);
+        fork
     }
 
     /// Lets go of what the layout passes work in, for a document that has not laid out in a while.

@@ -5,7 +5,6 @@
  */
 
 use core::cell::RefCell;
-use liballocator::Vector;
 use std::collections::HashSet;
 
 use ak::Utf16String;
@@ -14,7 +13,6 @@ use libjs_abi::Builtin;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::gc::class::{GcCell, define_cell};
-use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::{IndexedStorageKind, Object};
@@ -24,7 +22,7 @@ use crate::runtime::abstract_operations::{
     call_function_object, checked_js_string_length_sum, construct, get_function_realm, length_of_array_like,
     max_js_string_length,
 };
-use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, compare_array_elements, sort_indexed_properties};
+use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, compare_strings, sort_indexed_properties};
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
@@ -34,11 +32,13 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::{PropertyKind, ShouldThrowExceptions, define_object_class};
+use crate::runtime::object_prototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
+use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::value::{PreferredType, append_number_to_string, is_strictly_equal, same_value_zero};
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
@@ -70,7 +70,6 @@ fn see_object_unless_seen(object: Gc<Object>) -> Option<UnseeObjectGuard> {
 }
 
 /// Whether a join sees `object`: whether a join of it is running.
-#[cfg(feature = "jit")]
 fn is_object_seen(object: Gc<Object>) -> bool {
     let object_address = object.as_ptr().addr();
     ARRAY_JOIN_SEEN_OBJECTS.with_borrow(|seen_objects| seen_objects.contains(&object_address))
@@ -132,6 +131,8 @@ fn clamp(value: f64, min: f64, max: f64) -> f64 {
     }
     value
 }
+
+static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::to_string);
 
 /// The native functions of Array.prototype.concat, includes, indexOf, join, pop, push, reverse, shift, slice, splice
 /// and unshift, which JIT code knows.
@@ -219,7 +220,7 @@ impl ArrayPrototype {
         define_native_function(&names.toReversed, raw_native!(ArrayPrototype::to_reversed), 0);
         define_native_function(&names.toSorted, raw_native!(ArrayPrototype::to_sorted), 1);
         define_native_function(&names.toSpliced, raw_native!(ArrayPrototype::to_spliced), 2);
-        define_native_function(&names.toString, raw_native!(ArrayPrototype::to_string), 0);
+        define_native_function(&names.toString, TO_STRING_FUNCTION, 0);
         define_native_function(&names.unshift, UNSHIFT_FUNCTION, 1);
         define_native_function(&names.values, VALUES_FUNCTION, 0);
         define_native_function(&names.with, raw_native!(ArrayPrototype::with), 2);
@@ -333,7 +334,8 @@ impl ArrayPrototype {
                 total_length += u64::from(argument_array.indexed_array_like_size());
             }
 
-            if all_fast_path_arguments && total_length <= u64::from(u32::MAX) {
+            if all_fast_path_arguments && let Ok(total_length) = u32::try_from(total_length) {
+                result_array.reserve_packed_elements(total_length);
                 let append_array = |source: &Array| {
                     if source.indexed_storage_kind() == IndexedStorageKind::Packed {
                         result_array.indexed_append_packed_elements_of(source);
@@ -638,6 +640,9 @@ impl ArrayPrototype {
         if let Some(result) = packed_array_includes(this_object, length, value_to_find, from_index) {
             return Ok(result);
         }
+        if let Some(index) = host_object_index_of(this_object, length, value_to_find, from_index) {
+            return Ok(Value::from_bool(index != Value::from_i32(-1)));
+        }
         for i in from_index..length {
             let element = this_object.get(vm, &property_key(i))?;
             if same_value_zero(element, value_to_find) {
@@ -677,6 +682,9 @@ impl ArrayPrototype {
 
         if let Some(result) = packed_array_index_of(object, length, search_element, k) {
             return Ok(result);
+        }
+        if let Some(index) = host_object_index_of(object, length, search_element, k) {
+            return Ok(index);
         }
 
         // 10. Repeat, while k < len,
@@ -728,7 +736,7 @@ impl ArrayPrototype {
         };
         let separator = separator.as_ref().map_or(Utf16View::Ascii(b","), Utf16View::of_string);
 
-        if let Some(result) = join_primitive_elements(this_object, length, separator) {
+        if let Some(result) = join_elements_without_running_code(vm, this_object, length, separator) {
             return Ok(Value::from_string(PrimitiveString::create(vm, result)));
         }
 
@@ -1083,20 +1091,18 @@ impl ArrayPrototype {
         }
 
         if comparator.is_undefined()
-            && let Some(result) = sort_packed_strings(vm, object, length)
+            && let Some(result) = sort_packed_strings(object, length)
         {
             return Ok(result);
         }
 
         // 5. Let sortCompare be a new Abstract Closure with parameters (x, y) that captures comparator and performs the following steps when called:
-        let comparator_function = (!comparator.is_undefined()).then(|| comparator.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareArrayElements(x, y, comparator).
-            compare_array_elements(vm, x, y, comparator_function)
-        };
+        //    a. Return ? CompareArrayElements(x, y, comparator).
+        // NB: sort_indexed_properties() makes it from the comparator.
+        let comparator = (!comparator.is_undefined()).then(|| comparator.as_function());
 
         // 6. Let sortedList be ? SortIndexedProperties(obj, length, sortCompare, skip-holes).
-        let sorted_list = sort_indexed_properties(vm, &object, length, &sort_compare, Holes::SkipHoles)?;
+        let sorted_list = sort_indexed_properties(vm, &object, length, comparator, Holes::SkipHoles)?;
 
         // 7. Let itemCount be the number of elements in sortedList.
         let item_count = sorted_list.len() as u64;
@@ -1108,8 +1114,9 @@ impl ArrayPrototype {
             && array.is_simple_packed_array()
             && u64::from(array.indexed_packed_elements_span_size()) == length
         {
-            for (index, value) in sorted_list.values().iter().enumerate() {
-                array.set_packed_indexed_element(index as u32, *value);
+            // SAFETY: Copying the values runs no code and collects no garbage.
+            unsafe {
+                array.change_indexed_packed_elements(|elements| elements.copy_from_slice(&sorted_list.values()));
             }
             return Ok(Value::from_object(object));
         }
@@ -1407,7 +1414,7 @@ impl ArrayPrototype {
         let separator = Utf16View::Ascii(b",");
 
         // 4. Let R be the empty String.
-        let mut builder = Vector::new();
+        let mut builder = Utf16StringBuilder::new();
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -1415,7 +1422,13 @@ impl ArrayPrototype {
             // a. If k > 0, then
             if i > 0 {
                 // i. Set R to the string-concatenation of R and separator.
-                separator.append_to(&mut builder);
+                checked_js_string_length_sum(
+                    vm,
+                    builder.len(),
+                    separator.length_in_code_units(),
+                    ErrorType::StringSizeMustNotOverflow,
+                )?;
+                builder.append(separator);
             }
 
             // b. Let nextElement be ? Get(array, ! ToString(k)).
@@ -1427,8 +1440,14 @@ impl ArrayPrototype {
                 let locale_string_result = value.invoke(vm, &NAMES.toLocaleString, &[locales, options])?;
 
                 // ii. Set R to the string-concatenation of R and S.
-                let string = locale_string_result.to_utf16_string(vm)?;
-                Utf16View::of_string(&string).append_to(&mut builder);
+                let string = locale_string_result.to_primitive_string(vm)?;
+                checked_js_string_length_sum(
+                    vm,
+                    builder.len(),
+                    string.length_in_utf16_code_units(),
+                    ErrorType::StringSizeMustNotOverflow,
+                )?;
+                builder.append(string.utf16_string_view());
             }
 
             // d. Increase k by 1.
@@ -1437,7 +1456,7 @@ impl ArrayPrototype {
         // 7. Return R.
         Ok(Value::from_string(PrimitiveString::create(
             vm,
-            Utf16String::from_utf16(&builder),
+            builder.to_utf16_string(),
         )))
     }
 
@@ -1499,14 +1518,12 @@ impl ArrayPrototype {
         let array = Array::create(vm, realm, length, None)?;
 
         // 5. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
-        let comparefn_function = (!comparefn.is_undefined()).then(|| comparefn.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareArrayElements(x, y, comparefn).
-            compare_array_elements(vm, x, y, comparefn_function)
-        };
+        //    a. Return ? CompareArrayElements(x, y, comparefn).
+        // NB: sort_indexed_properties() makes it from the comparator.
+        let comparefn = (!comparefn.is_undefined()).then(|| comparefn.as_function());
 
         // 6. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
-        let sorted_list = sort_indexed_properties(vm, &object, length, &sort_compare, Holes::ReadThroughHoles)?;
+        let sorted_list = sort_indexed_properties(vm, &object, length, comparefn, Holes::ReadThroughHoles)?;
 
         // 7. Let j be 0.
         // 8. Repeat, while j < len,
@@ -1670,7 +1687,7 @@ impl ArrayPrototype {
         let array = vm.this_value().to_object(vm)?;
 
         // 2. Let func be ? Get(array, "join").
-        let mut func = array.get(vm, &NAMES.join)?;
+        let mut func = special_property_cache::get(vm, &array, SpecialPropertyKey::Join)?;
 
         // 3. If IsCallable(func) is false, set func to the intrinsic function %Object.prototype.toString%.
         if !func.is_function() {
@@ -2022,7 +2039,8 @@ pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Op
     let packed = |array: &Gc<Array>| array.shape() == shape && is_simple_packed_or_empty_array(array);
     let left = receiver.as_object().downcast::<Array>().filter(packed)?;
     let right = argument.as_object().downcast::<Array>().filter(packed)?;
-    left.indexed_array_like_size()
+    let total_length = left
+        .indexed_array_like_size()
         .checked_add(right.indexed_array_like_size())?;
     if !realm_watchpoints::array_species_is_unchanged(vm, realm)
         || !realm_watchpoints::array_prototypes_have_no_is_concat_spreadable(vm, realm)
@@ -2031,6 +2049,7 @@ pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Op
     }
 
     let result = Array::create(vm, realm, 0, None).must();
+    result.reserve_packed_elements(total_length);
     for source in [left, right] {
         if source.indexed_storage_kind() == IndexedStorageKind::Packed {
             result.indexed_append_packed_elements_of(&source);
@@ -2098,6 +2117,16 @@ fn packed_array_includes(object: Gc<Object>, length: u64, search_element: Value,
     ))
 }
 
+/// Array.prototype.indexOf of a host object of `length` elements from `k` on, if it knows where it has the object
+/// `search_element`, or `None` for other objects and values.
+fn host_object_index_of(object: Gc<Object>, length: u64, search_element: Value, k: u64) -> Option<Value> {
+    if !search_element.is_object() {
+        return None;
+    }
+    let indices = u32::try_from(k).ok()?..u32::try_from(length).ok()?;
+    object.index_of_object_without_reading(search_element.as_object(), indices)
+}
+
 /// `array.indexOf(search_element, from_index)` (with `includes` set, `array.includes(...)`) of an empty array or of a
 /// simple packed array, which runs no code, or `None` for other objects.
 #[cfg(feature = "jit")]
@@ -2133,11 +2162,16 @@ fn join_builder(length: u64, separator: Utf16View) -> Utf16StringBuilder {
 }
 
 /// Array.prototype.join of `length` elements of an object with `separator`: the empty string if there are none, and
-/// for a simple packed array whose elements are all strings, numbers, booleans, undefined or null, whose ToString runs
-/// no code, the string of its elements, or `None` for other objects and elements, and for results longer than a
-/// string can be, for which the builtin throws.
+/// for a simple packed array whose elements are all strings, numbers, booleans, undefined, null or objects that are
+/// known to convert to a string without running code, the string of its elements, or `None` for other objects and
+/// elements, and for results longer than a string can be, for which the builtin throws.
 // OPTIMIZATION: The result is the same string the steps of the builtin make, without a Get of each element.
-fn join_primitive_elements(object: Gc<Object>, length: u64, separator: Utf16View) -> Option<Utf16String> {
+fn join_elements_without_running_code(
+    vm: &Vm,
+    object: Gc<Object>,
+    length: u64,
+    separator: Utf16View,
+) -> Option<Utf16String> {
     // NB: The steps get no element of an object of length 0, whatever storage it has, like an empty array that never
     //     had elements.
     if length == 0 {
@@ -2150,47 +2184,67 @@ fn join_primitive_elements(object: Gc<Object>, length: u64, separator: Utf16View
             if elements.len() as u64 != length {
                 return None;
             }
-            // NB: Decline before copying anything where the result could pass the maximum length: the length of the
-            //     separators and the strings is known, and a number or a boolean adds at most
-            //     MAX_LENGTH_OF_NUMBER_OR_BOOLEAN code units. The builtin then throws for the results that are too long.
-            const MAX_LENGTH_OF_NUMBER_OR_BOOLEAN: u64 = 32;
-            let mut longest_result = length.saturating_sub(1) * separator.length_in_code_units() as u64;
-            for element in elements {
-                if element.is_string() {
-                    longest_result += element.as_string().length_in_utf16_code_units() as u64;
-                } else if element.is_number() || element.is_boolean() {
-                    longest_result += MAX_LENGTH_OF_NUMBER_OR_BOOLEAN;
-                } else if !element.is_nullish() {
-                    return None;
-                }
+            // NB: Arrays with an object that has a string of its own mostly start with one, so decline those early.
+            if elements[0].is_object() {
+                special_property_cache::object_to_string(&elements[0].as_object())?;
             }
-            if longest_result > max_js_string_length() as u64 {
+            // NB: The builtin throws for results longer than a string can be. Decline those before copying the
+            //     separators or an element that makes them too long.
+            let max_length = max_js_string_length() as u64;
+            if (length - 1).saturating_mul(separator.length_in_code_units() as u64) > max_length {
                 return None;
             }
             let mut builder = join_builder(length, separator);
-            for (k, element) in elements.iter().enumerate() {
-                if k > 0 {
-                    builder.append(separator);
-                }
+            let mut rest = elements;
+            while let [element, following @ ..] = rest {
+                rest = following;
                 if element.is_string() {
-                    builder.append(element.as_string().utf16_string_view());
+                    let string = element.as_string();
+                    if (builder.len() + string.length_in_utf16_code_units()) as u64 > max_length {
+                        return None;
+                    }
+                    builder.append(string.utf16_string_view());
                 } else if element.is_number() {
                     append_number_to_string(&mut builder, element.as_f64());
                 } else if element.is_boolean() {
                     builder.append(Utf16View::Ascii(if element.as_bool() { b"true" } else { b"false" }));
+                } else if element.is_object() {
+                    let object = element.as_object();
+                    let string =
+                        special_property_cache::to_primitive_without_running_code(vm, &object, PreferredType::String)?;
+                    let string = string.utf16_string_view();
+                    // OPTIMIZATION: The objects of an array are mostly alike, and then convert to the same string.
+                    let is_alike = special_property_cache::knows_the_same_as_of(&object);
+                    let alike = rest
+                        .iter()
+                        .take_while(|next| next.is_object() && is_alike(&next.as_object()))
+                        .count();
+                    rest = &rest[alike..];
+                    if builder.len() as u64 + string.length_in_code_units() as u64 * (alike as u64 + 1) > max_length {
+                        return None;
+                    }
+                    builder.append(string);
+                    if alike > 0 {
+                        builder.append(separator);
+                        builder.append(string);
+                        let length = separator.length_in_code_units() + string.length_in_code_units();
+                        builder.append_copies_of_end(length, alike - 1);
+                    }
+                } else if !element.is_nullish() {
+                    return None;
+                }
+                if !rest.is_empty() {
+                    builder.append(separator);
                 }
             }
-            if builder.len() > max_js_string_length() {
-                return None;
-            }
-            Some(builder.to_utf16_string())
+            (builder.len() as u64 <= max_length).then(|| builder.to_utf16_string())
         })
     }
 }
 
 /// `array.join(separator)` of an empty array, or of a simple packed array whose elements are strings, numbers,
-/// booleans, undefined or null, for an undefined or string separator, which runs no code, or `None` for other calls.
-#[cfg(feature = "jit")]
+/// booleans, undefined, null or objects known to convert without running code, for an undefined or string separator,
+/// which runs no code, or `None` for other calls.
 pub(crate) fn try_join_array(vm: &Vm, object: Gc<Object>, separator: Value) -> Option<Value> {
     let length = u64::from(object.downcast::<Array>()?.indexed_array_like_size());
     let separator_string = separator.is_string().then(|| separator.as_string());
@@ -2204,8 +2258,33 @@ pub(crate) fn try_join_array(vm: &Vm, object: Gc<Object>, separator: Value) -> O
     if is_object_seen(object) {
         return None;
     }
-    let result = join_primitive_elements(object, length, separator)?;
+    let result = join_elements_without_running_code(vm, object, length, separator)?;
     Some(Value::from_string(PrimitiveString::create(vm, result)))
+}
+
+/// What ToPrimitive of `object` gives, if it is an array that the special property cache knows to have the builtin
+/// conversion methods and `join`, and that joins without running code.
+pub(crate) fn join_if_array_converts_to_it(
+    vm: &Vm,
+    object: Gc<Object>,
+    preferred_type: PreferredType,
+) -> Option<Value> {
+    if !core::ptr::eq(object.class(), Array::CLASS) {
+        return None;
+    }
+    let is_known_to_run =
+        |key, native_function| special_property_cache::is_known_to_run(vm, &object, key, native_function);
+    // NB: ToPrimitive calls valueOf before toString unless the preferred type is string. The builtin gives the array,
+    //     so that ToPrimitive goes on to toString.
+    if !special_property_cache::known(&object, SpecialPropertyKey::ToPrimitive)?.is_nullish()
+        || (preferred_type != PreferredType::String
+            && !is_known_to_run(SpecialPropertyKey::ValueOf, object_prototype::VALUE_OF_FUNCTION))
+        || !is_known_to_run(SpecialPropertyKey::ToString, TO_STRING_FUNCTION)
+        || !is_known_to_run(SpecialPropertyKey::Join, JOIN_FUNCTION)
+    {
+        return None;
+    }
+    try_join_array(vm, object, Value::UNDEFINED)
 }
 
 /// Array.prototype.sort without a comparator of a simple packed array of `length` strings, or `None` for other
@@ -2214,7 +2293,7 @@ pub(crate) fn try_join_array(vm: &Vm, object: Gc<Object>, separator: Value) -> O
 //               collects no garbage (resolving a rope puts its characters in memory outside the GC heap), so the
 //               elements sort in their storage, stable like the steps sort them, and each Set of the steps writes an
 //               element.
-fn sort_packed_strings(vm: &Vm, object: Gc<Object>, length: u64) -> Option<Value> {
+fn sort_packed_strings(object: Gc<Object>, length: u64) -> Option<Value> {
     let array = simple_packed_array(object, length)?;
     // SAFETY: The check runs no code.
     let all_strings = unsafe {
@@ -2228,12 +2307,7 @@ fn sort_packed_strings(vm: &Vm, object: Gc<Object>, length: u64) -> Option<Value
     // SAFETY: Comparing strings runs no code and collects no garbage, see above.
     unsafe {
         array.change_indexed_packed_elements(|elements| {
-            elements.sort_by(|x, y| {
-                compare_array_elements(vm, *x, *y, None)
-                    .must()
-                    .partial_cmp(&0.0)
-                    .expect("strings compare as -1, 0 or 1")
-            });
+            elements.sort_by(|x, y| compare_strings(*x, *y));
         });
     }
     Some(Value::from_object(object))
@@ -2386,88 +2460,4 @@ fn flatten_into_array(
         target_index += 1;
     }
     Ok(target_index)
-}
-
-/// Sorts `arr_to_sort` in place with a stable merge sort, stopping at the first comparison that throws.
-pub fn array_merge_sort(
-    vm: &Vm,
-    compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-    arr_to_sort: &MarkedVec<'_, Value>,
-) -> ThrowCompletionOr<()> {
-    let size = arr_to_sort.len();
-    if size < 2 {
-        return Ok(());
-    }
-
-    // A sorted collection often gets sorted again after an insertion. Find the first run
-    // before allocating scratch space. Only reverse a strictly descending run, so elements
-    // that compare equal stay in their original order.
-    let mut sorted_prefix = 2;
-    {
-        let values = arr_to_sort.values();
-        let descending = compare_func(values[1], values[0])? < 0.0;
-        while sorted_prefix < size {
-            let less = compare_func(values[sorted_prefix], values[sorted_prefix - 1])? < 0.0;
-            if less != descending {
-                break;
-            }
-            sorted_prefix += 1;
-        }
-        drop(values);
-        if descending {
-            arr_to_sort.values_mut()[..sorted_prefix].reverse();
-        }
-    }
-    if sorted_prefix == size {
-        return Ok(());
-    }
-
-    // Both buffers start with the same values, so single-element runs are already in place in either one.
-    // Keep both rooted since comparison can run arbitrary JavaScript and collect garbage.
-    let scratch = MarkedVec::new(vm);
-    scratch.extend_from_slice(&arr_to_sort.values());
-    merge_sort_range(&scratch, arr_to_sort, 0, size, sorted_prefix, compare_func)
-}
-
-fn merge_sort_range(
-    source: &MarkedVec<'_, Value>,
-    destination: &MarkedVec<'_, Value>,
-    start: usize,
-    end: usize,
-    sorted_prefix: usize,
-    compare: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-) -> ThrowCompletionOr<()> {
-    // Swap the buffers at each level so the sorted halves are ready to merge without copying them back.
-    let middle = start + (end - start) / 2;
-    if middle - start > 1 && middle > sorted_prefix {
-        merge_sort_range(destination, source, start, middle, sorted_prefix, compare)?;
-    }
-    if end - middle > 1 {
-        merge_sort_range(destination, source, middle, end, sorted_prefix, compare)?;
-    }
-
-    let values = source.values();
-    let mut left = start;
-    let mut right = middle;
-    let mut out = start;
-    while left < middle && right < end {
-        // INTEROP: Pass the later element first and keep the earlier one first unless it compares below it.
-        //          Server-rendered pages depend on comparators such as () => 1 preserving the original order.
-        if compare(values[right], values[left])? < 0.0 {
-            destination.set(out, values[right]);
-            right += 1;
-        } else {
-            destination.set(out, values[left]);
-            left += 1;
-        }
-        out += 1;
-    }
-
-    let rest = if left < middle {
-        &values[left..middle]
-    } else {
-        &values[right..end]
-    };
-    destination.values_mut()[out..end].copy_from_slice(rest);
-    Ok(())
 }

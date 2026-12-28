@@ -8,7 +8,6 @@
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/File.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
@@ -101,6 +100,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     [NotRouted] did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) => ()
     [NotRouted] did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request) => (Web::FileSystem::Response response)
     did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) => (Optional<Web::FileAPI::SerializedBlobURLEntry> entry)
+    did_request_blob_url_entry_origin(Utf16String url) => (Optional<URL::Origin> origin)
     did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) =|
 
     [NotRouted] allocate_compositor_context_id(Web::PageId page_id, Web::PagePresentationRegistration page_presentation_registration) => (Web::CompositorContextId context_id)
@@ -135,7 +135,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_cursor_change(Web::PageId page_id, Gfx::Cursor cursor) =|
     did_change_title(Web::PageId page_id, Utf16String title) =|
     did_change_preferred_size(Web::PageId page_id, Gfx::IntSize size, Web::DevicePixelSize viewport_size) =|
-    did_first_paint(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_contentful) =|
+    did_first_paint(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_contentful, u64 frame_generation) =|
     did_update_editing_history_state(Web::PageId page_id, bool can_undo, bool can_redo) =|
     did_set_text_fragment_indication_visibility(Web::PageId page_id, bool visible) =|
     did_enter_tooltip_area(Web::PageId page_id, ByteString title) =|
@@ -144,14 +144,14 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_unhover_link(Web::PageId page_id) =|
     did_click_link(Web::PageId page_id, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers) =|
     did_middle_click_link(Web::PageId page_id, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers) =|
-    did_request_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id) =|
-    did_request_link_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers, Optional<u64> text_fragment_generation_id, Optional<ByteString> download_filename) =|
-    did_request_image_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings request_settings) =|
-    did_request_media_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString target, unsigned modifiers, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings request_settings) =|
-    did_request_alert(Web::PageId page_id, Utf16String message) => async ()
+    did_request_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id, String extension_options) =|
+    did_request_link_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned modifiers, Utf16String selected_text, Optional<u64> text_fragment_generation_id, Optional<ByteString> download_filename, String extension_options) =|
+    did_request_image_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings request_settings, String extension_options) =|
+    did_request_media_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString target, unsigned modifiers, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings request_settings, String extension_options) =|
+    did_request_alert(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Utf16String message) => async ()
     did_request_before_unload(Web::PageId page_id, Web::HTML::CrossProcessId check_id, String source) => async (bool accepted)
-    did_request_confirm(Web::PageId page_id, Utf16String message) => async (bool accepted)
-    did_request_prompt(Web::PageId page_id, Utf16String message, Utf16String default_) => async (Optional<Utf16String> response)
+    did_request_confirm(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Utf16String message) => async (bool accepted)
+    did_request_prompt(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Utf16String message, Utf16String default_) => async (Optional<Utf16String> response)
     did_get_context_menu_image_png(Web::PageId page_id, u64 menu_id, Optional<ByteBuffer> png) =|
     customization_gm_request(Web::PageId page_id, [MaxBytes=64] String token, u64 request_id, [MaxBytes=64] String operation, [MaxBytes=16777216] String payload) =|
     report_document_script_snapshot_issues(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, [MaxBytes=131072] String issues_json) =|
@@ -172,8 +172,8 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_pause_debugger(Web::PageId page_id, WebView::DebuggerPause pause) =|
     did_resume_debugger(Web::PageId page_id) =|
 
-    // The screenshot the Browser asked for won't be taken.
-    did_cancel_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id) =|
+    // The page can already be gone when the process receives the request.
+    did_cancel_screenshot(Compositing::ScreenshotRequestId request_id) =|
     did_prepare_svg_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Optional<Gfx::IntRect> document_rect, Optional<Core::AnonymousBuffer> document_html) =|
 
     did_change_favicon(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Optional<Gfx::ShareableBitmap> favicon, Web::HTML::FaviconChangeCause cause) =|
@@ -188,14 +188,15 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_update_cookie(HTTP::Cookie::Cookie cookie) =|
     did_request_delete_all_cookies(Web::PageId page_id, URL::URL url) => async ()
 
-    did_lose_request_server_connection(Optional<Utf16String> top_level_site) => (Optional<IPC::TransportHandle> handle)
-    request_media_server_connection() => deferred (Optional<IPC::TransportHandle> handle)
-    request_audio_server_connection() => (Optional<IPC::TransportHandle> handle)
-    request_camera_server_connection() => (Optional<IPC::TransportHandle> handle)
-    // The renderer's connection to its ScreenCaptureServer, which a server hands out once. None without a server.
-    request_screen_capture_server_connection() => (Optional<IPC::TransportHandle> handle)
-    request_webrtc_client_connection() => (Optional<IPC::TransportHandle> handle)
-    request_image_decoder_connection() => (Optional<IPC::TransportHandle> handle)
+    did_lose_request_server_connection(Optional<Utf16String> top_level_site) => (Optional<IPC::ChannelEnd<RequestClientEndpoint>> end, int client_id)
+    request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client) =|
+    request_audio_server_connection(IPC::ChannelEnd<AudioServerEndpoint> client) =|
+    request_camera_server_connection(IPC::ChannelEnd<CameraServerEndpoint> client) =|
+    // Connects the renderer to its ScreenCaptureServer, which takes up one client in its life. The client is dropped
+    // without a server.
+    request_screen_capture_server_connection(IPC::ChannelEnd<ScreenCaptureServerEndpoint> client) =|
+    request_webrtc_client_connection(IPC::ChannelEnd<WebRTCClientServerEndpoint> client) =|
+    request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client) =|
     did_release_image_decoder() =|
     request_video_presentation_channel() =|
 
@@ -222,10 +223,9 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_navigation_preload(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value) => async (Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState> state)
     did_request_cache_storage_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::ServiceWorker::CacheStorageRequest request) => async (Web::ServiceWorker::CacheStorageResult result)
     did_release_cache_objects(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids) =|
-    did_request_service_worker_fetch_channel(Web::PageId page_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) => async (bool should_skip_fetch_events, Optional<IPC::TransportHandle> handle)
+    did_request_service_worker_fetch_channel(Web::PageId page_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) => async (bool should_skip_fetch_events, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>> handle)
     did_fetch_subresource_with_service_worker(Web::PageId page_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) =|
 
-    did_update_resource_count(Web::PageId page_id, i32 count_waiting) =|
     [NotRouted] did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) => (Optional<Web::PageId> new_page_id, Optional<Web::HTML::CrossProcessId> root_navigable_id, Optional<Web::HTML::SessionHistoryEntryDescriptor> initial_history_entry, Optional<Web::HTML::EnvironmentId> initial_environment_id, Optional<Web::HTML::CrossProcessId> initial_document_id, Optional<u64> browsing_context_group_id, Web::HTML::WindowType window_type, Web::HTML::VisibilityState system_visibility_state, String handle)
     [NotRouted] did_close_browsing_context(Web::PageId page_id) =|
     did_validate_content_blockers(u64 request_id, bool accepted, String error) =|
@@ -257,15 +257,16 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_change_picture_in_picture_player_controls_visibility(Web::PageId page_id, bool shown) =|
     did_request_file(Web::PageId page_id, ByteString path) => async (i32 error, Optional<IPC::File> file)
     did_request_extension_resource(Web::PageId page_id, URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type) => async (Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers)
+    [NotRouted] did_request_extension_frame_info(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) => (Optional<u64> frame_id, Web::HTML::CrossProcessId document_id)
     did_send_extension_api_request(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, String namespace_name, String function_name, String arguments_json) => async (Optional<String> error, Optional<String> result_json)
     // A command of a filter of webRequest.filterResponseData() of the document, see ExtensionWebRequests.h.
     did_control_extension_response_filter(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ByteBuffer data) =|
     did_reply_to_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error) =|
     did_request_file_for_webdriver(Web::PageId page_id, u64 command_id, ByteString path) => async (i32 error, Optional<IPC::File> file)
-    did_request_color_picker(Web::PageId page_id, Color current_color) =|
+    did_request_color_picker(Web::PageId page_id, u64 request_id, Color current_color) =|
+    did_withdraw_color_picker(Web::PageId page_id) =|
     did_request_date_picker(Web::PageId page_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum) => async (Optional<Utf16String> picked_value)
     did_request_geolocation_position(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id) => async (WebView::GeolocationPositionData position, Optional<u16> error_code)
-    did_cancel_geolocation_position_request(Web::PageId page_id, u64 request_id) =|
     did_start_geolocation_position_watch(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id) =|
     did_stop_geolocation_position_watch(Web::PageId page_id, u64 request_id) =|
     did_request_permission(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Utf16String name, bool names_device) => async (Web::Permissions::EffectiveState outcome)
@@ -288,15 +289,13 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_dismiss_notification_for_testing(Web::PageId page_id, u64 notification_id) =|
     did_request_hold_next_notification_show_for_testing(Web::PageId page_id) =|
     did_request_fail_held_notification_show_for_testing(Web::PageId page_id) =|
-    did_request_make_credential(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request) => async (Web::WebAuthentication::MakeCredentialResult result)
-    did_request_get_assertion(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request) => async (Web::WebAuthentication::GetAssertionResult result)
-    did_cancel_web_authentication_request(Web::PageId page_id, u64 request_id) =|
+    did_request_make_credential(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request) => async (Web::WebAuthentication::MakeCredentialResult result)
+    did_request_get_assertion(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request) => async (Web::WebAuthentication::GetAssertionResult result)
     did_focus_web_authentication_field(Web::PageId page_id, Web::HTML::CrossProcessId document_id) =|
     [NotRouted] did_request_is_user_verifying_platform_authenticator_available(Web::PageId page_id) => (bool is_available)
     [NotRouted] did_request_virtual_authenticator_command_for_testing(Web::PageId page_id, String command, String parameters) => (String result)
     did_request_file_picker(Web::PageId page_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) => async (Vector<Web::HTML::SelectedFile> selected_files)
     did_show_validation_message(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) =|
-    did_close_select_dropdown(Web::PageId page_id) =|
     did_request_select_dropdown(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) => async (Optional<u32> selected_item_id)
     did_update_select_dropdown(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) =|
     did_finish_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id) =|
@@ -368,10 +367,10 @@ endpoint WebContentClient routed by Web::PageId page_id
 
     did_find_in_page(Web::PageId page_id, size_t current_match_index, Optional<size_t> total_match_count) =|
 
-    [NotRouted] start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) => (Web::HTML::WorkerAgentId agent_id, Optional<IPC::TransportHandle> thread_transport, bool is_hosted_in_caller_process)
     // The page's identity for documents under the top-level URL, encoded as a document identity, or empty for native.
     [NotRouted] did_request_identity(Web::PageId page_id, URL::URL top_level_url) => (String identity)
     [NotRouted] did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, [MaxBytes=64] String fingerprint) => (u8 disposition, int request_server_client_id, u64 request_server_request_id)
-    close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) =|
-    [NotRouted] register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) =|
+    [NotRouted] start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) => (Web::HTML::WorkerAgentId agent_id, Optional<IPC::ChannelEnd<WebWorkerServerEndpoint>> worker_end, bool is_hosted_in_caller_process)
+    [NotRouted] close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) =|
+    [NotRouted] register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) =|
 }

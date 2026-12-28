@@ -10,6 +10,7 @@
 //! Their getters ask C++ for what the layout nodes of the nodes they collect text from are, see
 //! [`hooks::rendered_text_box`].
 
+use crate::dom::entry_node::EntryNode;
 use ak::Utf16StringUnits;
 
 use crate::dom::character_data::replace_data;
@@ -31,7 +32,6 @@ use crate::dom::hooks::RENDERED_TEXT_BOX_TABLE_ROW;
 use crate::dom::hooks::RENDERED_TEXT_BOX_TEXT;
 use crate::dom::hooks::RENDERED_TEXT_BOX_VISIBLE;
 use crate::dom::insert::with_nodes_to_insert;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::create_document_fragment;
 use crate::dom::node_objects::create_text;
@@ -45,8 +45,6 @@ use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::editing::algorithms::is_text;
 use crate::html::option;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Appends `node`, a new node, to `fragment`, a new DocumentFragment node.
 fn append_to_fragment(main_thread: &mut MainThread<'_>, node: NodeRef, fragment: NodeRef) {
@@ -520,6 +518,27 @@ fn units_to_vec(units: Utf16StringUnits<'_>) -> Vec<u16> {
     }
 }
 
+/// Appends the items that the rendered text collection steps give for each child of `node` to `items`, in tree order.
+fn collect_rendered_text_of_children(
+    main_thread: &mut MainThread<'_>,
+    read: *const c_void,
+    node: NodeRef,
+    items: &mut Vec<RenderedTextItem>,
+) {
+    // NB: The children of a shadow host are slotted in its shadow tree, where a slot may skip its contents, as that of a
+    //     closed details element does.
+    let has_shadow_root = node.is_element() && node.shadow_root().is_some();
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        if !has_shadow_root
+            || !crate::dom::element_visibility::is_in_content_visibility_hidden_skipped_contents(main_thread, current)
+        {
+            rendered_text_collection_steps(main_thread, read, current, items);
+        }
+        child = current.next_sibling();
+    }
+}
+
 /// Appends the items that the rendered text collection steps give for `node` to `items`.
 /// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
 fn rendered_text_collection_steps(
@@ -546,11 +565,7 @@ fn rendered_text_collection_steps(
 
     // 1. Let items be the result of running the rendered text collection steps with each child node of node in tree
     //    order, and then concatenating the results to a single list.
-    let mut child = node.first_child();
-    while let Some(current) = child {
-        rendered_text_collection_steps(main_thread, read, current, items);
-        child = current.next_sibling();
-    }
+    collect_rendered_text_of_children(main_thread, read, node, items);
 
     // NOTE: Steps are re-ordered here a bit.
 
@@ -567,13 +582,19 @@ fn rendered_text_collection_steps(
         return;
     }
 
-    // 2. If node's computed value of 'visibility' is not 'visible', then return items.
-    if !has(RENDERED_TEXT_BOX_VISIBLE) {
+    // AD-HOC: If node's computed value of 'content-visibility' is 'hidden', then return items. Where node skips its
+    //         contents, those are not rendered either, so that leaves out what its children added.
+    if has(RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN) {
+        if node.is_element()
+            && crate::dom::element_visibility::skips_contents_for_content_visibility_hidden(main_thread, node)
+        {
+            items.truncate(start);
+        }
         return;
     }
 
-    // AD-HOC: If node's computed value of 'content-visibility' is 'hidden', then return items.
-    if has(RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN) {
+    // 2. If node's computed value of 'visibility' is not 'visible', then return items.
+    if !has(RENDERED_TEXT_BOX_VISIBLE) {
         return;
     }
 
@@ -667,11 +688,7 @@ fn get_the_text_steps(
         //    1. Let current be the list resulting in running the rendered text collection steps with node.
         //       Each item in results will either be a string or a positive integer (a required line break count).
         //    2. For each item item in current, append item to results.
-        let mut child = element.first_child();
-        while let Some(current) = child {
-            rendered_text_collection_steps(main_thread, read, current, &mut results);
-            child = current.next_sibling();
-        }
+        collect_rendered_text_of_children(main_thread, read, element, &mut results);
     }
 
     // NB: Apply the CSS 'white-space' processing rules to the text that remains unprocessed. The start and the end of
@@ -722,11 +739,10 @@ fn get_the_text_steps(
 /// The element must be live, `read` held for the call, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_get_the_text_steps(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     read: *const c_void,
     element_is_inline: bool,
 ) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let (mut main_thread, element) = element.enter();
     get_the_text_steps(&mut main_thread, read, element, element_is_inline).into_raw()
 }

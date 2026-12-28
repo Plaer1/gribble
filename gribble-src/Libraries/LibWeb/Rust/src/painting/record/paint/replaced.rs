@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::painting::display_list::device_pixels::rounded_device_position;
 use crate::painting::display_list::recorder::ImageBlend;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::trace::Observer;
@@ -19,7 +20,6 @@ use crate::painting::display_list::commands::{
     CanvasId, CompositorContextId, CompositorNestedContextWheelRegion, VideoSinkHandle,
 };
 use crate::painting::force_dark::ForceDarkRole;
-use crate::painting::paintable_geometry::{absolute_border_box_rect, absolute_padding_box_rect, absolute_rect};
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::background::{paint_image_content, to_gfx_scaling_mode};
 use crate::painting::replaced_paint_facts::{ReplacedPaintFacts, VideoPaintFacts};
@@ -31,9 +31,9 @@ use libgfx_rust::{Color, CornerRadii, CornerRadius, FloatRect, IntRect, ScalingM
 /// and the replaced content then covers a row of the border or leaves a gap beside it.
 fn replaced_content_device_rect<O: Observer>(recorder: &PaintRecorder<'_, O>, paintable: NodeSlotId) -> IntRect {
     let converter = &recorder.converter;
-    let border_box = absolute_border_box_rect(recorder.source, paintable);
-    let padding_box = absolute_padding_box_rect(recorder.source, paintable);
-    let content_box = absolute_rect(recorder.source, paintable);
+    let border_box = recorder.border_box_rect(paintable);
+    let padding_box = recorder.padding_box_rect(paintable);
+    let content_box = recorder.content_box_rect(paintable);
     let padding_edges = converter.rounded_device_rect(border_box).shrunken(
         converter.border_width_device_pixels(padding_box.y - border_box.y),
         converter.border_width_device_pixels(border_box.right() - padding_box.right()),
@@ -43,8 +43,9 @@ fn replaced_content_device_rect<O: Observer>(recorder: &PaintRecorder<'_, O>, pa
     // Each edge of the content box is rounded where it lies, rather than inset by a padding width rounded on its own:
     // A padding that rounds up on both sides would otherwise empty a content box that has room for a device pixel.
     let scale = converter.device_pixels_per_css_pixel();
-    let rounded_edge =
-        |edge: i32, css_inset: CssPixels| (f64::from(edge) + css_inset.to_double() * scale).round() as i32;
+    let rounded_edge = |edge: i32, css_inset: CssPixels| {
+        rounded_device_position(f64::from(edge) + css_inset.to_double() * scale) as i32
+    };
     let left = rounded_edge(padding_edges.x, content_box.x - padding_box.x);
     let top = rounded_edge(padding_edges.y, content_box.y - padding_box.y);
     let right = rounded_edge(padding_edges.right(), content_box.right() - padding_box.right());
@@ -61,7 +62,7 @@ fn replaced_content_clip_geometry<O: Observer>(
     // device pixels, each inset by the device pixels between the snapped border box and the content box.
     let border_box = recorder
         .converter
-        .rounded_device_rect(absolute_border_box_rect(recorder.source, paintable));
+        .rounded_device_rect(recorder.border_box_rect(paintable));
     let (left, top) = (content_rect.x - border_box.x, content_rect.y - border_box.y);
     let (right, bottom) = (
         border_box.right() - content_rect.right(),
@@ -95,7 +96,7 @@ pub(crate) fn get_replaced_box_painting_area<O: Observer>(
     if content_size.is_empty() {
         return IntRect::default();
     }
-    let paintable_rect = absolute_rect(recorder.source, paintable);
+    let paintable_rect = recorder.content_box_rect(paintable);
     if paintable_rect.is_empty() {
         return IntRect::default();
     }
@@ -234,7 +235,7 @@ pub(crate) fn paint_image_foreground<O: Observer>(recorder: &mut PaintRecorder<'
         .and_then(|facts| facts.image())
         .unwrap_or_default();
     let (object_fit, image_rendering) = replaced_style(recorder, paintable);
-    let image_rect = absolute_rect(recorder.source, paintable);
+    let image_rect = recorder.content_box_rect(paintable);
     let image_rect_device_pixels = replaced_content_device_rect(recorder, paintable);
     if facts.content != crate::painting::image_content::ImageContent::None {
         // https://drafts.csswg.org/css-images/#the-object-fit
@@ -475,9 +476,9 @@ pub(crate) fn paint_video_foreground<O: Observer>(recorder: &mut PaintRecorder<'
                 ),
             );
             if !dst_rect.is_empty() {
-                crate::painting::record::paint::background::paint_decoded_image_frame(
+                crate::painting::record::paint::background::paint_drawn_image(
                     recorder,
-                    poster_frame,
+                    &crate::painting::drawn_image::DrawnImage::Frame(poster_frame.clone()),
                     dst_rect.to_float(),
                     image_rendering,
                     ImageBlend::NORMAL,
@@ -506,7 +507,7 @@ pub(crate) fn paint_navigable_container_foreground<O: Observer>(
     if !facts.has_composited_context {
         return;
     }
-    let absolute_rect = absolute_rect(recorder.source, paintable);
+    let absolute_rect = recorder.content_box_rect(paintable);
     let (content_rect, corner_radii) = replaced_content_clip_geometry(recorder, paintable);
     let mut inline_clips = vec![PendingInlineClip::intersecting_float_rect(content_rect)];
     if let Some(corner_radii) = corner_radii {

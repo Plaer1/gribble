@@ -1025,7 +1025,7 @@ struct DisplayListPlayerSVG::PainterCallbacks {
             .draw_glyph_run = [](void* context, RustFFI::GlyphRunDraw const* draw, RustFFI::FfiPaint const* paint) { PainterCallbacks::player(context).draw_glyph_run(*draw, *paint); },
             .bounds_of_glyph_run = [](void* context, RustFFI::GlyphRunDraw const* draw, Gfx::FloatRect* bounds) { PainterCallbacks::player(context).bounds_of_glyph_run(*draw, *bounds); },
             .with_image = [](void* context, RustFFI::FfiImageSource const* source, void (*use)(void*, void const*), void* user) {
-                if (source->kind != RustFFI::ImageSourceKind::ImageFrame || PainterCallbacks::player(context).resources().image_frame(source->image_frame.id))
+                if (source->kind != RustFFI::ImageSourceKind::ImageFrame || PainterCallbacks::player(context).resources().image_frame(source->image_frame.id).has_value())
                     use(user, source);
             },
             .draw_image = [](void* context, void const* image, RustFFI::ImageDraw const* draw) { PainterCallbacks::player(context).draw_image(*static_cast<RustFFI::FfiImageSource const*>(image), *draw); },
@@ -1369,10 +1369,10 @@ Optional<String> DisplayListPlayerSVG::define_filter_from_bytes(ReadonlyBytes fi
 
     StringBuilder primitives;
     SVGFilterWriter writer(filter_bytes, primitives, [this](u64 image_id) -> Optional<String> {
-        auto const* registered = resources().image_frame(ImageFrameResourceId { image_id });
-        if (!registered)
+        auto const registered = resources().image_frame(ImageFrameResourceId { image_id });
+        if (!registered.has_value())
             return {};
-        auto bitmap = registered->frame().bitmap_sharing_pixels();
+        auto bitmap = registered->frame->bitmap_sharing_pixels();
         return encode_bitmap_data_uri(*bitmap);
     });
     auto final_result = writer.write_graph();
@@ -1442,15 +1442,15 @@ Optional<DisplayListPlayerSVG::ImageDef> DisplayListPlayerSVG::ensure_image_def(
 {
     if (!check_output_budget())
         return {};
-    auto const* registered = resources().image_frame(frame_id);
-    if (!registered)
+    auto const registered = resources().image_frame(frame_id);
+    if (!registered.has_value())
         return {};
-    ImageDefKey key { reinterpret_cast<FlatPtr>(registered), frame_id.value() };
+    ImageDefKey key { reinterpret_cast<FlatPtr>(registered->frame), frame_id.value() };
     if (auto existing = m_image_defs.get(key); existing.has_value())
         return *existing;
 
-    auto const& frame = registered->frame();
-    auto bitmap = frame.bitmap_sharing_pixels();
+    auto const& frame = registered->natural_size;
+    auto bitmap = registered->frame->bitmap_sharing_pixels();
     auto data_uri = encode_bitmap_data_uri(*bitmap);
     if (!data_uri.has_value() || !check_output_budget(data_uri->bytes().size()))
         return {};

@@ -25,6 +25,7 @@
 #include <LibURL/Site.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/Loader/UserAgent.h>
@@ -35,6 +36,7 @@
 #include <LibWebView/FetchController.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/StringFFI.h>
 #include <LibWebView/UIRequestSession.h>
 
 #if defined(AK_OS_MACOS)
@@ -158,7 +160,26 @@ struct FileDownloader::ActiveDownload {
     UnixDateTime created_time { UnixDateTime::now() };
     bool stopped { false };
     URL::URL effective_url;
-    Optional<DownloadRequestContext> request_context;
+    Optional<ManagedDownloadRequestContext> request_context;
+    HTTPResponsePolicy response_policy { HTTPResponsePolicy::Default };
+    Optional<DownloadRequestContext> page_context;
+
+    RefPtr<Requests::Request> start_page_request(HTTP::HeaderList const& headers, u32 segment_index)
+    {
+        auto& context = page_context.value();
+        context.set_current_url(effective_url);
+        same_site_context = context.same_site_context();
+        request_context->network_context = context.save();
+        auto key = context.network_isolation_key();
+        auto client = request_session.client(key);
+        if (client.is_error())
+            return {};
+        auto include = credentials != RequestCredentials::Omit && context.may_include_credentials()
+            ? request_context->include_credentials
+            : HTTP::Cookie::IncludeCredentials::No;
+        return client.value()->start_request("GET"sv, effective_url, same_site_context, headers, {}, HTTP::CacheMode::NoStore, include, Requests::RequestClient::TransferLease::No, segment_index, Requests::RequestClient::CacheMissNotification::No, 0, move(key));
+    }
+
     WeakPtr<BrowsingSession> browsing_session;
     u32 redirect_count { 0 };
     bool can_issue_own_requests { false };
@@ -235,7 +256,7 @@ static LexicalPath temporary_destination_for(LexicalPath const& destination, u64
 
 static constexpr u32 most_connections_we_are_willing_to_open = 16;
 
-static NonnullRefPtr<HTTP::HeaderList> request_headers_for_download(Optional<DownloadRequestContext> const& context, URL::URL const& request_url)
+static NonnullRefPtr<HTTP::HeaderList> request_headers_for_download(Optional<ManagedDownloadRequestContext> const& context, URL::URL const& request_url)
 {
     auto headers = context.has_value() ? HTTP::HeaderList::create(context->headers) : HTTP::HeaderList::create();
     if (!context.has_value())
@@ -294,14 +315,14 @@ FileDownloader::DownloadSource::DownloadSource(IsPrivate privacy)
 {
 }
 
-u64 FileDownloader::download_file(DownloadSource const& source, URL::URL const& url, LexicalPath destination, MayReplaceDestination may_replace_destination, RedirectPolicy redirect_policy, DownloadAllocatedCallback on_allocated, Optional<DownloadRequestContext> request_context, ResponseMetadataCallback response_metadata_callback)
+u64 FileDownloader::download_file(DownloadSource const& source, URL::URL const& url, LexicalPath destination, MayReplaceDestination may_replace_destination, RedirectPolicy redirect_policy, DownloadAllocatedCallback on_allocated, Optional<ManagedDownloadRequestContext> request_context, ResponseMetadataCallback response_metadata_callback, HTTPResponsePolicy response_policy, StringView temporary_directory)
 {
     HTTP::Cookie::SameSiteContext same_site_context { .status = HTTP::Cookie::SameSiteStatus::SameSite, .is_safe_method = true };
     // Queue jobs must retry through their owner to preserve destination and redirect checks.
     Optional<RetryRequest> retry;
-    if (!redirect_policy && !response_metadata_callback && !on_allocated)
+    if (!redirect_policy && !response_metadata_callback && !on_allocated && temporary_directory.is_empty() && response_policy == HTTPResponsePolicy::Default)
         retry = RetryRequest { .same_site_context = same_site_context, .context = request_context, .may_replace_destination = may_replace_destination };
-    auto download_id = start_download(source, url, move(destination), {}, may_replace_destination, move(retry), move(on_allocated));
+    auto download_id = start_download(source, url, move(destination), {}, may_replace_destination, move(retry), move(on_allocated), temporary_directory);
     auto* active = active_download(download_id);
     if (!active)
         return download_id;
@@ -309,6 +330,7 @@ u64 FileDownloader::download_file(DownloadSource const& source, URL::URL const& 
     active->can_issue_own_requests = true;
     active->can_restart_from_zero = true;
     active->same_site_context = same_site_context;
+    active->response_policy = response_policy;
     active->redirect_policy = move(redirect_policy);
     active->response_metadata_callback = move(response_metadata_callback);
     if (request_context.has_value()) {
@@ -347,7 +369,9 @@ void FileDownloader::start_download_request(u64 download_id, URL::URL const& url
     auto request_headers = request_headers_for_download(active->request_context, url);
 
     RefPtr<Requests::Request> request;
-    if (active->request_context.has_value()) {
+    if (active->page_context.has_value()) {
+        request = active->start_page_request(*request_headers, 0u);
+    } else if (active->request_context.has_value()) {
         auto* session = active->browsing_session.ptr();
         auto network_isolation_key = network_isolation_key_for_download(url);
         if (!session || !network_isolation_key.has_value()) {
@@ -458,7 +482,20 @@ void FileDownloader::follow_download_redirect(u64 download_id, HTTP::HeaderList 
     start_download_request(download_id, redirect_url.release_value());
 }
 
-u64 FileDownloader::adopt_download(BrowsingSession& session, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests may_issue_own_requests, Optional<RequestCredentials> retry_credentials, ResponseFinished on_response_finished, MayReplaceDestination may_replace_destination, Optional<DownloadRequestContext> request_context)
+u64 FileDownloader::adopt_download(BrowsingSession& session, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, DownloadRequestContext context, int client_id, u64 request_id, int owner_id, MayIssueOwnRequests may_issue, Optional<RequestCredentials> credentials, ResponseFinished finished, MayReplaceDestination replace)
+{
+    ManagedDownloadRequestContext managed {
+        .headers = { { "User-Agent"sv, Web::default_user_agent } },
+        .include_credentials = context.may_include_credentials() ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No,
+        .network_context = context.save(),
+    };
+    auto id = adopt_download(session, url, move(destination), total_size, context.same_site_context(), client_id, request_id, owner_id, may_issue, credentials, move(finished), replace, move(managed));
+    if (auto* active = active_download(id))
+        active->page_context = move(context);
+    return id;
+}
+
+u64 FileDownloader::adopt_download(BrowsingSession& session, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests may_issue_own_requests, Optional<RequestCredentials> retry_credentials, ResponseFinished on_response_finished, MayReplaceDestination may_replace_destination, Optional<ManagedDownloadRequestContext> request_context)
 {
     ScopeGuard report_failure = [&] {
         if (on_response_finished)
@@ -475,6 +512,8 @@ u64 FileDownloader::adopt_download(BrowsingSession& session, URL::URL const& url
 
     active->effective_url = url;
     active->can_issue_own_requests = may_issue_own_requests == MayIssueOwnRequests::Yes;
+    // Automatic retries (including 503) run on the active transfer before a manual retry ever reads RetryRequest.
+    active->credentials = retry_credentials.value_or(RequestCredentials::Include);
     active->same_site_context = same_site_context;
     if (request_context.has_value()) {
         auto serialized_context = serialize_download_request_context(*request_context);
@@ -509,7 +548,7 @@ u64 FileDownloader::adopt_download(BrowsingSession& session, URL::URL const& url
     return download_id;
 }
 
-ErrorOr<u64> FileDownloader::adopt_browser_owned_download(RequestServerInstance& server, u64 original_request_id, LexicalPath destination, DownloadRequestContext request_context, HTTP::Cookie::SameSiteContext same_site_context, ReadonlyBytes native_body_prefix, ResponseFinished on_response_finished)
+ErrorOr<u64> FileDownloader::adopt_browser_owned_download(RequestServerInstance& server, u64 original_request_id, LexicalPath destination, ManagedDownloadRequestContext request_context, HTTP::Cookie::SameSiteContext same_site_context, ReadonlyBytes native_body_prefix, ResponseFinished on_response_finished)
 {
     if (server.is_retired() || server.session() != &Application::default_session())
         return Error::from_string_literal("The browser-owned download source is unavailable");
@@ -716,13 +755,15 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
         return;
     }
 
-    if (response_code.has_value() && *response_code >= 400) {
+    auto policy = is_ranged ? HTTPResponsePolicy::Default : active->response_policy;
+    if (response_code.has_value() && policy != HTTPResponsePolicy::AllowErrors
+        && (*response_code >= 400 || (policy == HTTPResponsePolicy::RequireContent && (*response_code == 204 || *response_code == 205)))) {
         if (is_ranged && *response_code == 416) {
             restart_download_from_zero(download_id, "The file on the server changed while it was being downloaded"_string);
             return;
         }
 
-        if (active->can_issue_own_requests && response_is_rate_limited(response_code)) {
+        if (policy == HTTPResponsePolicy::Default && active->can_issue_own_requests && response_is_rate_limited(response_code)) {
             handle_rate_limited_segment(download_id, segment_index, response_headers);
             return;
         }
@@ -738,6 +779,7 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
 
         if ((*response_code == 408 || *response_code >= 500) && active->request_context.has_value() && active->request_context->retry_delay_ms > 0 && retry_segment_request(download_id, segment_index))
             return;
+        download->http_error_status = response_code;
         fail_download(download_id, status_to_error_string({}, response_code, reason_phrase));
         return;
     }
@@ -789,6 +831,11 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
         return;
     }
 
+    if (auto type = Web::Fetch::Infrastructure::extract_mime_type(response_headers); type.has_value())
+        download->mime_type = type->essence();
+    if (!active->effective_url.equals(download->url))
+        download->redirected_url = active->effective_url.serialize();
+
     if (active->request_context.has_value() && response_has_non_identity_content_encoding(response_headers)) {
         // Content-Length describes encoded bytes while Request delivers decoded
         // body bytes. Completion below supplies the authoritative decoded size.
@@ -814,7 +861,7 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
 
     if (range_support.supports_ranges && may_use_range_support) {
         active->range_support = move(range_support);
-        download->can_resume = !download->is_detached && active->range_support.can_resume();
+        download->can_resume = !download->is_detached && download->temporary_directory.is_empty() && active->range_support.can_resume();
 
         maybe_split_download(download_id);
         persist_download_snapshot(download_id, PersistUrgency::Immediate);
@@ -995,7 +1042,9 @@ void FileDownloader::start_segment_request(u64 download_id, size_t segment_index
     segment.request_is_ranged = true;
 
     RefPtr<Requests::Request> request;
-    if (active->request_context.has_value()) {
+    if (active->page_context.has_value()) {
+        request = active->start_page_request(*request_headers, static_cast<u32>(segment_index));
+    } else if (active->request_context.has_value()) {
         auto* session = active->browsing_session.ptr();
         auto network_isolation_key = network_isolation_key_for_download(active->effective_url);
         if (!session || !network_isolation_key.has_value()) {
@@ -1323,6 +1372,7 @@ void FileDownloader::restart_download_from_zero(u64 download_id, String reason_i
         active->file_offset = {};
 
         if (auto result = active->file->truncate(0); result.is_error()) {
+            download->failed_to_save = true;
             fail_download(download_id, MUST(String::formatted("Unable to save downloaded file: {}", result.error())));
             return;
         }
@@ -1332,7 +1382,7 @@ void FileDownloader::restart_download_from_zero(u64 download_id, String reason_i
     start_download_request(download_id, active->effective_url);
 }
 
-u64 FileDownloader::start_download(DownloadSource const& source, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, MayReplaceDestination may_replace_destination, Optional<RetryRequest> retry_request, DownloadAllocatedCallback on_allocated)
+u64 FileDownloader::start_download(DownloadSource const& source, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, MayReplaceDestination may_replace_destination, Optional<RetryRequest> retry_request, DownloadAllocatedCallback on_allocated, StringView temporary_directory)
 {
     auto const& [is_private, private_session] = source;
     auto download_id = m_next_download_id++;
@@ -1345,6 +1395,7 @@ u64 FileDownloader::start_download(DownloadSource const& source, URL::URL const&
         .private_session_id = private_session ? Optional<u64> { private_session->id() } : OptionalNone {},
         .url = url,
         .destination = move(destination),
+        .temporary_directory = temporary_directory,
         .total_size = total_size,
         .error = {},
         .is_detached = private_session && private_session->browsing_has_ended(),
@@ -1372,8 +1423,12 @@ FileDownloader::ActiveDownload* FileDownloader::create_active_download(Download 
 {
     auto download_id = download.id;
     auto temporary_destination = temporary_destination_for(download.destination, download_id);
+    if (!download.temporary_directory.is_empty())
+        temporary_destination = LexicalPath::join(download.temporary_directory, temporary_destination.basename());
     auto file_or_error = Core::File::open(temporary_destination.string(), Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew);
     if (file_or_error.is_error()) {
+        if (auto* failed = mutable_download_or_null(download_id))
+            failed->failed_to_save = true;
         fail_download(download_id, MUST(String::formatted("Unable to save downloaded file: {}", file_or_error.error())));
         return nullptr;
     }
@@ -1502,6 +1557,7 @@ void FileDownloader::append_segment_data(u64 id, size_t segment_index, ReadonlyB
         return;
 
     if (auto result = write_segment_data(*active, segment, bytes); result.is_error()) {
+        download->failed_to_save = true;
         fail_or_pause_download(id, MUST(String::formatted("Unable to save downloaded file: {}", result.error())));
         return;
     }
@@ -1612,8 +1668,31 @@ void FileDownloader::stop_segment_request(ActiveDownload& active, size_t segment
 
 // A file that appeared at the destination while the download ran is not the download's to replace, so the download
 // takes the first free numbered name beside it instead.
+LexicalPath FileDownloader::free_destination(ByteString const& directory, StringView name) const
+{
+    ByteString filename { name };
+    for (u64 index = 0;; ++index) {
+        auto candidate = LexicalPath::join(directory, index ? Web::numbered_download_filename(filename, index) : filename);
+        if (FileSystem::exists(candidate.string()) || FileSystem::is_link(candidate.string())
+            || Application::the().is_download_destination_reserved(candidate.string().view()))
+            continue;
+        if (!any_of(m_downloads, [&](auto const& download) {
+                return status_is_active(download.status) && download.destination.string() == candidate.string();
+            }))
+            return candidate;
+    }
+}
+
 static ErrorOr<void> move_to_destination(FileDownloader::Download& download, LexicalPath const& temporary_destination, bool may_replace_destination, ReadonlySpan<FileDownloader::Download> downloads)
 {
+    if (!download.temporary_directory.is_empty()) {
+        // Extension folders are untrusted. Resolve beneath the chosen root without following links.
+        ByteString path;
+        if (!FFI::webview_downloads_finish_in_subdirectory(ffi_bytes(temporary_destination.string()), ffi_bytes(download.destination.string()), &path, set_byte_string))
+            return Error::from_string_literal("Unable to save download in extension subdirectory");
+        download.destination = LexicalPath { move(path) };
+        return {};
+    }
     if (may_replace_destination)
         return FileSystem::move_file(download.destination.string(), temporary_destination.string());
 
@@ -1655,6 +1734,7 @@ void FileDownloader::finish_download(u64 id)
     active->file = nullptr;
 
     if (auto result = move_to_destination(*download, active->temporary_destination, active->may_replace_destination, downloads()); result.is_error()) {
+        download->failed_to_save = true;
         fail_download(id, MUST(String::formatted("Unable to save downloaded file: {}", result.error())));
         return;
     }
@@ -1750,6 +1830,7 @@ void FileDownloader::resume_download(u64 id)
     }
 
     download->status = DownloadStatus::InProgress;
+    download->failed_to_save = false;
     download->error = {};
     active->rate_sample_time = {};
 
@@ -1816,6 +1897,8 @@ void FileDownloader::retry_download(u64 id)
     active->credentials = retry_request.credentials;
     if (retry_request.context.has_value()) {
         active->request_context = retry_request.context;
+        if (auto const& saved = active->request_context->network_context; saved.has_value())
+            active->page_context.emplace(*saved, download->url, download->url);
         active->browsing_session = private_session ? *private_session : Application::default_session();
     }
     start_download_request(id, download->url);
@@ -2046,6 +2129,8 @@ bool FileDownloader::restore_persisted_download(DownloadRecord& record)
     active->effective_url = effective_url.release_value();
     if (record.request_context.has_value()) {
         active->request_context = move(record.request_context);
+        if (auto const& saved = active->request_context->network_context; saved.has_value())
+            active->page_context.emplace(*saved, m_downloads.last().url, active->effective_url);
         active->browsing_session = Application::default_session();
     }
     active->can_issue_own_requests = true;

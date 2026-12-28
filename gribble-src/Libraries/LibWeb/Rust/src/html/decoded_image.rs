@@ -19,6 +19,12 @@ use std::rc::Rc;
 
 use hashbrown::HashMap;
 
+use crate::css::computed_value_views::ComputedValuesView;
+use crate::css::custom_properties::Utf16SliceExt;
+use crate::css::retained_fly_string::RetainedUtf16FlyString;
+use crate::dom::element::as_element;
+use crate::dom::entry_node::EntryNode;
+
 unsafe extern "C" {
     /// Tells each client among the `count` slots at `slots` that is not null that its image data changed. Rereads each
     /// slot as it gets to it, as a client told before may unregister one after it.
@@ -35,7 +41,7 @@ unsafe extern "C" {
 pub enum DecodedImageKind {
     /// A raster image whose frame the main thread keeps, see html::bitmap_image.
     Bitmap = 0,
-    /// A multi-frame raster image, which the compositor moves through by itself under the id of its first frame.
+    /// A multi-frame raster image, which the compositor moves through by itself, see html::animated_image.
     AnimatedBitmap = 1,
     /// An SVG image, whose document renders it at the sizes it is drawn at.
     Vector = 2,
@@ -51,11 +57,8 @@ pub struct DecodedImageDataFacts {
     /// The natural size of a raster image.
     pub natural_width: i32,
     pub natural_height: i32,
-    /// For a Bitmap, its BitmapImage; for an AnimatedBitmap, the Gfx::DecodedImageFrame that the compositor animates;
-    /// for a Vector, the SVG::SVGSVGElement at the root of its document, which the cell keeps alive.
+    /// For a Bitmap, its BitmapImage; for an AnimatedBitmap, its AnimatedImage; for a Vector, the SVG::SVGSVGElement at the root of its document, which the cell keeps alive.
     pub content: *const c_void,
-    /// For a Vector, what tells its renderings apart: it changes whenever the image draws itself differently.
-    pub vector_content_identity: Cell<u64>,
 }
 
 /// The sizing of an SVG image, from the style of its root element, in raw CSS pixels.
@@ -109,11 +112,9 @@ pub enum DocumentStateChange {
 /// What tests read of an animated image.
 #[repr(C)]
 pub struct AnimatedImageFactsForTesting {
-    /// The WeakPtr<CompositorHost> that animates the image, or null.
-    pub compositor_host: *mut c_void,
-    pub frame_id: u64,
-    pub session_id: i64,
-    pub frame_count: u32,
+    /// What the connection to the compositor takes as an encoded image.
+    pub image: *const c_void,
+    pub frame_count: usize,
     pub loop_count: u32,
     pub client_count: usize,
 }
@@ -142,6 +143,45 @@ pub const SHARED_RESOURCE_REQUEST_STATE_FETCHING: u8 = 1;
 pub unsafe fn facts_of<'a>(cell: NonNull<c_void>) -> &'a DecodedImageDataFacts {
     // SAFETY: Guaranteed by the caller; the facts are at that offset in the cell.
     unsafe { &*cell.as_ptr().cast::<u8>().add(DECODED_IMAGE_DATA_FACTS_OFFSET).cast() }
+}
+
+/// The color scheme an SVG image drawn with `style` renders in: that of the style where it or its document opts into
+/// `light` or `dark`, and otherwise `fallback`, the preferred one.
+pub(crate) fn vector_image_color_scheme(
+    style: Option<ComputedValuesView<'_>>,
+    document_supports_light_or_dark: bool,
+    fallback: u8,
+) -> u8 {
+    let names_light_or_dark = |schemes: &[RetainedUtf16FlyString]| {
+        schemes.iter().any(|scheme| {
+            let scheme = scheme.to_utf16();
+            scheme.eq_ignore_ascii_case("light") || scheme.eq_ignore_ascii_case("dark")
+        })
+    };
+    // INTEROP: Images use the preferred scheme when neither the element nor its document opts into a supported scheme.
+    //          Controls still default to light.
+    style
+        .and_then(|style| {
+            let ui = style.inherited_ui();
+            (document_supports_light_or_dark || names_light_or_dark(ui.color_schemes.as_slice()))
+                .then_some(ui.color_scheme)
+        })
+        .unwrap_or(fallback)
+}
+
+/// The color scheme an SVG image that `element` draws other than in its box renders in, as [`vector_image_color_scheme`]
+/// answers it.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_element_vector_image_color_scheme(
+    element: EntryNode<'_>,
+    document_supports_light_or_dark: bool,
+    fallback: u8,
+) -> u8 {
+    let (main_thread, element) = element.enter();
+    let style = as_element(&main_thread, element)
+        .installed_style()
+        .map(|style| style.computed_values());
+    vector_image_color_scheme(style, document_supports_light_or_dark, fallback)
 }
 
 /// The index that marks a client registered while the clients were being told of a change, which waits to join them.

@@ -8,7 +8,6 @@
 //! ToggleEvent, https://html.spec.whatwg.org/multipage/interaction.html#toggleevent
 
 use core::ffi::c_void;
-use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
@@ -16,11 +15,11 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 
 /// The dictionary ToggleEventInit of HTML/ToggleEvent.idl.
@@ -41,27 +40,20 @@ pub(crate) struct ToggleEvent {
     source: Option<CppCell>,
 }
 
-impl Inherits<Event> for ToggleEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(ToggleEvent, Event, event);
 
 impl Wrappable for ToggleEvent {}
 
 impl ToggleEvent {
     fn create(
         vm: &Vm,
-        time_stamp: f64,
         event_name: &Utf16String,
         event_init: &EventInit,
         old_state: Utf16String,
         new_state: Utf16String,
         source: Option<CppCell>,
     ) -> Ref<ToggleEvent> {
-        let event = Event::new_at::<ToggleEvent>(time_stamp, event_name, event_init);
+        let event = Event::new::<ToggleEvent>(event_name, event_init);
         allocate(vm, |_| ToggleEvent {
             event,
             old_state,
@@ -78,7 +70,6 @@ impl ToggleEvent {
         let source = event_init_dict.source.map(CppInterface::cell);
         Ok(Self::create(
             cx.vm(),
-            current_high_resolution_time(cx.realm()),
             &r#type,
             &event_init_dict.parent,
             event_init_dict.old_state,
@@ -107,10 +98,8 @@ impl ToggleEvent {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "C++ passes each member of the dictionary")]
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_toggle_event_create(
-    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
     bubbles: bool,
     cancelable: bool,
@@ -129,6 +118,6 @@ pub extern "C" fn web_rust_toggle_event_create(
     let old_state: Utf16String = old_state.to_utf16_fly_string().into();
     let new_state: Utf16String = new_state.to_utf16_fly_string().into();
     let source = source.map(CppCell::from_lent);
-    let event = ToggleEvent::create(vm, time_stamp, &r#type, &event_init, old_state, new_state, source);
+    let event = ToggleEvent::create(vm, &r#type, &event_init, old_state, new_state, source);
     cell_into_abi(event)
 }

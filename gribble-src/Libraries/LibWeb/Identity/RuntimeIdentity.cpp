@@ -80,7 +80,7 @@ RefPtr<SharedDocumentIdentity const> identity_for_environment(HTML::EnvironmentS
         return document->document_identity();
 
     auto& identities = environment_identities();
-    auto const& key = settings.id.to_string();
+    auto const key = settings.id().to_string();
     if (!key.is_empty()) {
         if (auto cached = identities.get(key); cached.has_value())
             return cached.release_value();
@@ -90,7 +90,7 @@ RefPtr<SharedDocumentIdentity const> identity_for_environment(HTML::EnvironmentS
         return nullptr;
 
     // A document's identity follows its top-level document, as a switcher applies its choice to the whole tab.
-    auto const& top_level_url = settings.top_level_creation_url.has_value() ? *settings.top_level_creation_url : settings.creation_url;
+    auto top_level_url = settings.top_level_creation_url().value_or_lazy_evaluated([&] { return settings.creation_url(); });
     auto identity = identity_for_top_level_url(settings.page(), top_level_url);
 
     if (!key.is_empty())
@@ -100,7 +100,7 @@ RefPtr<SharedDocumentIdentity const> identity_for_environment(HTML::EnvironmentS
 
 void forget_environment_identity(HTML::EnvironmentSettingsObject const& settings)
 {
-    auto const& key = settings.id.to_string();
+    auto const key = settings.id().to_string();
     if (!key.is_empty())
         environment_identities().remove(key);
 }

@@ -338,6 +338,9 @@ pub enum Dependency {
     /// no other object while it is a dictionary, so that nothing but the
     /// runtime writes to the property until it is assigned.
     GlobalPropertyUnassigned { object: CellId, offset: u32 },
+    /// The typed array `array` keeps its data at `offset` in the primitive
+    /// storage cage: its buffer is not detached, and its data does not move.
+    TypedArrayStorage { array: CellId, offset: u64 },
     /// No object has the `[[IsHTMLDDA]]` internal slot (`document.all`), so
     /// no object is falsy, loosely equal to null, or of type "undefined".
     NoHtmlDdaObjects,
@@ -389,16 +392,6 @@ pub enum VirtualObjectDescriptorKind {
     Closure { sample_slot: SampleSlot },
 }
 
-/// Set in the return pc (`ExecutionContext::caller_return_pc`) of the frame of
-/// a callee that a call in an inlined callee made without the frames of the
-/// inlined calls it is in (see `SiteKind::Call`): the other bits are the
-/// index of the call's site in the code of the caller frame, which runs the
-/// compiled function. The frame's destination
-/// (`ExecutionContext::caller_dst_raw`) is then the low half of the JIT
-/// frame's frame pointer, from which the site's stack slots are, while the
-/// call runs.
-pub const INLINED_CALL_SITE_BIT: u32 = 1 << 31;
-
 /// Where the interpreter resumes a frame after an exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeMode {
@@ -443,6 +436,7 @@ pub enum ValueLocation {
 pub enum Repr {
     /// A NaN-boxed JS value.
     Tagged,
+    /// The bits of an int32, with zeros in the high 32 bits, so that indices need no extension.
     Int32,
     Float64,
     Bool,

@@ -91,6 +91,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
     if (for_browser_window == ForBrowserWindow::Yes) {
         file_menu->addAction(m_close_current_tab_action);
         file_menu->addAction(m_close_current_window_action);
+        dismiss_menu_on_tab_selection_change(*file_menu);
     }
     file_menu->addSeparator();
     file_menu->addAction(m_open_file_action);
@@ -529,7 +530,7 @@ void Application::create_application_actions(PageOptions const& options)
         auto host = view.current_host_for_settings();
         if (view.is_private() == WebView::IsPrivate::No && !host.is_empty()) {
             auto& settings = Application::settings();
-            settings.set_force_dark_for_host(host, !settings.force_dark_for_host(host));
+            settings.set_force_dark_for_host(host, !settings.force_dark_for_host(host, view.is_private()), view.is_private());
         }
     }));
     m_force_dark_action->setCheckable(true);
@@ -885,7 +886,7 @@ void Application::update_actions_for_active_view() const
     m_navigate_back_action->setEnabled(view && view->can_navigate_back());
     m_navigate_forward_action->setEnabled(view && view->can_navigate_forward());
     m_force_dark_action->setEnabled(view && view->is_private() == WebView::IsPrivate::No && !view->current_host_for_settings().is_empty());
-    m_force_dark_action->setChecked(view && Application::settings().force_dark_for_host(view->current_host_for_settings()));
+    m_force_dark_action->setChecked(view && Application::settings().force_dark_for_host(view->current_host_for_settings(), view->is_private()));
     m_undo_action->setEnabled(text_field_has_focus || (view && view->can_undo()));
     m_redo_action->setEnabled(text_field_has_focus || (view && view->can_redo()));
     m_view_source_action->setEnabled(!view || view->can_view_source());

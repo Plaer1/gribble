@@ -153,7 +153,7 @@ void DocumentCosmeticRuntime::start_for_document(DOM::Document& document)
 
     // 2. Procedural filters run in an isolated world so that page scripts cannot observe or tamper with the evaluator.
     if (!resources.procedural_filters_json.is_empty() && document_accepts_content_blocking(document)
-        && !document.page().content_blocking_protection_enabled(RequestProtection::DisableCosmetics, document.relevant_settings_object().top_level_creation_url)) {
+        && !document.page().content_blocking_protection_enabled(RequestProtection::DisableCosmetics, document.relevant_settings_object().top_level_creation_url())) {
         auto world = Customization::ScriptWorld::create(document);
         if (world.is_error()) {
             dbgln("Content blocker could not create an isolated world for procedural filters");
@@ -183,7 +183,7 @@ bool DocumentCosmeticRuntime::filter_inline_script_before_execution(DOM::Element
 
     // External scripts have no inline node text to filter. Their response bytes and requests are
     // deliberately outside this document-text scriptlet subset.
-    if (script.has_attribute_ns({}, HTML::AttributeNames::src))
+    if (script.get_attribute_ns({}, HTML::AttributeNames::src).has_value())
         return false;
 
     if (runtime->m_pre_execution_script_count_checked >= maximum_pre_execution_script_text_elements_per_document) {
@@ -238,7 +238,7 @@ ErrorOr<String> DocumentCosmeticRuntime::filter_for_picked_selector(DOM::Documen
         return Error::from_string_literal("Elements can only be blocked on web pages");
 
     auto selector_utf16 = Utf16String::from_utf8(selector);
-    if (document.query_selector_all(selector_utf16).is_exception())
+    if (!DOM::RustFFI::rust_dom_valid_style_selector(&document, selector_utf16.raw_identity()))
         return Error::from_string_literal("Picked selector is not a valid CSS selector");
 
     auto host = url.serialized_host().to_byte_string();

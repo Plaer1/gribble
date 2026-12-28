@@ -163,6 +163,7 @@ pub(crate) fn helper_coerce_this(vm: u64) -> u64 {
     0
 }
 
+#[inline]
 pub(crate) fn helper_enter_jit_code(vm: u64) -> u64 {
     crate::jit::entry_exit::helper_enter_jit_code(vm_from_helper_argument(vm)) as u64
 }
@@ -197,14 +198,6 @@ pub(crate) fn try_add_own_property(encoded_base: u64, entry_address: u64) -> u64
         .expose_provenance() as u64
 }
 
-pub(crate) fn can_cache_property_absence(encoded_base: u64) -> u64 {
-    u64::from(
-        Value::from_bits(encoded_base)
-            .as_object()
-            .is_cacheable_for_property_absence(),
-    )
-}
-
 pub(crate) fn try_get_by_id_cache(encoded_base: u64, cache_address: u64) -> u64 {
     // SAFETY: The interpreter passes the address of one of the running executable's property lookup caches.
     let cache = unsafe { &*core::ptr::with_exposed_provenance::<PropertyLookupCache>(cache_address as usize) };
@@ -213,10 +206,10 @@ pub(crate) fn try_get_by_id_cache(encoded_base: u64, cache_address: u64) -> u64 
 
 pub(crate) fn helper_return_promise_to_caller(vm: u64, encoded_value: u64) -> u64 {
     let vm = vm_from_helper_argument(vm);
-    control::return_promise_to_caller(vm, Value::from_bits(encoded_value)).0 as u64
+    control::return_promise_to_caller(vm, Value::from_bits(encoded_value)).to_bits() as u64
 }
 
 pub(crate) fn helper_handle_raw_native_exception(vm: u64, encoded_exception: u64) -> u64 {
     let vm = vm_from_helper_argument(vm);
-    calls::handle_raw_native_exception(vm, Value::from_bits(encoded_exception)).0 as u64
+    calls::handle_raw_native_exception(vm, Value::from_bits(encoded_exception)).to_bits() as u64
 }

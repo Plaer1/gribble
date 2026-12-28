@@ -28,7 +28,6 @@ use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::ShapeKey;
 use crate::runtime::string_object::StringObject;
 use crate::runtime::typed_array::{ContentType, TypedArrayBase};
-use crate::utf16::{has_fly_string_storage, to_utf16_fly_string};
 
 /// The key snapshot of a for-in loop, where the receiver's shape already has one.
 #[jit_abi]
@@ -44,14 +43,50 @@ pub extern "C" fn libjs_jit_open_property_iteration(_vm: &Vm, receiver: u64) -> 
 }
 
 /// The packed-array path of Array.prototype.splice, without coercions or
-/// calls of species constructors. All checks precede its observable work.
+/// calls of species constructors, for calls whose result is used.
+///
+/// # Safety
+///
+/// Like `splice_packed_array()`.
+#[jit_abi]
+pub unsafe extern "C" fn libjs_jit_array_splice(
+    vm: &Vm,
+    receiver: u64,
+    start: i32,
+    delete_count: i32,
+    items: *const Value,
+    item_count: u32,
+) -> u64 {
+    // SAFETY: The caller promises the same.
+    unsafe { splice_packed_array::<true>(vm, receiver, start, delete_count, items, item_count) }
+}
+
+/// Like `libjs_jit_array_splice()`, for calls whose result is unused.
+///
+/// # Safety
+///
+/// Like `splice_packed_array()`.
+#[jit_abi]
+pub unsafe extern "C" fn libjs_jit_array_splice_without_result(
+    vm: &Vm,
+    receiver: u64,
+    start: i32,
+    delete_count: i32,
+    items: *const Value,
+    item_count: u32,
+) -> u64 {
+    // SAFETY: The caller promises the same.
+    unsafe { splice_packed_array::<false>(vm, receiver, start, delete_count, items, item_count) }
+}
+
+/// Splices a packed array, and returns the array of the removed elements with `RETURNS_REMOVED` or undefined without,
+/// or returns the empty value for other receivers. All checks precede the observable work.
 ///
 /// # Safety
 ///
 /// `items` points to `item_count` live, aligned values on the caller's native
 /// stack, outside any object's element storage, for the duration of the call.
-#[jit_abi]
-pub unsafe extern "C" fn libjs_jit_array_splice(
+unsafe fn splice_packed_array<const RETURNS_REMOVED: bool>(
     vm: &Vm,
     receiver: u64,
     start: i32,
@@ -84,20 +119,25 @@ pub unsafe extern "C" fn libjs_jit_array_splice(
     if u64::from(length - delete_count) + u64::from(item_count) > u64::from(u32::MAX) {
         return Value::EMPTY.0;
     }
-    let removed = Array::create(vm, realm, 0, None).must();
-    removed.set_indexed_property_elements_to_undefined(delete_count);
-    for index in 0..delete_count {
-        let value = array
-            .indexed_get(start + index)
-            .expect("packed arrays have every element")
-            .value;
-        removed.set_packed_indexed_element(index, value);
-    }
+    let result = if RETURNS_REMOVED {
+        let removed = Array::create(vm, realm, 0, None).must();
+        removed.set_indexed_property_elements_to_undefined(delete_count);
+        for index in 0..delete_count {
+            let value = array
+                .indexed_get(start + index)
+                .expect("packed arrays have every element")
+                .value;
+            removed.set_packed_indexed_element(index, value);
+        }
+        Value::from_object(removed)
+    } else {
+        Value::UNDEFINED
+    };
     // SAFETY: The caller keeps these values on its native stack, which GC
     // scans while allocating the result. Element storage growth does not collect.
     let items = unsafe { ak::slice_from_raw_parts(items, item_count as usize) };
     array.splice_packed_indexed_elements(start, delete_count, items.iter().copied());
-    Value::from_object(removed).0
+    result.0
 }
 
 /// The property key of a string or symbol, which converting runs no code for.
@@ -149,13 +189,9 @@ fn prototype_chain_lookup_creates_nothing(object: Gc<Object>, key: &PropertyKey)
     true
 }
 
-/// The fly string of a string key, if the string is stored as one already.
-fn fly_string_key(key: Value) -> Option<Utf16FlyString> {
-    if !key.is_string() {
-        return None;
-    }
-    let string = key.as_string().utf16_string();
-    has_fly_string_storage(&string).then(|| to_utf16_fly_string(&string))
+/// The fly string of a string key.
+fn fly_string_key(vm: &Vm, key: Value) -> Option<Utf16FlyString> {
+    key.is_string().then(|| key.as_string().fly_string(vm))
 }
 
 /// Whether an object whose own string-keyed properties are those of its shape has the own property `name`, from the
@@ -217,7 +253,7 @@ pub extern "C" fn libjs_jit_has_own_property(vm: &Vm, object: u64, key: u64) -> 
     } else {
         // NB: Objects with other own string-keyed properties, like the length of arrays, need no fly string.
         if object.own_string_keyed_properties_are_in_shape()
-            && let Some(name) = fly_string_key(key)
+            && let Some(name) = fly_string_key(vm, key)
             && let Some(result) = has_own_string_property(vm, object, &name)
         {
             return Value::from_bool(result).0;
@@ -269,7 +305,7 @@ pub extern "C" fn libjs_jit_has_property(vm: &Vm, key: u64, object: u64) -> u64 
             .map_or(Value::EMPTY, Value::from_bool)
             .0;
     }
-    let name = fly_string_key(key_value);
+    let name = fly_string_key(vm, key_value);
     let mut holder = Some(object.as_object());
     while let Some(current) = holder {
         match name

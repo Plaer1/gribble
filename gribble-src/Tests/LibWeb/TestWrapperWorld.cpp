@@ -11,7 +11,6 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Testing.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/DOM/DOMEventListener.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -31,11 +30,11 @@ class TwoWorlds {
 public:
     TwoWorlds()
         : m_window(Web::Bindings::create_a_window_for_testing())
-        , m_extension_realm_execution_context(Web::Bindings::realm_execution_context_of_wrapper_world_for_window(*m_window, GC::Heap::the().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension)))
+        , m_extension_realm_execution_context(Web::Bindings::realm_execution_context_of_wrapper_world_for_window(*m_window, Web::Bindings::extension_world("extension"_utf16)))
     {
         // NB: The named properties of the window, which script looks up as it sets a global, come from a document.
         auto& settings = principal_settings();
-        auto document = Web::DOM::Document::create(settings.page(), *m_window, settings.creation_url);
+        auto document = Web::DOM::Document::create(settings.page(), *m_window, settings.creation_url());
         m_window->set_associated_document(document);
         document->set_window(*m_window);
     }
@@ -223,7 +222,6 @@ TEST_CASE(extension_world_event_listener_has_principal_settings_object_as_callba
     // The callback of a listener that script of a world other than the main one adds has the settings object of the
     // principal realm as its callback context.
     EXPECT_EQ(event_target->event_listener_count(), 1u);
-    auto& listener = event_target->event_listener_at(0);
-    EXPECT(listener.type == "world-callback-test"_utf16_fly_string);
-    EXPECT(listener.inline_callback_context.ptr() == &worlds.principal_settings());
+    EXPECT(event_target->event_listener_type_at(0) == "world-callback-test"_utf16_fly_string);
+    EXPECT(&Web::Bindings::callback_context_of_event_listener_for_testing(*event_target, 0) == &worlds.principal_settings());
 }

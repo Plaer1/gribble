@@ -10,9 +10,9 @@ use std::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::control_message::FfiSharedCppObject;
-use libweb_rust::web_audio::rendering::node_message::SharedCppObject;
-use libweb_rust::web_audio::rendering::render_node::NodeHandle;
+use libweb_webaudio::control_message::FfiSharedCppObject;
+use libweb_webaudio::rendering::node_message::SharedCppObject;
+use libweb_webaudio::rendering::render_node::NodeHandle;
 
 use super::audio_context::AudioContext;
 use super::audio_node::{
@@ -21,7 +21,7 @@ use super::audio_node::{
 use super::base_audio_context::AnyBaseAudioContext;
 use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::media_capture::media_stream::MediaStream;
 use crate::media_capture::media_stream_constraints::MediaTrackSettings;
@@ -29,6 +29,7 @@ use crate::media_capture::media_stream_track::{AnyMediaStreamTrack, MediaStreamT
 
 // https://webaudio.github.io/web-audio-api/#MediaStreamAudioDestinationNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct MediaStreamAudioDestinationNode {
     node: AudioNode,
 
@@ -36,14 +37,10 @@ pub(crate) struct MediaStreamAudioDestinationNode {
     stream: Ref<MediaStream>,
     track: Ref<MediaStreamTrack>,
     #[gc(untraced)]
-    shared_state: RefCell<Option<libweb_rust::web_audio::rendering::node_message::SharedCppObject>>,
+    shared_state: RefCell<Option<libweb_webaudio::rendering::node_message::SharedCppObject>>,
 }
 
-impl Inherits<AudioNode> for MediaStreamAudioDestinationNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(MediaStreamAudioDestinationNode, AudioNode, node);
 
 impl Wrappable for MediaStreamAudioDestinationNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -53,7 +50,7 @@ impl Wrappable for MediaStreamAudioDestinationNode {
     const FINALIZES: bool = true;
 
     fn finalize(node: Ref<Self>) {
-        // Drop the drain callback — and with it the GC root it holds on the track — on the
+        // Drop the drain callback — and with it its weak reference to the track — on the
         // control thread. Any drain the render node still has queued becomes a no-op.
         if let Some(shared_state) = &*node.shared_state.borrow() {
             unsafe { web_audio_media_destination_clear_drain(shared_state.pointer) };

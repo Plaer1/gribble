@@ -77,7 +77,7 @@ TEST_CASE(gesture_settings_write_failure_keeps_previous_value)
     auto updated = previous;
     updated.enabled = false;
     size_t persist_count = 0;
-    settings.on_persist = [&](JsonValue const&) { ++persist_count; };
+    settings.on_persist = [&] { ++persist_count; };
     struct Observer : WebView::SettingsObserver {
         explicit Observer(WebView::Settings& settings)
             : SettingsObserver(settings)
@@ -104,7 +104,8 @@ TEST_CASE(gesture_settings_mirror_submits_candidate_without_file_path)
 
     size_t persist_count = 0;
     JsonValue submitted_settings;
-    settings.on_persist = [&](JsonValue const& candidate) {
+    settings.on_persist = [&] {
+        auto candidate = settings.serialize_json();
         ++persist_count;
         submitted_settings = candidate;
     };

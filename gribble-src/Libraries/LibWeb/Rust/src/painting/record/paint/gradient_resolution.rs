@@ -497,7 +497,7 @@ fn resolve_color_stop_positions(
                 .transition_hint
                 .unwrap_or(resolved_color_stops[run_start].position);
             i += 1;
-            while i < color_stop_list.len() - 1 && !color_stop_has_position(&resolved_color_stops[i]) {
+            while i < resolved_color_stops.len() - 1 && !color_stop_has_position(&resolved_color_stops[i]) {
                 i += 1;
             }
             let run_end = i;
@@ -865,7 +865,7 @@ pub(crate) fn resolve_gradient_paint(
     gradient_value: &StyleValueData,
     tile_size: CssPixelSize,
 ) -> ResolvedGradientPaint {
-    resolve_gradient_paint_with_input(gradient_value, tile_size, &ColorResolutionInput::for_style(style))
+    resolve_gradient_paint_with_input(gradient_value, tile_size, &crate::css::computed_color::for_style(style))
 }
 
 pub(crate) fn resolve_gradient_paint_with_input(

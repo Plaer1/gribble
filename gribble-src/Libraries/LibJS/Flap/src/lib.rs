@@ -496,6 +496,7 @@ impl Compiler {
             .map(|(index, typed_handler)| {
                 let mut function = ssa::lowering::lower_handler(typed_handler)?;
                 function.exact_u32_arithmetic = self.options.profile == Profile::WebAssembly;
+                function.compares_shifted_tags = self.options.target.architecture == Architecture::Aarch64;
                 ssa::inline::inline_calls(&mut function, &ssa_inline_functions)?;
                 ssa::optimize::resolve_constants(&mut function, &constants);
                 Ok(HandlerTemplate {
@@ -841,6 +842,7 @@ const EXECUTABLE_DISPATCH_TABLE_INDEX = 112
 const VM_DISPATCH_TABLES = 16672
 const DISPATCH_TABLE_INDEX_MASK = 7
 const INT32_TAG = 0x7FFA
+const OBJECT_TAG = 0xFFF9
 const BOOLEAN_TAG = 0x7FF9
 const INT32_TAG_SHIFTED = 0x7FFA000000000000
 const NAN_BASE_TAG = 0x7FF8
@@ -987,6 +989,37 @@ handler Outer() {
                     assert!(assembly.contains(", x9, xzr, ne"), "{assembly}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn loads_sequence_elements_into_machine_registers() {
+        let source = r#"
+handler Switch(index: u8) {
+    let vm = load_vm();
+    dispatch = vm.dispatch_tables[u32(load(index)) & DISPATCH_TABLE_INDEX_MASK];
+    dispatch_next;
+}
+"#;
+        for (architecture, load) in [
+            (Architecture::X86_64, "mov r12, QWORD PTR ["),
+            (Architecture::Aarch64, "ldr x19, ["),
+        ] {
+            let assembly = compiler(architecture)
+                .compile(CompilationUnit {
+                    source: SourceInput {
+                        name: "test.flap",
+                        contents: source,
+                    },
+                    constants: Some(SourceInput {
+                        name: "layout.conf",
+                        contents: include_str!("../tests/interpreter-layout.conf"),
+                    }),
+                })
+                .unwrap();
+            let assembly = assembly.as_str();
+            let handler = &assembly[assembly.find("asm_handler_Switch:").unwrap()..];
+            assert!(handler.contains(load), "{handler}");
         }
     }
 

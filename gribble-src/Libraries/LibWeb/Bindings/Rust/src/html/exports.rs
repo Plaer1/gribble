@@ -23,28 +23,30 @@ use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
 use super::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use super::message_port::MessagePort;
-use super::storage::{Storage, StorageType};
+use super::storage::Storage;
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message};
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::Ref;
 use crate::bindings::interface::{InterfaceCell, cell_from_abi, cell_into_abi, wrap};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
+use crate::css::highlight_registry;
 use crate::dom::event::EventInit;
+use crate::dom::event_hooks;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::html::port_channel::give_up_on_parked_end;
 use crate::html::structured_serialize::cpp::SerializedTransferRecord;
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder, TransferPayload};
 use crate::html::structured_serialize::transfer_record::TransferRecord;
-use crate::storage_api::storage_area_mirror::StorageEndpointType;
-use crate::storage_api::storage_bottle::{obtain_a_local_storage_bottle_map, obtain_a_session_storage_bottle_map};
+use crate::html::{close_watcher, file_input, form_submission, html_media_element};
 use crate::storage_api::storage_key::StorageKey;
 
 /// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
@@ -219,6 +221,12 @@ unsafe extern "C" {
 /// web_rust_release_agent_vm().
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_create_agent_vm() {
+    event_hooks::register();
+    close_watcher::register();
+    file_input::register();
+    form_submission::register();
+    highlight_registry::register();
+    html_media_element::register();
     // SAFETY: The caller's thread has no VM.
     unsafe { js_embedder_create_vm() };
 }
@@ -253,6 +261,7 @@ pub extern "C" fn web_rust_shut_down_agent() {
     MessagePort::shut_down_ports_of_agent(vm);
     crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
     crate::html::event_source::forget_event_sources_of_agent();
+    crate::html::window::forget_windows_of_agent();
     crate::web_gl::context_loss::forget_contexts_of_agent();
     crate::web_sockets::web_socket::forget_web_sockets_of_agent();
     crate::service_worker::shut_down_service_workers_of_agent();
@@ -299,34 +308,6 @@ pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
     BroadcastChannel::deliver_message_locally(vm, message, None);
 }
 
-/// A new Storage object of the type, 0 for "local" and 1 for "session", for the Window whose relevant settings object
-/// this is, whose map is a new storage proxy map over the bottle for that settings object: steps 2 to 4 of the
-/// localStorage and sessionStorage getters. Null when obtaining the bottle map fails.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_storage(
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    storage_type: u8,
-) -> *mut c_void {
-    let vm = settings.vm();
-    let storage_type = StorageType::from_abi(storage_type);
-    let environment = CppEnvironmentSettingsObject::from_lent(settings);
-    let realm = environment.realm();
-    let map = match storage_type {
-        StorageType::Local => obtain_a_local_storage_bottle_map(&environment, StorageEndpointType::LocalStorage),
-        StorageType::Session => obtain_a_session_storage_bottle_map(&environment, StorageEndpointType::SessionStorage),
-    };
-    map.map_or(core::ptr::null_mut(), |map| {
-        cell_into_abi(Storage::create(vm, realm, storage_type, map))
-    })
-}
-
-/// Loads the map of the Storage object now rather than on first access, so changes other processes make start
-/// arriving.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_storage_connect(storage: &InterfaceCell) {
-    storage.implementation::<Storage>().map().connect();
-}
-
 /// Calls `on_item` with each key of the map of the Storage object and its value, raw AK::Utf16Strings that Rust lends
 /// for the call.
 ///
@@ -348,7 +329,7 @@ pub unsafe extern "C" fn web_rust_html_storage_for_each_item(
     }
 }
 
-pub(crate) fn create_storage_event_for_create_event(vm: &Vm, time_stamp: f64) -> Ref<StorageEvent> {
+pub(crate) fn create_storage_event_for_create_event(vm: &Vm) -> Ref<StorageEvent> {
     let event_init = StorageEventInit {
         parent: EventInit::default(),
         key: None,
@@ -357,17 +338,15 @@ pub(crate) fn create_storage_event_for_create_event(vm: &Vm, time_stamp: f64) ->
         url: UsvString::from_utf8(""),
         storage_area: None,
     };
-    StorageEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), event_init)
+    StorageEvent::create(vm, &Utf16String::from_utf8(""), event_init)
 }
 
 /// # Safety
 ///
 /// Each port must be live, and so must the source if it is not null. The type, the port array and the origin are lent
 /// for the call, and the data string is given up.
-#[allow(clippy::too_many_arguments, reason = "C++ passes each member of the dictionary")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_html_create_message_event(
-    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
     data: usize,
     ports: *const *mut c_void,
@@ -391,7 +370,7 @@ pub unsafe extern "C" fn web_rust_html_create_message_event(
     // SAFETY: An origin that is not null is lent for the call.
     let origin = (!origin.is_null()).then(|| unsafe { (*origin).to_origin() });
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = MessageEvent::create_at(vm, time_stamp, &r#type, event_init, origin);
+    let event = MessageEvent::create(vm, &r#type, event_init, origin);
     cell_into_abi(event)
 }
 
@@ -410,7 +389,7 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
     // SAFETY: The caller lends the Window, the source, the record and the origins.
     unsafe {
         let posted_message = PostedMessage {
-            target_window: CppCell::from_lent(target_window),
+            target_window: CppWindow::from_lent(target_window),
             serialize_with_transfer_result: TransferRecord::from_cpp(vm, SerializedTransferRecord::from_raw(record)),
             target_origin: target_origin.as_ref().map(|origin| origin.to_origin()),
             origin: (*origin).to_origin(),

@@ -6,37 +6,39 @@
 
 //! The boolean pseudo-classes an element is in, as the style engine publishes them as facts and the matchers ask them.
 
-use crate::css::style::arrival_walk::{
-    ARRIVAL_ASKS_FOCUS_VISIBLE, ARRIVAL_ASKS_LOCAL_LINK, ARRIVAL_ASKS_MEDIA_STATES,
-    ARRIVAL_ASKS_NOTE_LOCAL_LINK_WITHHELD, ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD,
-};
+use crate::css::style::arrival_walk::{ARRIVAL_ASKS_LOCAL_LINK, ARRIVAL_ASKS_MEDIA_STATES};
 use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
-use crate::dom::editability::{is_editable_or_editing_host, is_in_editable_subtree};
+use crate::dom::editability::{is_editable_or_editing_host, may_be_editable_or_editing_host};
 use crate::dom::element::{as_element, custom_element_state};
 use crate::dom::element_core::{
     ELEMENT_EXTRA_FULLSCREEN, ELEMENT_STATE_BEING_ACTIVATED, ELEMENT_STATE_MARKED_ON_FOCUS_WITHIN_CHAIN,
     INPUT_TYPE_STATE_CHECKBOX, INPUT_TYPE_STATE_HIDDEN, INPUT_TYPE_STATE_RADIO_BUTTON,
 };
+use crate::dom::hooks::{self, InputStep};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::flat_tree_parent;
+use crate::dom::strings::StringField;
 use crate::dom::top_layer::rendered_in_top_layer;
 use crate::html::constraint_validation::{is_candidate_for_constraint_validation, satisfies_its_constraints};
 use crate::html::dialog;
-use crate::html::focus::focused_area;
+use crate::html::focus::{focused_area, should_indicate_focus};
 use crate::html::form_controls::{is_actually_disabled, is_disabled_form_control, is_submit_button};
 use crate::html::form_owner::{associated_elements, default_button, form_owner, is_form_associated_element};
 use crate::html::gauges::{MeterValueState, meter_values};
+use crate::html::hyperlink::href_value;
 use crate::html::input::{InputRangeState, range_state};
 use crate::html::input_state::{
     INPUT_FACT_CHECKED_APPLIES, INPUT_FACT_PLACEHOLDER_APPLIES, INPUT_FACT_READONLY_APPLIES,
     INPUT_FACT_REQUIRED_APPLIES, facts, supports_a_picker, type_state,
 };
+use crate::html::label;
 use crate::html::option::selectedness;
 use crate::html::presentational_hints::has_attribute;
-use crate::html::select::{SELECT_IS_OPEN, SELECT_USER_VALIDITY, has_flag};
+use crate::html::select::{SELECT_IS_OPEN, SELECT_USER_VALIDITY, has_flag, renders_as_list_box};
 use crate::html::text_control::{
     INPUT_CHECKED, INPUT_INDETERMINATE, INPUT_PICKER_IS_OPEN, TEXT_CONTROL_USER_VALIDITY, relevant_value_length,
     text_control_core, text_node,
@@ -48,9 +50,10 @@ crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     /// Whether `element` is in the state `fact`, one of those whose input C++ keeps: `:hover`, `:local-link`, `:target`,
-    /// `:picture-in-picture`, the states of a media element, and for `:focus-visible`, whether the element indicates
-    /// focus.
+    /// `:picture-in-picture` and the states of a media element.
     fn web_css_element_matches_state_fact(element: &NodeCell, fact: u8) -> bool;
+    /// Publishes the hints of `element`, a link, again where its document has an active link color.
+    fn web_css_republish_active_link_color_hint(element: &NodeCell);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,12 +92,6 @@ fn has(main_thread: &MainThread<'_>, element: NodeRef, name: usize) -> bool {
 fn cpp_state(element: NodeRef, fact: StateFact) -> bool {
     // SAFETY: The element is live for the call.
     unsafe { web_css_element_matches_state_fact(element.cell(), fact as u8) }
-}
-
-/// Whether `element` indicates focus, were it focused.
-/// https://drafts.csswg.org/selectors/#indicate-focus
-pub(crate) fn indicates_focus(element: NodeRef) -> bool {
-    cpp_state(element, StateFact::FocusVisible)
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-indeterminate
@@ -136,17 +133,6 @@ fn matches_read_write(main_thread: &MainThread<'_>, element: NodeRef, disabled: 
     is_editable_or_editing_host(main_thread, element)
 }
 
-/// Whether `element` may be editable or an editing host, which a false answer settles without asking its kind.
-fn may_be_editable_or_editing_host(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
-    if is_in_editable_subtree(main_thread, element) {
-        return true;
-    }
-    element.parent().is_some_and(|parent| {
-        is_in_editable_subtree(main_thread, parent)
-            || parent.node_type() == crate::dom::node_core::NodeType::DOCUMENT_NODE
-    })
-}
-
 /// https://drafts.csswg.org/selectors-4/#open-state
 fn matches_open(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     // The :open pseudo-class represents an element that has both “open” and “closed” states, and which is currently in
@@ -168,6 +154,11 @@ fn matches_open(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
         return text_control_core(&element).has(INPUT_PICKER_IS_OPEN) && supports_a_picker(main_thread, element);
     }
     false
+}
+
+/// Whether `element` matches `:-libweb-list-box`, which only the user agent style sheet can use.
+fn matches_list_box(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    is(element, NodeClassId::HTMLSelectElement) && renders_as_list_box(main_thread, element)
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-checked
@@ -224,7 +215,14 @@ fn matches_placeholder_shown(main_thread: &mut MainThread<'_>, element: NodeRef)
 fn matches_link(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     // All a elements that have an href attribute, and all area elements that have an href attribute, must match one of
     // :link and :visited.
-    is_link_kind(element) && has(main_thread, element, ak::fly_string_raw!("href"))
+    link_href(main_thread, element).is_some()
+}
+
+/// The href of the link that `element` is, or none if it is no link.
+pub(crate) fn link_href<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<&'a StringField> {
+    is_link_kind(element)
+        .then(|| href_value(main_thread, element))
+        .flatten()
 }
 
 #[inline(always)]
@@ -274,10 +272,61 @@ fn popover_is_open(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
         && has(main_thread, element, ak::fly_string_raw!("popover"))
 }
 
-fn is_being_activated(element: NodeRef) -> bool {
+pub(crate) fn is_being_activated(element: NodeRef) -> bool {
     element
         .element_core()
         .is_some_and(|core| core.has_state_flag(ELEMENT_STATE_BEING_ACTIVATED))
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
+pub(crate) fn set_being_activated(main_thread: &mut MainThread<'_>, element: NodeRef, active: bool) {
+    if is_being_activated(element) != active {
+        if let Some(core) = element.element_core() {
+            core.set_state_flag(ELEMENT_STATE_BEING_ACTIVATED, active);
+        }
+        record_element_state_changed(element, FfiStateFact::Active, active);
+        // The body's alink colour is a hint on an active link.
+        if matches_link(main_thread, element) {
+            // SAFETY: The element is live.
+            unsafe { web_css_republish_active_link_color_hint(element.cell()) };
+        }
+    }
+
+    // NB: A checkbox and a radio button show that they are being activated.
+    if is(element, NodeClassId::HTMLInputElement)
+        && matches!(
+            type_state(element),
+            INPUT_TYPE_STATE_CHECKBOX | INPUT_TYPE_STATE_RADIO_BUTTON
+        )
+    {
+        hooks::input_step(main_thread, element, InputStep::BeingActivatedChanged, active);
+    }
+
+    // NB: A label element is being activated together with its labeled control.
+    if is(element, NodeClassId::HTMLLabelElement)
+        && let Some(labeled_control) = label::control(main_thread, element)
+    {
+        set_being_activated(main_thread, labeled_control, active);
+    }
+}
+
+/// Sets whether `node` and its ancestors in the flat tree are being activated, up to the first in the top layer.
+/// https://drafts.csswg.org/selectors-4/#useraction-pseudos
+pub(crate) fn set_node_and_ancestors_being_activated(
+    main_thread: &mut MainThread<'_>,
+    node: Option<NodeRef>,
+    active: bool,
+) {
+    let mut current = node;
+    while let Some(node) = current {
+        if node.is_element() {
+            set_being_activated(main_thread, node, active);
+            if rendered_in_top_layer(node) {
+                break;
+            }
+        }
+        current = flat_tree_parent(node);
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-focus
@@ -453,9 +502,10 @@ pub(crate) fn arrival_states(
     set(FfiStateFact::Active, is_being_activated(element));
     set(FfiStateFact::Defined, custom_element_state(element).is_defined());
     set(FfiStateFact::Focus, focused);
-    if focused && focused_area(element.document()) == Some(element) {
-        asks |= ARRIVAL_ASKS_FOCUS_VISIBLE;
-    }
+    set(
+        FfiStateFact::FocusVisible,
+        focused && focused_area(element.document()) == Some(element) && should_indicate_focus(main_thread, element),
+    );
     set(FfiStateFact::Fullscreen, is_fullscreen(element));
     set(FfiStateFact::Modal, is_modal(element));
     set(FfiStateFact::PopoverOpen, popover_is_open(main_thread, element));
@@ -492,7 +542,7 @@ pub(crate) fn arrival_states(
         set(FfiStateFact::Visited, is_visited);
         set(FfiStateFact::AnyLink, is_link || is_visited);
         if is_link && host.known_selectors_test_local_link() == Some(false) {
-            asks |= ARRIVAL_ASKS_NOTE_LOCAL_LINK_WITHHELD;
+            host.engine_memo().local_link_state_is_withheld.set(true);
         } else if is_link || is_visited {
             asks |= ARRIVAL_ASKS_LOCAL_LINK;
         }
@@ -503,7 +553,7 @@ pub(crate) fn arrival_states(
             form_associated || class.is_a(NodeClassId::HTMLFormElement) || class.is_a(NodeClassId::HTMLFieldSetElement);
         let ask_validity = !(can_have_validity && host.known_selectors_test_validity() == Some(false));
         if !ask_validity {
-            asks |= ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD;
+            host.engine_memo().validity_state_is_withheld.set(true);
         }
 
         let checked = matches_checked(element);
@@ -513,6 +563,7 @@ pub(crate) fn arrival_states(
         set(FfiStateFact::Enabled, !disabled && can_match_enabled(element));
         set(FfiStateFact::Indeterminate, matches_indeterminate(main_thread, element));
         set(FfiStateFact::Open, matches_open(main_thread, element));
+        set(FfiStateFact::LibwebListBox, matches_list_box(main_thread, element));
         set(
             FfiStateFact::PlaceholderShown,
             matches_placeholder_shown(main_thread, element),
@@ -583,7 +634,9 @@ pub(crate) fn element_matches_state(main_thread: &MainThread<'_>, element: NodeR
         StateFact::Active => is_being_activated(element),
         StateFact::Defined => custom_element_state(element).is_defined(),
         StateFact::Focus => has_the_focus(element, focused_area(element.document())),
-        StateFact::FocusVisible => focused_area(element.document()) == Some(element) && cpp_state(element, fact),
+        StateFact::FocusVisible => {
+            focused_area(element.document()) == Some(element) && should_indicate_focus(main_thread, element)
+        }
         StateFact::Fullscreen => is_fullscreen(element),
         StateFact::Modal => is_modal(element),
         StateFact::PopoverOpen => popover_is_open(main_thread, element),
@@ -593,6 +646,7 @@ pub(crate) fn element_matches_state(main_thread: &MainThread<'_>, element: NodeR
         StateFact::Enabled => can_match_enabled(element) && !is_actually_disabled(main_thread, element),
         StateFact::Indeterminate => matches_indeterminate(main_thread, element),
         StateFact::Open => matches_open(main_thread, element),
+        StateFact::LibwebListBox => matches_list_box(main_thread, element),
         StateFact::PlaceholderShown => matches_placeholder_shown(main_thread, element),
         StateFact::EvenLessGoodValue
         | StateFact::HighValue
@@ -642,16 +696,4 @@ pub(crate) fn element_matches_state(main_thread: &MainThread<'_>, element: NodeR
         // FIXME: Nothing autofills yet, and volume is never locked, so no element is ever in these states.
         StateFact::Autofill | StateFact::VolumeLocked => false,
     }
-}
-
-/// Whether `element` is in the state `fact`, by its `FfiStateFact` value, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_element_matches_state(element: &NodeCell, fact: FfiStateFact) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
-    element_matches_state(&main_thread, element, StateFact::ALL[fact as usize])
 }

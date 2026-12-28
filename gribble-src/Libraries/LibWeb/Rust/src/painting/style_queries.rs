@@ -144,6 +144,12 @@ pub(crate) fn will_change_promotes_effects_node(style: ComputedValuesView<'_>) -
     will_change_has_any_property(style, &[b"opacity".as_slice(), b"filter".as_slice()])
 }
 
+/// Whether this box can make an enclosing group need isolation from the backdrop.
+pub(crate) fn may_isolate_ancestors(style: ComputedValuesView<'_>) -> bool {
+    let effects = style.effects();
+    effects.mix_blend_mode != mix_blend_mode::NORMAL || filter_has_filters(&effects.backdrop_filter)
+}
+
 // https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
 // Whether the element is a Backdrop Root, which the backdrop of a backdrop-filter below it does not read past.
 pub(crate) fn is_backdrop_root(style: ComputedValuesView<'_>) -> bool {
@@ -281,7 +287,8 @@ pub(crate) fn has_style_containment(style: ComputedValuesView<'_>) -> bool {
     box_values.style_containment
         || box_values.is_size_container
         || box_values.is_inline_size_container
-        || style.content_visibility() == content_visibility::AUTO
+        // NB: content-visibility has no effect on an element without a principal box.
+        || (style.content_visibility() == content_visibility::AUTO && !box_values.display.is_contents())
 }
 
 pub(crate) fn has_paint_containment(arena: &impl PaintRead, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
@@ -840,6 +847,10 @@ pub(crate) fn display(arena: &impl PaintRead, node: NodeSlotId) -> crate::css::d
 
 pub(crate) fn is_anonymous(arena: &impl PaintRead, node: NodeSlotId) -> bool {
     has_flag(arena, node, NodeFlag::Anonymous)
+}
+
+pub(crate) fn is_break(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    arena.node_kind_if_live(node) == Some(NodeKind::BreakNode)
 }
 
 pub(crate) fn is_replaced_box(arena: &impl PaintRead, node: NodeSlotId) -> bool {

@@ -12,7 +12,7 @@ use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -24,7 +24,7 @@ use crate::runtime::module::Module;
 use crate::runtime::module_environment::ExportTarget;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase,
+    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, SetResult,
 };
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::PropertyAttributes;
@@ -43,6 +43,11 @@ unsafe impl Trace for Exports {
         for target in self.0.values() {
             target.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The targets are outside the heap, and the object dirties itself when it resolves one.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -65,7 +70,6 @@ pub static MODULE_NAMESPACE_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_define_own_property: Some(ModuleNamespaceObject::internal_define_own_property),
     internal_has_property: Some(ModuleNamespaceObject::internal_has_property),
     internal_get: Some(ModuleNamespaceObject::internal_get),
-    is_cacheable_for_property_absence: false,
     internal_set: Some(ModuleNamespaceObject::internal_set),
     internal_delete: Some(ModuleNamespaceObject::internal_delete),
     internal_own_property_keys: Some(ModuleNamespaceObject::internal_own_property_keys),
@@ -108,16 +112,20 @@ impl ModuleNamespaceObject {
             }
         });
 
-        realm.create_object(vm, |_| ModuleNamespaceObject {
-            base: Object::new_with_prototype(
+        realm.create_object(vm, |_| {
+            let base = Object::new_with_prototype(
                 vm,
                 Self::CLASS,
                 realm,
                 Some(realm.object_prototype()),
                 MayInterfereWithIndexedPropertyAccess::Yes,
-            ),
-            module,
-            exports: Exports(exports.into_iter().map(|name| (name, Cell::new(None))).collect()),
+            );
+            base.set_has_properties_beyond_shape();
+            ModuleNamespaceObject {
+                base,
+                module,
+                exports: Exports(exports.into_iter().map(|name| (name, Cell::new(None))).collect()),
+            }
         })
     }
 
@@ -188,6 +196,9 @@ impl ModuleNamespaceObject {
             // 11. If targetEnv is empty, throw a ReferenceError exception.
             ExportTarget::binding(target_module.environment()?, &binding.export_name)
         };
+        // NB: The targets are outside the heap, so the object they belong to is recorded.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         target.set(Some(resolved));
         Some(resolved)
     }
@@ -379,16 +390,19 @@ impl ModuleNamespaceObject {
         reason = "the internal method's type lets other objects throw"
     )]
     fn internal_set(
-        _object: &Object,
+        object: &Object,
         _vm: &Vm,
-        _property_key: &PropertyKey,
+        property_key: &PropertyKey,
         _value: Value,
         _receiver: Value,
         _cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         _phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         // 1. Return false.
-        Ok(false)
+        if !property_key.is_symbol() && as_module_namespace_object(object).is_export(property_key) {
+            return Ok(SetResult::RefusedForReadOnlyProperty);
+        }
+        Ok(SetResult::Refused)
     }
 
     // 10.4.6.10 [[Delete]] ( P ), https://tc39.es/ecma262/#sec-module-namespace-exotic-objects-delete-p

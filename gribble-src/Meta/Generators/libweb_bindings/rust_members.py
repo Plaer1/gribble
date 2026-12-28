@@ -470,6 +470,7 @@ class RustMembers:
     attributes_in_order: List[Union[RustAttribute, RustReflectedAttribute, str]] = field(default_factory=list)
     # The identifiers of the operations marked [FIXME] that have no implemented overload, each once.
     unimplemented_operation_names: List[str] = field(default_factory=list)
+    unimplemented_static_operation_names: List[str] = field(default_factory=list)
 
     @property
     def constructor_length(self) -> int:
@@ -570,7 +571,7 @@ def rust_members(interface: Interface) -> RustMembers:
             interface.setlike.value_type, writable_operations(interface.setlike, ["add", "delete", "clear"])
         )
     if interface.maplike is not None:
-        if interface.maplike.key_type.name not in ("DOMString", "CSSOMString"):
+        if interface.maplike.key_type.name != "DOMString":
             fail("its maplike declaration has keys that are not strings")
         members.maplike = RustMaplike(
             interface.maplike.value_type, writable_operations(interface.maplike, ["set", "delete", "clear"])
@@ -759,8 +760,8 @@ def rust_members(interface: Interface) -> RustMembers:
                 )
 
         sets = []
-        # NB: operation_overload_sets() leaves out the operations marked [FIXME], which the prototype records as not
-        #     implemented unless another overload of theirs is.
+        # NB: operation_overload_sets() leaves out the operations marked [FIXME], which the prototype, or the interface
+        #     object if they are static, records as not implemented unless another overload of theirs is.
         overload_sets = operation_overload_sets(interface, static=static)
         for name, operations in overload_sets.items():
             if len(operations) > 1:
@@ -811,13 +812,13 @@ def rust_members(interface: Interface) -> RustMembers:
                     overload.omitted_parameter_index = index
                     overload.implementation_parameters = long_parameters
             sets.append(RustOperationSet(name, overloads, is_static=static))
-        if static and any("FIXME" in operation.extended_attributes for operation in operations_of_interface):
-            fail("it has static operations marked [FIXME], which the Rust bindings do not record yet")
-        if not static:
-            for operation in operations_of_interface:
-                is_unimplemented = "FIXME" in operation.extended_attributes and operation.name not in overload_sets
-                if is_unimplemented and operation.name not in members.unimplemented_operation_names:
-                    members.unimplemented_operation_names.append(operation.name)
+        unimplemented_names = (
+            members.unimplemented_static_operation_names if static else members.unimplemented_operation_names
+        )
+        for operation in operations_of_interface:
+            is_unimplemented = "FIXME" in operation.extended_attributes and operation.name not in overload_sets
+            if is_unimplemented and operation.name not in unimplemented_names:
+                unimplemented_names.append(operation.name)
         return sets
 
     members.operation_sets = operation_sets(static=False)

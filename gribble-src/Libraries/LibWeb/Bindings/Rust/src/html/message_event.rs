@@ -10,18 +10,16 @@
 
 //! MessageEvent, https://html.spec.whatwg.org/multipage/comms.html#messageevent
 
-use core::mem::offset_of;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Must, Object, Realm, Trace, Value, Vm};
+use libjs_rust::api::{GcRefCell, MarkedVec, Must, Object, Trace, Value, Vm};
 use liburl_rust::origin::Origin;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, UsvString, frozen_array_to_js, rooted_sequence_to_js};
-use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, wrap};
+use crate::bindings::interface::{Ref, Wrappable, allocate, wrap};
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::html::message_port::MessagePort;
 use crate::service_worker::service_worker::ServiceWorker;
@@ -86,34 +84,14 @@ pub(crate) struct MessageEvent {
     ports_arrays: WorldEntries<Object>,
 }
 
-impl Inherits<Event> for MessageEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(MessageEvent, Event, event);
 
 impl Wrappable for MessageEvent {}
 
 impl MessageEvent {
-    /// A new MessageEvent in the realm, whose origin is the origin if there is one, and the origin member of the
-    /// dictionary otherwise.
+    /// A new MessageEvent whose origin is the given origin or the origin member of the dictionary otherwise.
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
-        event_name: &Utf16String,
-        event_init: MessageEventInit<'_>,
-        origin: Option<Origin>,
-    ) -> Ref<MessageEvent> {
-        Self::create_at(vm, current_high_resolution_time(realm), event_name, event_init, origin)
-    }
-
-    /// A new MessageEvent whose time stamp is the given one, and whose origin is the origin if there is one, and the
-    /// origin member of the dictionary otherwise.
-    pub(crate) fn create_at(
-        vm: &Vm,
-        time_stamp: f64,
         event_name: &Utf16String,
         event_init: MessageEventInit<'_>,
         origin: Option<Origin>,
@@ -124,7 +102,6 @@ impl MessageEvent {
         };
         Self::create_with_origin(
             vm,
-            time_stamp,
             event_name,
             event_init.parent,
             event_init.data,
@@ -135,12 +112,11 @@ impl MessageEvent {
         )
     }
 
-    /// A new MessageEvent whose time stamp is the given one and whose type is the empty string, for createEvent().
-    pub(crate) fn create_for_create_event(vm: &Vm, time_stamp: f64) -> Ref<MessageEvent> {
+    /// A new MessageEvent whose type is the empty string, for createEvent().
+    pub(crate) fn create_for_create_event(vm: &Vm) -> Ref<MessageEvent> {
         let event_init = MessageEventInit::new(vm);
         Self::create_with_origin(
             vm,
-            time_stamp,
             &Utf16String::from_utf8(""),
             event_init.parent,
             event_init.data,
@@ -154,7 +130,6 @@ impl MessageEvent {
     #[allow(clippy::too_many_arguments, reason = "the event has these attributes")]
     fn create_with_origin(
         vm: &Vm,
-        time_stamp: f64,
         event_name: &Utf16String,
         event_init: EventInit,
         data: StoredValue,
@@ -163,7 +138,7 @@ impl MessageEvent {
         source: Option<MessageEventSource>,
         ports: &MarkedVec<'_, Ref<MessagePort>>,
     ) -> Ref<MessageEvent> {
-        let event = Event::new_at::<MessageEvent>(time_stamp, event_name, &event_init);
+        let event = Event::new::<MessageEvent>(event_name, &event_init);
         allocate(vm, |_| MessageEvent {
             event,
             state: GcRefCell::new(MessageEventState {
@@ -182,7 +157,7 @@ impl MessageEvent {
         r#type: Utf16String,
         event_init_dict: MessageEventInit<'_>,
     ) -> WebIdlResult<Ref<MessageEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict, None))
+        Ok(Self::create(cx.vm(), &r#type, event_init_dict, None))
     }
 
     /// The data attribute as it was stored, for the implementation.

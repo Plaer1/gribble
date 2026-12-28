@@ -523,7 +523,7 @@ impl EventSource {
         // 2. Wait a delay equal to the reconnection time of the event source.
         let timer = CppTimer::create_single_shot(
             vm,
-            u64::try_from(remaining_delay.as_millis()).unwrap_or(u64::MAX),
+            u64::try_from(remaining_delay.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX),
             this,
             |vm, this| {
                 // 3. Optionally, wait some more. In particular, if the previous attempt failed, then user agents might introduce
@@ -704,13 +704,7 @@ impl EventSource {
         let mut event_init = MessageEventInit::new(vm);
         event_init.data = Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(data_buffer))).into();
         event_init.last_event_id = Utf16String::from_utf8(&last_event_id);
-        let event = MessageEvent::create(
-            vm,
-            this.realm,
-            &Utf16String::from_utf8(r#type),
-            event_init,
-            Some(origin.clone()),
-        );
+        let event = MessageEvent::create(vm, &Utf16String::from_utf8(r#type), event_init, Some(origin.clone()));
 
         // 7. Set the data buffer and the event type buffer to the empty string.
         event_type.clear();
@@ -726,6 +720,6 @@ impl EventSource {
     }
 
     fn create_associated_event(&self, event_name: &str) -> Ref<Event> {
-        Event::create(self.realm, event_name, false, false, false)
+        Event::create(event_name, false, false, false)
     }
 }

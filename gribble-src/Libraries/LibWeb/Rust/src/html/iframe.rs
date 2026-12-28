@@ -10,6 +10,7 @@
 //!
 //! See HTML/HTMLIFrameElement.cpp for what its steps ask of C++.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
@@ -30,19 +31,17 @@ use super::navigable_container::{
 };
 use super::presentational_hints::{attribute, attribute_in_no_namespace, has_attribute};
 use crate::dom::dispatch::{LOAD, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::document_load_event_delayer::anything_is_delaying_the_load_event;
 use crate::dom::element::as_element;
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
-use crate::dom::hooks::{self, IsSubtreeRoot};
-use crate::dom::node::NodeCell;
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS, DOCUMENT_OPEN_MUTE_IFRAME_LOAD};
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::{BorrowedString, units_equal};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     fn web_html_iframe_element_cross_origin_isolated_capability(iframe: RawNodeRef) -> bool;
@@ -109,6 +108,13 @@ pub(crate) fn iframe_fullscreen_flag(node: NodeRef) -> bool {
 }
 
 /// https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag
+pub(crate) fn set_iframe_fullscreen_flag(node: NodeRef) {
+    if is_iframe(node) {
+        iframe_core(&node).iframe_fullscreen_flag.set(true);
+    }
+}
+
+/// https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag
 pub(crate) fn unset_iframe_fullscreen_flag(node: NodeRef) {
     if is_iframe(node) {
         iframe_core(&node).iframe_fullscreen_flag.set(false);
@@ -124,7 +130,7 @@ pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, iframe: No
 
     // AD-HOC: The check for "not fully active" is to prevent a crash on the dom/nodes/node-appendchild-crash.html WPT
     //         test.
-    if !hooks::is_fully_active(main_thread, iframe.document()) {
+    if !is_fully_active(iframe.document()) {
         return;
     }
 
@@ -372,7 +378,7 @@ fn take_lazy_load_resumption_steps(
     Some(resumption_steps)
 }
 
-fn stop_lazy_loading(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
+pub(crate) fn stop_lazy_loading(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
     take_lazy_load_resumption_steps(main_thread, iframe);
 }
 
@@ -412,7 +418,7 @@ pub(super) fn cross_origin_isolated_capability(_: &mut MainThread<'_>, iframe: N
 }
 
 /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
-pub(super) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
+pub(crate) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
     // 1. Assert: element's content navigable is not null.
     // AD-HOC: The steps run from a queued task, and the iframe can be removed from its document before the task runs,
     //         which destroys its content navigable. There is no load event to fire then.
@@ -490,75 +496,31 @@ pub(super) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, ifra
     }
 }
 
-/// Can run script.
-///
-/// # Safety
-///
-/// `iframe` must be a live iframe element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_iframe_element_run_load_event_steps(iframe: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, iframe) = unsafe { main_thread_and_node(iframe) };
-    run_iframe_load_event_steps(&mut main_thread, iframe);
-}
-
-/// # Safety
-///
-/// As for [`rust_html_iframe_element_run_load_event_steps`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_iframe_element_will_lazy_load(iframe: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, iframe) = unsafe { main_thread_and_node(iframe) };
-    will_lazy_load_element(&mut main_thread, iframe)
-}
-
 /// Stops intersection-observing `iframe` as a lazy loading element, and sets its lazy load resumption steps to null.
-///
-/// # Safety
-///
-/// As for [`rust_html_iframe_element_run_load_event_steps`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_iframe_element_stop_lazy_loading(iframe: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, iframe) = unsafe { main_thread_and_node(iframe) };
+pub extern "C" fn rust_html_iframe_element_stop_lazy_loading(iframe: EntryNode<'_>) {
+    let (mut main_thread, iframe) = iframe.enter();
     stop_lazy_loading(&mut main_thread, iframe);
+}
+
+/// https://html.spec.whatwg.org/multipage/browsers.html#iframe-sandboxing-flag-set
+pub(super) fn iframe_sandboxing_flag_set(iframe: NodeRef) -> SandboxingFlagSet {
+    iframe_core(&iframe).iframe_sandboxing_flag_set.get()
 }
 
 /// The HTML::SandboxingFlagSet of `iframe`.
 /// https://html.spec.whatwg.org/multipage/browsers.html#iframe-sandboxing-flag-set
-///
-/// # Safety
-///
-/// As for [`rust_html_iframe_element_run_load_event_steps`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_iframe_element_sandboxing_flag_set(iframe: &NodeCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let (_, iframe) = unsafe { main_thread_and_node(iframe) };
-    iframe_core(&iframe).iframe_sandboxing_flag_set.get().bits()
+pub extern "C" fn rust_html_iframe_element_sandboxing_flag_set(iframe: EntryNode<'_>) -> u32 {
+    let (_, iframe) = iframe.enter();
+    iframe_sandboxing_flag_set(iframe).bits()
 }
 
 /// https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag
-///
-/// # Safety
-///
-/// As for [`rust_html_iframe_element_run_load_event_steps`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_iframe_element_fullscreen_flag(iframe: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, iframe) = unsafe { main_thread_and_node(iframe) };
+pub extern "C" fn rust_html_iframe_element_fullscreen_flag(iframe: EntryNode<'_>) -> bool {
+    let (_, iframe) = iframe.enter();
     iframe_fullscreen_flag(iframe)
-}
-
-/// https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag
-///
-/// # Safety
-///
-/// As for [`rust_html_iframe_element_run_load_event_steps`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_iframe_element_set_fullscreen_flag(iframe: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, iframe) = unsafe { main_thread_and_node(iframe) };
-    iframe_core(&iframe).iframe_fullscreen_flag.set(true);
 }
 
 /// Sets the pending resource-timing start time of `iframe` to null if it is for the navigation whose id is
@@ -566,14 +528,13 @@ pub unsafe extern "C" fn rust_html_iframe_element_set_fullscreen_flag(iframe: &N
 ///
 /// # Safety
 ///
-/// As for [`rust_html_iframe_element_run_load_event_steps`], and the string must be live.
+/// `navigation_id` must be the raw word of a live string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_iframe_element_clear_pending_resource_timing_start_time(
-    iframe: &NodeCell,
+    iframe: EntryNode<'_>,
     navigation_id: usize,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, iframe) = unsafe { main_thread_and_node(iframe) };
+    let (_, iframe) = iframe.enter();
     // SAFETY: Guaranteed by the caller.
     let navigation_id = unsafe { BorrowedString::from_raw(navigation_id) };
     let core = iframe_core(&iframe);

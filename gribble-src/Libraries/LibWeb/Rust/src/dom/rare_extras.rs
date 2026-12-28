@@ -7,23 +7,26 @@
 //! The state of a node that Rust keeps in its node rare data: one allocation, which Rust makes as the node first keeps
 //! something in it, and which Node::RareData points at from its RareExtrasField. It holds the collections the node
 //! keeps (see collection.rs), the state of forms and form-associated elements (see html/form_owner.rs), the custom
-//! element registry, definition and is value of elements (see html/custom_element_registry.rs) and their custom element
-//! reaction queues (see html/custom_element_reactions.rs), and behind one more pointer, the state
-//! that even fewer nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs), the explicitly set
-//! attr-elements of elements (see html/attr_associated.rs), the state of popovers and the popover lists of documents
-//! (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top layers of documents (see
-//! top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and the constraint
-//! validation state of submittable elements (see html/constraint_validation.rs), the submission value and the state of
-//! form-associated custom elements (see html/form_associated_custom_element.rs), the attached internals of custom
-//! elements, the DOMTokenLists of the reflected IDL attributes of elements (see html/reflected_token_lists.rs) and the
-//! objects that nodes keep once they made them, such as those of [SameObject] attributes (see
+//! element registry, definition and is value of elements (see html/custom_element_registry.rs), their custom element
+//! reaction queues (see html/custom_element_reactions.rs), the pseudo-elements of elements (see pseudo_element.rs) and
+//! the style state that few elements have (see element.rs), and behind one more pointer, the state that even fewer
+//! nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs), the explicitly set attr-elements and
+//! the internal content attribute map of elements (see html/attr_associated.rs), the state of popovers and the popover
+//! lists of documents (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top layers
+//! of documents (see top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and the
+//! constraint validation state of submittable elements (see html/constraint_validation.rs), the submission value and
+//! the state of form-associated custom elements (see html/form_associated_custom_element.rs), the attached internals of
+//! custom elements, the DOMTokenLists of the reflected IDL attributes of elements (see html/reflected_token_lists.rs)
+//! and the objects that nodes keep once they made them, such as those of [SameObject] attributes (see
 //! svg/reflected_objects.rs), the scripts that documents are going to execute (see html/script.rs), the lists of
-//! speculative fetch URLs of documents (see html/speculative_html_parser.rs), and the state of navigable containers (see
-//! html/navigable_container.rs). Most nodes have none of these, so a node spends no more than the one pointer of its
+//! speculative fetch URLs of documents (see html/speculative_html_parser.rs), the state of navigable containers (see
+//! html/navigable_container.rs), the nonces of elements (see html/html_or_svg_element.rs), and the segmenters of Text
+//! nodes (see character_data.rs). Most nodes have none of these, so a node spends no more than the one pointer of its
 //! rare data on them.
 //!
 //! SVG elements and documents keep SvgExtras instead: the state of use and animation elements (see svg/use_element.rs
-//! and svg/animation.rs) and of SVG script elements (see html/script.rs), and a pointer to the extras above.
+//! and svg/animation.rs) and of SVG script elements (see html/script.rs), and a pointer to the extras above. Text nodes
+//! keep TextExtras, which start with their TextCore.
 //!
 //! Only Rust reads and writes the extras, and frees them as C++ destroys the rare data, which happens as the node is
 //! destroyed, never in a finalizer.
@@ -34,19 +37,24 @@ use core::ffi::c_void;
 
 use libgc_api::Trace;
 
+use super::character_data::SegmentersField;
 use super::collection::CachedCollections;
 use super::collection::CollectionsByTagName;
 use super::cssom_view::ElementScrollState;
+use super::element::ElementStyleExtras;
 use super::fullscreen::PendingFullscreenEventsField;
 use super::hooks;
 use super::node_class::NodeClassId;
+use super::node_core::ElementMember;
+use super::node_core::TextCore;
 use super::node_ref::NodeRef;
+use super::pseudo_element::PseudoElementsField;
 use super::top_layer::TopLayerField;
 use super::trace::WrappableMember;
 use crate::css::scroll_state::DocumentScrollStateField;
 use crate::css::style::element_parts::PartNamesField;
+use crate::html::attr_associated::AriaReferencesField;
 use crate::html::attr_associated::ExplicitlySetAttrElements;
-use crate::html::canvas::CanvasContextField;
 use crate::html::constraint_validation::ConstraintValidationState;
 use crate::html::custom_element_reactions::CustomElementReactionQueueField;
 use crate::html::custom_element_registry::CustomElementFields;
@@ -57,6 +65,10 @@ use crate::html::focus::DocumentFocusField;
 use crate::html::form_associated_custom_element::FormValuesField;
 use crate::html::form_owner::FormAssociation;
 use crate::html::form_owner::FormListsField;
+use crate::html::fragment_scrolling::DocumentFragmentField;
+use crate::html::html_canvas_element::CanvasContextField;
+use crate::html::html_image_element::ImageElementsField;
+use crate::html::html_or_svg_element::NonceField;
 use crate::html::hyperlink::HyperlinkUrlField;
 use crate::html::input_extras::InputExtrasField;
 use crate::html::navigable_container::NavigableContainerField;
@@ -79,12 +91,15 @@ pub const RARE_DATA_EXTRAS_OFFSET: usize = 24;
 /// A field of Node::RareData that points at the extras of its node, or is null while the node keeps nothing in them.
 #[repr(C)]
 pub struct RareExtrasField {
-    /// The RareExtras of the node, or, with IS_SVG_EXTRAS set, the SvgExtras of an SVG element or a document.
+    /// The RareExtras of the node, or, with IS_SVG_EXTRAS set, the SvgExtras of an SVG element or a document, or, with
+    /// IS_TEXT_EXTRAS set, the TextExtras of a Text node.
     extras: Cell<*mut c_void>,
 }
 
 /// The bit of a pointer to extras, whose address leaves it zero, that tells SvgExtras from RareExtras.
-const IS_SVG_EXTRAS: usize = 1;
+const IS_SVG_EXTRAS: usize = 1 << 0;
+/// The bit of a pointer to extras, whose address leaves it zero, that tells TextExtras from RareExtras.
+const IS_TEXT_EXTRAS: usize = 1 << 1;
 
 const _: () = assert!(size_of::<RareExtrasField>() == 8 && align_of::<RareExtrasField>() == 8);
 
@@ -101,6 +116,16 @@ pub(crate) struct SvgExtras {
     pub(crate) smil: SmilField,
     /// The state of an SVG script element.
     pub(crate) svg_script_core: SvgScriptCoreField,
+    /// The extras that any node can have, from the first time the node keeps something in them.
+    extras: OnceCell<Box<RareExtras>>,
+}
+
+/// What the extras of a Text node hold beside the extras that any node can have.
+// NB: A page can have many Text nodes that are assigned to a slot, and that need no other extras.
+#[derive(Default)]
+#[repr(align(8))]
+pub(super) struct TextExtras {
+    pub(super) core: TextCore,
     /// The extras that any node can have, from the first time the node keeps something in them.
     extras: OnceCell<Box<RareExtras>>,
 }
@@ -123,6 +148,10 @@ pub(crate) struct RareExtras {
     // NB: Pages can have many custom elements that keep nothing else in their extras, so these are not among the rarer
     //     extras, whose allocation is much larger.
     pub(crate) custom_element_reaction_queue: CustomElementReactionQueueField,
+    /// The pseudo-elements of an element.
+    pub(super) pseudo_elements: PseudoElementsField,
+    // NB: Pages can have many animated elements, so this is not among the rarer extras either.
+    pub(super) element_style: OnceCell<Box<ElementStyleExtras>>,
     /// The state that even fewer nodes keep, from the first time the node keeps some.
     rarer: OnceCell<Box<RarerExtras>>,
 }
@@ -134,6 +163,9 @@ pub(crate) struct RarerExtras {
     pub(crate) hyperlink_url: HyperlinkUrlField,
     /// The explicitly set attr-elements of an element.
     pub(crate) explicitly_set_attr_elements: ExplicitlySetAttrElements,
+    /// The elements that the ARIA attributes of an element and of its ElementInternals refer to, and the internal
+    /// content attribute map of an element.
+    pub(crate) aria_references: AriaReferencesField,
     /// The state of an HTML element that was shown as a popover.
     pub(crate) popover: PopoverField,
     /// The showing popover lists of a document.
@@ -162,6 +194,8 @@ pub(crate) struct RarerExtras {
     pub(crate) date_time_fields: DateTimeFieldsField,
     /// The state of an input element that only inputs of some types keep.
     pub(crate) input_extras: InputExtrasField,
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce
+    pub(crate) nonce: NonceField,
     /// The part names of an element.
     pub(crate) part_names: PartNamesField,
     /// The set entries of the CustomStateSet of an element.
@@ -170,8 +204,12 @@ pub(crate) struct RarerExtras {
     pub(crate) document_scripts: DocumentScriptsField,
     /// The autofocus candidates of a document, and whether its focused container was focused itself.
     pub(crate) document_focus: DocumentFocusField,
+    /// What a document keeps of its fragment, see html/fragment_scrolling.rs.
+    pub(crate) document_fragment: DocumentFragmentField,
     /// The list of speculative fetch URLs of a document.
     pub(crate) speculative_fetch_urls: SpeculativeFetchUrlsField,
+    /// The img elements whose node document a document is.
+    pub(crate) image_elements: ImageElementsField,
     /// What an element has scrolled to.
     pub(crate) element_scroll: OnceCell<Box<ElementScrollState>>,
     /// The pending scroll events, the snapped areas and the scroll-state() query containers of a document.
@@ -180,6 +218,13 @@ pub(crate) struct RarerExtras {
     pub(crate) document_translator: DocumentTranslatorField,
     /// The content navigable of a navigable container, and what it keeps about it.
     pub(crate) navigable_container: NavigableContainerField,
+    /// The segmenters of the data of a Text node, or those a document clones for its Text nodes.
+    pub(super) segmenters: SegmentersField,
+    /// The manual slot assignment of a slottable.
+    /// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
+    pub(super) manual_slot_assignment: ElementMember,
+    /// The CONTENT_VISIBILITY_AUTO_* flags of an element, see element_visibility.rs.
+    pub(super) content_visibility_auto_state: Cell<u8>,
 }
 
 impl RareExtras {
@@ -206,11 +251,15 @@ unsafe impl Trace for RareExtrasField {
             svg.smil.trace(visitor);
             svg.svg_script_core.trace(visitor);
         }
+        if let Some(text) = self.text() {
+            text.core.trace(visitor);
+        }
         if let Some(extras) = self.get() {
             extras.collections.trace(visitor);
             extras.form_lists.trace(visitor);
             extras.custom_element.trace(visitor);
             extras.custom_element_reaction_queue.trace(visitor);
+            extras.pseudo_elements.trace(visitor);
             if let Some(rarer) = extras.rarer() {
                 rarer.popover.trace(visitor);
                 rarer.popover_lists.trace(visitor);
@@ -223,11 +272,14 @@ unsafe impl Trace for RareExtrasField {
                 rarer.radio_button_groups.trace(visitor);
                 rarer.reflected_objects.trace(visitor);
                 rarer.date_time_fields.trace(visitor);
+                rarer.input_extras.trace(visitor);
                 rarer.document_scripts.trace(visitor);
                 rarer.document_focus.trace(visitor);
+                rarer.document_fragment.trace(visitor);
                 rarer.document_scroll_state.trace(visitor);
                 rarer.document_translator.trace(visitor);
                 rarer.navigable_container.trace(visitor);
+                rarer.manual_slot_assignment.trace(visitor);
             }
         }
     }
@@ -246,13 +298,32 @@ impl RareExtrasField {
         Some(unsafe { &*extras.map_addr(|address| address & !IS_SVG_EXTRAS).cast::<SvgExtras>() })
     }
 
+    /// The extras of a Text node, if this is the field of one that keeps any.
+    #[inline(always)]
+    fn text<'a>(&self) -> Option<&'a TextExtras> {
+        let extras = self.extras.get();
+        if extras.addr() & IS_TEXT_EXTRAS == 0 {
+            return None;
+        }
+        // SAFETY: The bit tells that the field points at TextExtras, which only this module allocates and frees, and
+        //         that live as long as the rare data.
+        Some(unsafe {
+            &*extras
+                .map_addr(|address| address & !IS_TEXT_EXTRAS)
+                .cast::<TextExtras>()
+        })
+    }
+
     /// The extras that any node can have, if the node keeps any.
     #[inline(always)]
     fn get<'a>(&self) -> Option<&'a RareExtras> {
         if let Some(svg) = self.svg() {
             return svg.extras.get().map(|extras| &**extras);
         }
-        // SAFETY: Without the bit, the field is null or points at RareExtras, which only this module allocates and
+        if let Some(text) = self.text() {
+            return text.extras.get().map(|extras| &**extras);
+        }
+        // SAFETY: Without the bits, the field is null or points at RareExtras, which only this module allocates and
         //         frees, and that live as long as the rare data.
         unsafe { self.extras.get().cast::<RareExtras>().as_ref() }
     }
@@ -264,9 +335,27 @@ impl RareExtrasField {
             Box::into_raw(Box::new(SvgExtras::default()))
                 .cast::<c_void>()
                 .map_addr(|address| address | IS_SVG_EXTRAS)
+        } else if node.class_id().is_a(NodeClassId::Text) {
+            Box::into_raw(Box::new(TextExtras::default()))
+                .cast::<c_void>()
+                .map_addr(|address| address | IS_TEXT_EXTRAS)
         } else {
             Box::into_raw(Box::new(RareExtras::default())).cast()
         });
+    }
+}
+
+#[cfg(test)]
+impl RareExtrasField {
+    pub(super) fn ensure_text_extras_for_test<'a>(&self) -> &'a TextExtras {
+        if self.extras.get().is_null() {
+            self.extras.set(
+                Box::into_raw(Box::new(TextExtras::default()))
+                    .cast::<c_void>()
+                    .map_addr(|address| address | IS_TEXT_EXTRAS),
+            );
+        }
+        self.text().expect("the field is that of a Text node")
     }
 }
 
@@ -284,6 +373,12 @@ pub(crate) fn rare_extras<'a>(node: NodeRef) -> Option<&'a RareExtras> {
 #[inline(always)]
 pub(crate) fn svg_extras<'a>(node: NodeRef) -> Option<&'a SvgExtras> {
     node.rare_data().extras_field().and_then(RareExtrasField::svg)
+}
+
+/// The extras of the Text node `node`, if it keeps any, or none for any other node.
+#[inline(always)]
+pub(super) fn text_extras<'a>(node: NodeRef) -> Option<&'a TextExtras> {
+    node.rare_data().extras_field().and_then(RareExtrasField::text)
 }
 
 /// The field of `node`, which is given rare data and extras of its kind if it has none yet.
@@ -309,6 +404,9 @@ pub(crate) fn ensure_rare_extras<'a>(main_thread: &mut MainThread<'_>, node: Nod
     if let Some(svg) = field.svg() {
         return svg.extras.get_or_init(Box::default);
     }
+    if let Some(text) = field.text() {
+        return text.extras.get_or_init(Box::default);
+    }
     field.get().expect("the extras were allocated")
 }
 
@@ -318,6 +416,14 @@ pub(crate) fn ensure_svg_extras<'a>(main_thread: &mut MainThread<'_>, node: Node
     ensure_field(main_thread, node)
         .svg()
         .expect("only an SVG element or a document has SVG extras")
+}
+
+/// The extras of the Text node `node`, which it is given if it has none yet.
+#[inline(always)]
+pub(super) fn ensure_text_extras<'a>(main_thread: &mut MainThread<'_>, node: NodeRef) -> &'a TextExtras {
+    ensure_field(main_thread, node)
+        .text()
+        .expect("only a Text node has text extras")
 }
 
 /// Frees the extras of `field`, for Node::RareData's destructor.
@@ -333,6 +439,10 @@ pub unsafe extern "C" fn rust_dom_rare_extras_destroy(field: &RareExtrasField) {
         // SAFETY: The bit tells that these are SvgExtras, which were allocated as a Box, and nothing reads them
         //         anymore.
         drop(unsafe { Box::from_raw(extras.cast::<SvgExtras>()) });
+    } else if extras.addr() & IS_TEXT_EXTRAS != 0 {
+        let extras = extras.map_addr(|address| address & !IS_TEXT_EXTRAS);
+        // SAFETY: As above, for TextExtras.
+        drop(unsafe { Box::from_raw(extras.cast::<TextExtras>()) });
     } else if !extras.is_null() {
         // SAFETY: The extras were allocated as a Box, and nothing reads them anymore.
         drop(unsafe { Box::from_raw(extras.cast::<RareExtras>()) });

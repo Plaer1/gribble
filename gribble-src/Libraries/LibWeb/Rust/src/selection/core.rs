@@ -21,6 +21,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 
+use crate::dom::document::{UpdateLayoutReason, update_layout};
 use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::{NodeMember, NodeType};
@@ -31,6 +32,7 @@ use crate::dom::range::{
     range_boundary_points, start_and_end_after_setting,
 };
 use crate::dom::trace::WrappableMember;
+use crate::html::text_control::selected_text_of_active_text_control;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -41,6 +43,9 @@ pub const SELECTION_CORE_OFFSET: usize = 24;
 /// A boundary point, https://dom.spec.whatwg.org/#concept-range-bp.
 pub type BoundaryPoint = (NodeRef, u32);
 
+/// A boundary point as the Rust bindings hold it.
+pub type BoundaryPointCell<'a> = (&'a NodeCell, u32);
+
 /// https://w3c.github.io/selection-api/#dfn-direction
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SelectionDirection {
@@ -49,11 +54,9 @@ pub enum SelectionDirection {
     Directionless,
 }
 
-/// An exception that a method of a selection throws, which SelectionOutcome carries to the C++ callers.
-#[repr(u8)]
+/// An exception that a method of a selection throws.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SelectionException {
-    None,
     CollapseDocumentType,
     CollapseOffsetOutOfRange,
     CollapseToStartOfEmpty,
@@ -62,14 +65,13 @@ pub enum SelectionException {
     AnchorOffsetOutOfRange,
     FocusOffsetOutOfRange,
     SelectAllChildrenDocumentType,
-    /// A range method threw, the RangeException of the outcome, with its argument.
-    Range,
 }
 
 /// The exception of a method of a selection.
 #[derive(Clone, Copy)]
 pub enum SelectionError {
     Selection(SelectionException),
+    /// A method of a range threw, with its argument.
     Range(RangeException, u32),
 }
 
@@ -293,6 +295,21 @@ impl SelectionCore {
 
         // NB: The old range stays alive on the stack, where the conservative scan finds it.
         hooks::selection_range_changed(main_thread, self.document(), old_range, range);
+
+        let touched_nodes = [old_range, range].into_iter().flatten().flat_map(|range| {
+            // SAFETY: The old range stays alive on the stack, and the selection keeps the new one alive.
+            let ((start, start_offset), (end, end_offset)) =
+                range_boundary_points(main_thread, unsafe { range.as_ref() });
+            crate::dom::element_visibility::nodes_touched_by_range(
+                (NodeRef::from(start), start_offset),
+                (NodeRef::from(end), end_offset),
+            )
+        });
+        crate::dom::element_visibility::update_relevance_to_the_user_around(
+            main_thread,
+            self.document(),
+            touched_nodes,
+        );
     }
 
     pub(crate) fn is_collapsed_steps(&self, main_thread: &MainThread<'_>) -> bool {
@@ -344,6 +361,55 @@ impl SelectionCore {
     pub(crate) fn remove_all_ranges(&self, main_thread: &mut MainThread<'_>) {
         // The method must make this empty by disassociating its range if this has an associated range.
         self.set_range(main_thread, None);
+    }
+
+    /// The start and the end of the static range that getComposedRanges() returns, or none where it returns an empty
+    /// array.
+    /// https://w3c.github.io/selection-api/#dom-selection-getcomposedranges
+    fn composed_range_points(
+        &self,
+        main_thread: &MainThread<'_>,
+        shadow_roots: &[NodeRef],
+    ) -> Option<(BoundaryPoint, BoundaryPoint)> {
+        let host_of_shadow_tree_to_leave = |node: NodeRef| {
+            let root = node.root();
+            let may_stay_in_tree = !root.is_shadow_root()
+                || shadow_roots
+                    .iter()
+                    .any(|&shadow_root| is_shadow_including_inclusive_descendant_of(shadow_root, root));
+            (!may_stay_in_tree).then(|| root.host().expect("a shadow root has a host"))
+        };
+
+        // 1. If this is empty, return an empty array.
+        // 2. Otherwise, let startNode be start node of the range associated with this, and let startOffset be start
+        //    offset of the range.
+        // 4. Let endNode be end node of the range associated with this, and let endOffset be end offset of the range.
+        let ((mut start_node, mut start_offset), (mut end_node, mut end_offset)) = self.points(main_thread)?;
+
+        // 3. While startNode is a node, startNode's root is a shadow root, and startNode's root is not a
+        //    shadow-including inclusive ancestor of any of options["shadowRoots"], repeat these steps:
+        while let Some(host) = host_of_shadow_tree_to_leave(start_node) {
+            // 1. Set startOffset to index of startNode's root's host.
+            start_offset = host.read(main_thread).index() as u32;
+
+            // 2. Set startNode to startNode's root's host's parent.
+            // NB: A host without a parent leaves no node for the static range to start or end in.
+            start_node = host.parent()?;
+        }
+
+        // 5. While endNode is a node, endNode's root is a shadow root, and endNode's root is not a shadow-including
+        //    inclusive ancestor of any of options["shadowRoots"], repeat these steps:
+        while let Some(host) = host_of_shadow_tree_to_leave(end_node) {
+            // 1. Set endOffset to index of endNode's root's host plus 1.
+            end_offset = host.read(main_thread).index() as u32 + 1;
+
+            // 2. Set endNode to endNode's root's host's parent.
+            end_node = host.parent()?;
+        }
+
+        // 6. Return an array consisting of new StaticRange whose start node is startNode, start offset is startOffset,
+        //    end node is endNode, and end offset is endOffset.
+        Some(((start_node, start_offset), (end_node, end_offset)))
     }
 
     /// https://w3c.github.io/selection-api/#dom-selection-collapse
@@ -547,7 +613,7 @@ impl SelectionCore {
         Ok(())
     }
 
-    fn contains_node_steps(
+    pub(crate) fn contains_node_steps(
         &self,
         main_thread: &MainThread<'_>,
         node: NodeRef,
@@ -604,8 +670,7 @@ impl SelectionCore {
 // Each unsafe one must be called with the core of a live selection and live nodes and ranges.
 
 fn node_of(main_thread: &MainThread<'_>, node: &NodeCell) -> NodeRef {
-    // SAFETY: The caller passes a live node.
-    unsafe { NodeRef::from_cell(node, main_thread) }
+    NodeRef::from_cell(node, main_thread)
 }
 
 /// The anchor of the selection, https://w3c.github.io/selection-api/#dfn-anchor
@@ -630,11 +695,48 @@ pub unsafe fn focus(cx: impl OnMainThread, core: &SelectionCore) -> Option<(&Nod
         .map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
 }
 
-/// The text the stringifier of a selection whose range is `range` returns, where the range is not collapsed, the
-/// selection is not within a text control, and the layout is up to date.
-pub fn stringify_range(cx: impl OnMainThread, range: &RangeCell) -> ak::Utf16String {
-    let mut main_thread = MainThread::of(cx);
-    crate::editing::clipboard::serialize_selection_as_plain_text(&mut main_thread, range)
+/// The start and the end of the static range that getComposedRanges() returns, or none where it returns an empty array.
+/// https://w3c.github.io/selection-api/#dom-selection-getcomposedranges
+///
+/// # Safety
+///
+/// See above.
+pub unsafe fn composed_range_points<'a>(
+    cx: impl OnMainThread,
+    core: &'a SelectionCore,
+    shadow_roots: &[&NodeCell],
+) -> Option<(BoundaryPointCell<'a>, BoundaryPointCell<'a>)> {
+    let main_thread = MainThread::of(cx);
+    let shadow_roots: Vec<_> = shadow_roots
+        .iter()
+        .map(|shadow_root| node_of(&main_thread, shadow_root))
+        .collect();
+    let (start, end) = core.composed_range_points(&main_thread, &shadow_roots)?;
+    let into_cell = |(node, offset): BoundaryPoint| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset);
+    Some((into_cell(start), into_cell(end)))
+}
+
+/// https://w3c.github.io/selection-api/#dom-selection-stringifier
+pub fn stringify(cx: impl OnMainThread, core: &SelectionCore) -> ak::Utf16String {
+    selected_string(&mut MainThread::of(cx), core)
+}
+
+/// See [`stringify`].
+pub(crate) fn selected_string(main_thread: &mut MainThread<'_>, core: &SelectionCore) -> ak::Utf16String {
+    let document = core.document();
+    // If the selection is within a textarea or input element, it must return the selected substring in its value.
+    if let Some(text) = selected_text_of_active_text_control(main_thread, document) {
+        return text;
+    }
+    // SAFETY: The selection keeps the range alive.
+    let Some(range) = core.range().map(|range| unsafe { range.as_ref() }) else {
+        return ak::Utf16String::default();
+    };
+    if core.is_collapsed_steps(main_thread) {
+        return ak::Utf16String::default();
+    }
+    update_layout(main_thread, document, UpdateLayoutReason::NavigableSelectedText);
+    crate::editing::clipboard::serialize_selection_as_plain_text(main_thread, range)
 }
 
 /// The document of the selection's cell, as the bindings hold it.

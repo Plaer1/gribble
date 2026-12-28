@@ -13,6 +13,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
     Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, Realm,
     Trace, Value, Vm,
@@ -36,7 +37,6 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::Event;
 use crate::dom::event::EventInterface;
-use crate::domurl::url_input;
 use crate::html::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use crate::html::message_port::MessagePort;
 use crate::html::structured_serialize::cpp::OwnedSerializedTransferRecord;
@@ -160,7 +160,7 @@ pub(crate) fn service_worker_client(realm: Gc<Realm>) -> ServiceWorkerClient {
 
 // https://url.spec.whatwg.org/#concept-url-parser
 pub(crate) fn parse_with_base(input: &UsvString, base: &Url) -> Option<Url> {
-    basic_parse(url_input(input.units()), BasicParseOptions::new().base_url(base))
+    basic_parse(input.units(), BasicParseOptions::new().base_url(base))
 }
 
 fn has_scheme_http_or_https(url: &Url) -> bool {
@@ -186,6 +186,7 @@ pub(crate) enum ServiceWorkerRequestKind {
     ClientsMatchAll,
     ClientsClaim,
     ClientNavigate,
+    SkipWaiting,
     CacheMatchAll,
     CacheKeys,
     CachePut,
@@ -200,6 +201,11 @@ pub(crate) enum ServiceWorkerRequestKind {
 // SAFETY: A kind of request holds no cells.
 unsafe impl Trace for ServiceWorkerRequestKind {
     fn trace<'c>(&'c self, _: &mut libjs_rust::api::Visitor<'c>) {}
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The value holds no cells.
+        unsafe { EdgeStores::assume_no_edges() }
+    }
 }
 
 #[derive(Trace)]
@@ -239,7 +245,7 @@ pub(crate) fn add_pending_request(
 
 /// Has the realm of an answered request's promise let go of the request. The realm would otherwise keep the promise,
 /// and what the promise is settled with, alive.
-pub(crate) fn release_request(vm: &Vm, request: PendingRequestRef) {
+fn release_request(vm: &Vm, request: PendingRequestRef) {
     let Some(data) = request.promise.realm().embedder_data::<RealmData>() else {
         return;
     };
@@ -933,7 +939,7 @@ fn dispatch_client_message(vm: &Vm, realm: Gc<Realm>, message: ClientMessage) {
         event_init.origin = UsvString::from_utf8(&message.origin);
         event_init.source = Some(MessageEventSource::ServiceWorker(source));
         let Ok(deserialize_record) = deserialize_record else {
-            let event = MessageEvent::create(vm, realm, &Utf16String::from_utf8("messageerror"), event_init, None);
+            let event = MessageEvent::create(vm, &Utf16String::from_utf8("messageerror"), event_init, None);
             event.event().core().set_is_trusted(true);
             destination.event_target.dispatch_event(event);
             return;
@@ -954,7 +960,7 @@ fn dispatch_client_message(vm: &Vm, realm: Gc<Realm>, message: ClientMessage) {
         //        the ports attribute initialized to newPorts.
         event_init.data = deserialize_record.deserialized.into();
         event_init.ports = new_ports;
-        let event = MessageEvent::create(vm, realm, &Utf16String::from_utf8("message"), event_init, None);
+        let event = MessageEvent::create(vm, &Utf16String::from_utf8("message"), event_init, None);
         event.event().core().set_is_trusted(true);
         destination.event_target.dispatch_event(event);
     });
@@ -973,7 +979,7 @@ pub(crate) fn notify_controller_change(vm: &Vm, realm: Gc<Realm>) {
         realm,
         |vm, realm| {
             let container = ServiceWorkerContainer::of_service_worker_client(vm, realm);
-            let event = Event::create(realm, "controllerchange", false, false, false);
+            let event = Event::create("controllerchange", false, false, false);
             event.core().set_is_trusted(true);
             container.event_target.dispatch_event(event);
         },

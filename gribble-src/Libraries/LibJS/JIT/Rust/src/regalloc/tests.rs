@@ -354,7 +354,7 @@ fn swapping_loop_phis_go_through_a_temp_slot() {
           v21 Jump
         b9:
           moves r1 -> r0
-          v22 Return (r0)
+          v23 Return (r0)
         spill slots: 3
         ",
     );
@@ -822,10 +822,9 @@ fn exit_artifact(graph: &Graph, allocation: &Allocation, exit: NodeId) -> crate:
         saves: &[],
         float_saves: &[],
         work,
-        embedded: &crate::relocation::EmbeddedCells::new_in(
+        embedded: &crate::relocation::EmbeddedCells::new(
             &[],
             crate::codegen::cell_encoding(&crate::snapshot::RuntimeInfo::default()),
-            work,
         ),
     }
     .write(&mut sites, &mut artifact)

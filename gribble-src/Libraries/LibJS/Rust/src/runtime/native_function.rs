@@ -69,13 +69,16 @@ pub static NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
 
 define_cell!(NativeFunction, Object, extends: [FunctionObject, Object], methods: NATIVE_FUNCTION_METHODS);
 
-// SAFETY: The realm is the only cell a NativeFunction adds to its FunctionObject; the names are strings.
-unsafe impl Trace for NativeFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.realm.trace(visitor);
-    }
-}
+// SAFETY: The realm is the only cell a NativeFunction adds to its FunctionObject; the names are strings, and the Object
+//         traces the inline storage.
+libgc_api::trace_fields!(unsafe NativeFunction {
+    base,
+    realm;
+    untraced: inline_named_storage,
+    name,
+    initial_name,
+    raw_native_function_index,
+});
 
 impl Deref for NativeFunction {
     type Target = FunctionObject;
@@ -719,6 +722,11 @@ impl RawNativeFunctionResult {
         }
     }
 
+    /// The value of the completion, whether it is normal or throws.
+    pub fn value(&self) -> Value {
+        Value::from_bits(self.payload)
+    }
+
     pub fn into_completion(self) -> ThrowCompletionOr<Value> {
         match self.variant {
             0 => Ok(Value::from_bits(self.payload)),
@@ -747,11 +755,35 @@ pub fn call_raw_native_function(function: RawNativeFunctionPointer, vm: &Vm) -> 
     result.into_completion()
 }
 
-/// Turns a `fn(&Vm) -> ThrowCompletionOr<Value>` into the RawNativeFunctionPointer the interpreter calls a raw native
-/// function through, with the calling convention of LibJS's NativeFunctionPointer on the target. Embedders reach it
-/// as api::raw_native.
+/// Turns a `fn(&Vm) -> RawNativeFunctionResult` into the RawNativeFunctionPointer the interpreter calls a raw native
+/// function through, with the calling convention of LibJS's NativeFunctionPointer on the target: for a function that
+/// has its completion in that form already, which it hands on as it is. Embedders reach it as
+/// api::raw_native_returning_result.
+///
+/// With an argument, the thunk calls `$function`, an `extern "C" fn(&Vm, A) -> RawNativeFunctionResult`, with the VM
+/// and the argument, and hands on its completion without handling it as a Rust value, so that the call can be a jump.
 #[macro_export]
-macro_rules! raw_native {
+macro_rules! raw_native_returning_result {
+    ($function:path, $argument:expr) => {{
+        #[cfg(not(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows")))]
+        unsafe extern "C" fn raw_native_thunk(
+            vm: *mut core::ffi::c_void,
+        ) -> $crate::layout_forward::RawNativeFunctionResult {
+            // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on.
+            $function(unsafe { &*vm.cast::<$crate::interpreter::vm::Vm>() }, $argument)
+        }
+        #[cfg(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows"))]
+        unsafe extern "C" fn raw_native_thunk(
+            result: *mut $crate::layout_forward::RawNativeFunctionResult,
+            vm: *mut core::ffi::c_void,
+        ) {
+            // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on, and room for the
+            //         result.
+            unsafe { result.write($function(&*vm.cast::<$crate::interpreter::vm::Vm>(), $argument)) };
+        }
+        let pointer: $crate::layout_forward::RawNativeFunctionPointer = Some(raw_native_thunk);
+        pointer
+    }};
     ($function:expr) => {{
         #[cfg(not(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows")))]
         unsafe extern "C" fn raw_native_thunk(
@@ -759,11 +791,9 @@ macro_rules! raw_native {
         ) -> $crate::layout_forward::RawNativeFunctionResult {
             // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on.
             let vm = unsafe { &*vm.cast::<$crate::interpreter::vm::Vm>() };
-            let function: fn(
-                &$crate::interpreter::vm::Vm,
-            )
-                -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> = $function;
-            $crate::layout_forward::RawNativeFunctionResult::from_completion(function(vm))
+            let function: fn(&$crate::interpreter::vm::Vm) -> $crate::layout_forward::RawNativeFunctionResult =
+                $function;
+            function(vm)
         }
         #[cfg(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows"))]
         unsafe extern "C" fn raw_native_thunk(
@@ -772,20 +802,32 @@ macro_rules! raw_native {
         ) {
             // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on.
             let vm = unsafe { &*vm.cast::<$crate::interpreter::vm::Vm>() };
-            let function: fn(
-                &$crate::interpreter::vm::Vm,
-            )
-                -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> = $function;
+            let function: fn(&$crate::interpreter::vm::Vm) -> $crate::layout_forward::RawNativeFunctionResult =
+                $function;
             // SAFETY: The caller passes room for the result.
-            unsafe {
-                result.write($crate::layout_forward::RawNativeFunctionResult::from_completion(
-                    function(vm),
-                ))
-            };
+            unsafe { result.write(function(vm)) };
         }
         let pointer: $crate::layout_forward::RawNativeFunctionPointer = Some(raw_native_thunk);
         pointer
     }};
+}
+
+/// Turns a `fn(&Vm) -> ThrowCompletionOr<Value>` into the RawNativeFunctionPointer the interpreter calls a raw native
+/// function through, with the calling convention of LibJS's NativeFunctionPointer on the target. Embedders reach it
+/// as api::raw_native.
+#[macro_export]
+macro_rules! raw_native {
+    ($function:expr) => {
+        $crate::raw_native_returning_result!(
+            |vm: &$crate::interpreter::vm::Vm| -> $crate::layout_forward::RawNativeFunctionResult {
+                let function: fn(
+                    &$crate::interpreter::vm::Vm,
+                )
+                    -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> = $function;
+                $crate::layout_forward::RawNativeFunctionResult::from_completion(function(vm))
+            }
+        )
+    };
 }
 
 pub(crate) use crate::raw_native;
@@ -808,11 +850,7 @@ define_cell!(
 );
 
 // SAFETY: The index is a number; everything else is the NativeFunction's.
-unsafe impl Trace for RawNativeFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
+libgc_api::trace_fields!(unsafe RawNativeFunction { base });
 
 impl Deref for RawNativeFunction {
     type Target = NativeFunction;
@@ -945,11 +983,7 @@ define_cell!(
 );
 
 // SAFETY: The offsets are numbers; everything else is the RawNativeFunction's.
-unsafe impl Trace for DirectGetterFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
+libgc_api::trace_fields!(unsafe DirectGetterFunction { base; untraced: descriptor });
 
 impl Deref for DirectGetterFunction {
     type Target = RawNativeFunction;

@@ -1,23 +1,18 @@
 set(SOURCES
-    AnimatedImage.cpp
     BackingStoreFactory.cpp
     BitmapExport.cpp
     CanvasHost.cpp
     ColorSpaceSkia.cpp
     CompositorState.cpp
-    ContextRasterTargets.cpp
     DisplayListPlayerSVG.cpp
     DisplayListRasterCache.cpp
     DrawnResources.cpp
     FontSkia.cpp
     GainMapSkia.cpp
-    ConnectionFromClient.cpp
-    ConnectionFromPresentation.cpp
-    ConnectionFromWebContent.cpp
     OpenGLContext.cpp
+    OverlayLabel.cpp
     PaintingSurface.cpp
     PresentableSurface.cpp
-    RenderClockConnection.cpp
     SkiaBackendContext.cpp
     SkiaPainter.cpp
     SkiaUtils.cpp
@@ -26,25 +21,13 @@ set(SOURCES
     VSyncScheduler.cpp
 )
 
-set(GENERATED_SOURCES
-    CompositorControlClientEndpoint.h
-    CompositorControlServerEndpoint.h
-    CompositorPresentationClientEndpoint.h
-    CompositorPresentationServerEndpoint.h
-    CompositorWebContentClientEndpoint.h
-    CompositorWebContentServerEndpoint.h
-    RenderClockClientEndpoint.h
-    RenderClockServerEndpoint.h
-)
-
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core FEATURES allocator FFI_HEADER CompositorCoreRustFFI.h)
 target_link_libraries(compositor_core INTERFACE LibCore LibGfx LibMediaCodecs)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(compositor_core INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
 
-add_library(compositorservice STATIC ${SOURCES} ${GENERATED_SOURCES})
-ladybird_generated_sources(compositorservice)
+add_library(compositorservice STATIC ${SOURCES})
 
 if(NOT IOS)
     add_executable(Compositor main.cpp)
@@ -75,7 +58,7 @@ if(NOT IOS)
 endif()
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
-target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
+target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
 
 if (HAS_FONTCONFIG)
     target_link_libraries(compositorservice PRIVATE Fontconfig::Fontconfig)

@@ -185,7 +185,7 @@ private:
     u32 m_remote_layer_context_id { 0 };
     bool m_synchronizing_resize { false };
     MonotonicTime m_last_resize_time { MonotonicTime::now_coarse() };
-    bool m_page_lags_behind_resize { false };
+    u32 m_resized_frames_missed_in_a_row { 0 };
 #endif
 
 #if defined(LADYBIRD_QT_USE_WIN32_PAGE_WINDOW) || defined(LADYBIRD_QT_USE_VULKAN_WINDOW)
@@ -233,11 +233,7 @@ private:
 
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     bool create_page_surface();
-    enum class PageSurfaceContent {
-        Unchanged,
-        MayHaveChanged,
-    };
-    void update_page_surface(PageSurfaceContent);
+    void update_page_surface();
     void hide_page_surface();
     bool page_surface_can_show_frames() const;
     void give_up_on_page_surface();

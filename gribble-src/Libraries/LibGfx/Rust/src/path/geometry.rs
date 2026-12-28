@@ -7,7 +7,8 @@
 //! The data of a path: its verbs, the points that they use and the weights of its conics, and the
 //! rules by which the operations of `Path` add to them.
 
-use super::arcs;
+use super::curves::Point;
+use super::{EllipseRotation, arcs};
 use crate::geometry::FloatPoint;
 use crate::matrix::AffineTransform;
 use crate::paint_enums::WindingRule;
@@ -76,8 +77,11 @@ impl Segment {
 
     /// Whether every point of the segment is the same, so that it goes nowhere.
     pub fn is_degenerate(&self) -> bool {
-        let start = self.start();
-        self.points().iter().all(|point| *point == start)
+        match *self {
+            Self::Line([a, b]) => a == b,
+            Self::Quad([a, b, c]) | Self::Conic([a, b, c], _) => a == c && a == b,
+            Self::Cubic([a, b, c, d]) => a == d && a == b && a == c,
+        }
     }
 }
 
@@ -115,8 +119,36 @@ pub struct PathGeometry {
     last_move_to: FloatPoint,
 }
 
-fn is_finite_point(point: FloatPoint) -> bool {
-    point.x.is_finite() && point.y.is_finite()
+/// Control and end points of four clockwise quarter turns from the rightmost point.
+pub(super) fn ellipse_quarters(center: Point, radius_x: f64, radius_y: f64) -> [[FloatPoint; 2]; 4] {
+    let at = |x, y| FloatPoint {
+        x: (center.x + x) as f32,
+        y: (center.y + y) as f32,
+    };
+    let start = at(radius_x, 0.0);
+    [
+        [at(radius_x, radius_y), at(0.0, radius_y)],
+        [at(-radius_x, radius_y), at(-radius_x, 0.0)],
+        [at(-radius_x, -radius_y), at(0.0, -radius_y)],
+        [at(radius_x, -radius_y), start],
+    ]
+}
+
+// Share the vectorized loop between copies, in-place maps and appends.
+#[inline(never)]
+fn transform_points(points: &mut [FloatPoint], transform: AffineTransform) -> bool {
+    // Accumulate the checks alongside the vectorized mapping, including after an overflow.
+    let mut finite = true;
+    for point in points {
+        *point = transform.map_point(*point);
+        finite &= is_finite_point(*point);
+    }
+    finite
+}
+
+pub(super) fn is_finite_point(point: FloatPoint) -> bool {
+    // Test both coordinates without a branch so we can check several points in parallel.
+    point.x.is_finite() & point.y.is_finite()
 }
 
 impl Default for PathGeometry {
@@ -127,10 +159,14 @@ impl Default for PathGeometry {
 
 impl PathGeometry {
     pub fn new() -> Self {
+        Self::with_capacity(0, 0, 0)
+    }
+
+    pub(super) fn with_capacity(verbs: usize, points: usize, conics: usize) -> Self {
         Self {
-            verbs: Vector::new(),
-            points: Vector::new(),
-            conic_weights: Vector::new(),
+            verbs: Vector::with_capacity(verbs),
+            points: Vector::with_capacity(points),
+            conic_weights: Vector::with_capacity(conics),
             fill_rule: WindingRule::Nonzero,
             has_only_finite_points: true,
             has_current_point: false,
@@ -209,13 +245,18 @@ impl PathGeometry {
     /// The elements of the path. A move that ends the path starts nothing, and is left out.
     pub fn elements(&self) -> PathElements<'_> {
         PathElements {
-            geometry: self,
-            verb_index: 0,
-            point_index: 0,
-            conic_weight_index: 0,
+            verbs: self.verbs().strip_suffix(&[PathVerb::Move]).unwrap_or(self.verbs()),
+            points: self.points(),
+            conic_weights: self.conic_weights(),
             current_point: FloatPoint::default(),
             contour_start: FloatPoint::default(),
         }
+    }
+
+    /// The segments that bound the fill, including a line back to the start of every subpath
+    /// that does not end there.
+    pub(super) fn filled_segments(&self) -> impl Iterator<Item = Segment> {
+        FilledSegments(self.elements())
     }
 
     /// The bounds of the points of the path, as x, y, width and height. A move that ends the path,
@@ -276,21 +317,36 @@ impl PathGeometry {
     }
 
     fn start_of_last_contour(&self) -> FloatPoint {
-        let mut point_index = 0;
-        let mut start = FloatPoint::default();
-        for verb in &self.verbs {
+        let mut point_index = self.points.len();
+        for verb in self.verbs.iter().rev() {
+            point_index -= verb.stored_point_count();
             if *verb == PathVerb::Move {
-                start = self.points[point_index];
+                return self.points[point_index];
             }
-            point_index += verb.stored_point_count();
         }
-        start
+        FloatPoint::default()
     }
 
     pub fn contour_line_to(&mut self, point: FloatPoint) {
         self.start_contour_for_segment();
         self.verbs.push(PathVerb::Line);
         self.push_point(point);
+    }
+
+    pub(super) fn contour_polygon<const N: usize>(&mut self, points: [FloatPoint; N]) {
+        self.contour_move_to(points[0]);
+        // The move is followed by N-1 edges and a close.
+        let mut edges = [PathVerb::Line; N];
+        edges[N - 1] = PathVerb::Close;
+        self.verbs.extend_from_slice(&edges);
+        self.extend_points(&points[1..]);
+    }
+
+    fn extend_points(&mut self, points: &[FloatPoint]) {
+        self.has_only_finite_points &= points
+            .iter()
+            .fold(true, |finite, &point| finite & is_finite_point(point));
+        self.points.extend_from_slice(points);
     }
 
     pub fn contour_quad_to(&mut self, control: FloatPoint, point: FloatPoint) {
@@ -311,6 +367,16 @@ impl PathGeometry {
         self.push_point(control);
         self.push_point(point);
         self.conic_weights.push(weight);
+    }
+
+    /// Append conics with the same non-unit weight to the current contour.
+    pub(super) fn contour_conics<const N: usize>(&mut self, conics: [[FloatPoint; 2]; N], weight: f32) {
+        debug_assert_ne!(weight, 1.0);
+        self.start_contour_for_segment();
+        self.verbs.extend_from_slice(&[PathVerb::Conic; N]);
+        let points = conics.as_flattened();
+        self.extend_points(points);
+        self.conic_weights.extend_from_slice(&[weight; N]);
     }
 
     pub fn contour_cubic_to(&mut self, control1: FloatPoint, control2: FloatPoint, point: FloatPoint) {
@@ -351,6 +417,13 @@ impl PathGeometry {
         self.contour_quad_to(control, point);
     }
 
+    pub fn conic_to(&mut self, control: FloatPoint, point: FloatPoint, weight: f32) {
+        if !self.has_current_point {
+            self.move_to(control);
+        }
+        self.contour_conic_to(control, point, weight);
+    }
+
     pub fn cubic_bezier_curve_to(&mut self, control1: FloatPoint, control2: FloatPoint, point: FloatPoint) {
         if !self.has_current_point {
             self.move_to(control1);
@@ -358,12 +431,25 @@ impl PathGeometry {
         self.contour_cubic_to(control1, control2, point);
     }
 
-    /// An arc of an ellipse, with the parameters of the SVG path command. The rotation is in radians.
+    /// Trace an axis-aligned ellipse clockwise from its rightmost point.
+    pub(super) fn add_ellipse(&mut self, center: Point, radius_x: f64, radius_y: f64) {
+        let quarters = ellipse_quarters(center, radius_x, radius_y);
+        self.move_to(quarters[3][1]);
+        if radius_x == 0.0 || radius_y == 0.0 {
+            for [_, end] in quarters {
+                self.contour_line_to(end);
+            }
+            return;
+        }
+        self.contour_conics(quarters, std::f32::consts::FRAC_1_SQRT_2);
+    }
+
+    /// An arc of an ellipse, with the parameters of the SVG path command.
     pub fn elliptical_arc_to(
         &mut self,
         point: FloatPoint,
         radii: (f32, f32),
-        x_axis_rotation: f32,
+        rotation: EllipseRotation,
         large_arc: bool,
         sweep: bool,
     ) {
@@ -371,29 +457,24 @@ impl PathGeometry {
             self.move_to(point);
             return;
         }
-        arcs::append_elliptical_arc(self, point, radii, x_axis_rotation, large_arc, sweep);
+        arcs::append_elliptical_arc(self, point, radii, rotation, large_arc, sweep);
     }
 
     pub fn arc_to(&mut self, point: FloatPoint, radius: f32, large_arc: bool, sweep: bool) {
-        self.elliptical_arc_to(point, (radius, radius), 0.0, large_arc, sweep);
+        self.elliptical_arc_to(point, (radius, radius), 0.0.into(), large_arc, sweep);
     }
 
-    /// An arc of the ellipse with the given center, radii and rotation, from the current point, which is on the
-    /// ellipse, to the given point, turning by the sweep angle on the unit circle that the ellipse is a mapping of. A
-    /// positive angle turns from the x axis to the y axis. The rotation is in radians.
-    pub fn elliptical_arc_around_center_to(
+    pub fn ellipse_through(
         &mut self,
-        point: FloatPoint,
+        opposite: FloatPoint,
         center: FloatPoint,
         radii: (f32, f32),
-        x_axis_rotation: f32,
-        sweep_angle: f64,
+        rotation: EllipseRotation,
+        sweep: bool,
     ) {
-        if !self.has_current_point {
-            self.move_to(point);
-            return;
+        if self.has_current_point {
+            arcs::append_ellipse(self, opposite, center, radii, rotation, sweep);
         }
-        arcs::append_elliptical_arc_around_center(self, point, center, radii, x_axis_rotation, sweep_angle);
     }
 
     /// Closes the subpath, and starts the next one where it started.
@@ -408,24 +489,41 @@ impl PathGeometry {
     /// Adds the subpaths of the other path. A move that ends this path starts nothing, so it does
     /// not stay in front of the other path's first move. A path without geometry adds no subpaths,
     /// but what it remembers for the operations that follow carries over.
-    pub fn append_path(&mut self, other: &PathGeometry) {
-        if other.has_only_finite_points {
-            self.append_mapped(other, |point| point);
+    pub fn append_path(&mut self, other: &PathGeometry, transform: Option<AffineTransform>) {
+        if other.has_geometry() {
+            let trailing_move = self.remove_trailing_move();
+            let start = self.points.len();
+            self.points.extend_from_slice(&other.points);
+            if transform.is_none_or(|transform| transform_points(&mut self.points[start..], transform)) {
+                self.verbs.extend_from_slice(&other.verbs);
+                self.conic_weights.extend_from_slice(&other.conic_weights);
+            } else {
+                // A non-finite transformed copy contributes no contours.
+                self.points.truncate(start);
+                if let Some(point) = trailing_move {
+                    self.contour_move_to(point);
+                }
+            }
         }
         if other.has_current_point {
             self.has_current_point = true;
-            self.last_move_to = other.last_move_to;
+            self.last_move_to =
+                transform.map_or(other.last_move_to, |transform| transform.map_point(other.last_move_to));
         }
     }
 
-    /// Adds the contours of the other path with its points mapped, as for glyph outlines. The state of
-    /// Path is left as it was; update_state_from_contours() sets it.
-    pub fn append_mapped(&mut self, other: &PathGeometry, map: impl Fn(FloatPoint) -> FloatPoint) {
-        self.append_mapped_contours(&other.verbs, &other.points, &other.conic_weights, map);
+    fn remove_trailing_move(&mut self) -> Option<FloatPoint> {
+        if self.verbs.last() != Some(&PathVerb::Move) {
+            return None;
+        }
+        self.verbs.pop();
+        let point = self.last_point();
+        self.pop_point();
+        Some(point)
     }
 
-    /// Adds contours given as the verbs, points and conic weights of a path, with their points mapped, as
-    /// append_mapped() does.
+    /// Adds contours with their points mapped, as for glyph outlines. The state of Path is left
+    /// as it was, for update_state_from_contours() to set.
     pub fn append_mapped_contours(
         &mut self,
         verbs: &[PathVerb],
@@ -436,10 +534,7 @@ impl PathGeometry {
         if verbs.is_empty() {
             return;
         }
-        if self.verbs.last() == Some(&PathVerb::Move) {
-            self.verbs.pop();
-            self.pop_point();
-        }
+        self.remove_trailing_move();
         let first_appended_point = self.points.len();
         self.verbs.extend_from_slice(verbs);
         self.points.extend(points.iter().map(|point| map(*point)));
@@ -463,13 +558,10 @@ impl PathGeometry {
     }
 
     pub fn transform(&mut self, transform: AffineTransform) {
-        for point in &mut self.points {
-            *point = transform.map_point(*point);
-        }
+        self.has_only_finite_points = transform_points(&mut self.points, transform);
         if self.has_current_point {
             self.last_move_to = transform.map_point(self.last_move_to);
         }
-        self.recompute_finiteness();
     }
 
     fn recompute_finiteness(&mut self) {
@@ -518,47 +610,94 @@ impl PathGeometry {
 }
 
 pub struct PathElements<'a> {
-    geometry: &'a PathGeometry,
-    verb_index: usize,
-    point_index: usize,
-    conic_weight_index: usize,
+    verbs: &'a [PathVerb],
+    points: &'a [FloatPoint],
+    conic_weights: &'a [f32],
     current_point: FloatPoint,
     contour_start: FloatPoint,
+}
+
+impl PathElements<'_> {
+    // Each drawing verb stores exactly N points, ending with the next segment's start.
+    #[inline]
+    fn take_points<const N: usize>(&mut self) -> [FloatPoint; N] {
+        let (points, rest) = self
+            .points
+            .split_first_chunk::<N>()
+            .expect("a path verb has its points");
+        self.points = rest;
+        self.current_point = points[N - 1];
+        *points
+    }
 }
 
 impl Iterator for PathElements<'_> {
     type Item = PathElement;
 
+    // Keep the segment's points in registers as the caller processes it.
+    #[inline(always)]
     fn next(&mut self) -> Option<PathElement> {
-        let verbs = &self.geometry.verbs;
-        let verb = *verbs.get(self.verb_index)?;
-        if verb == PathVerb::Move && self.verb_index + 1 == verbs.len() {
-            return None;
-        }
-        self.verb_index += 1;
-        let points = &self.geometry.points[self.point_index..self.point_index + verb.stored_point_count()];
-        self.point_index += verb.stored_point_count();
+        let (&verb, rest) = self.verbs.split_first()?;
+        self.verbs = rest;
         let start = self.current_point;
         let element = match verb {
             PathVerb::Move => {
-                self.contour_start = points[0];
-                PathElement::MoveTo(points[0])
+                let [point] = self.take_points();
+                self.contour_start = point;
+                PathElement::MoveTo(point)
             }
-            PathVerb::Line => PathElement::Segment(Segment::Line([start, points[0]])),
-            PathVerb::Quad => PathElement::Segment(Segment::Quad([start, points[0], points[1]])),
+            PathVerb::Line => {
+                let [end] = self.take_points();
+                PathElement::Segment(Segment::Line([start, end]))
+            }
+            PathVerb::Quad => {
+                let [control, end] = self.take_points();
+                PathElement::Segment(Segment::Quad([start, control, end]))
+            }
             PathVerb::Conic => {
-                let weight = self.geometry.conic_weights[self.conic_weight_index];
-                self.conic_weight_index += 1;
-                PathElement::Segment(Segment::Conic([start, points[0], points[1]], weight))
+                let (&weight, rest) = self.conic_weights.split_first().expect("a conic has its weight");
+                self.conic_weights = rest;
+                let [control, end] = self.take_points();
+                PathElement::Segment(Segment::Conic([start, control, end], weight))
             }
-            PathVerb::Cubic => PathElement::Segment(Segment::Cubic([start, points[0], points[1], points[2]])),
-            PathVerb::Close => PathElement::Close([start, self.contour_start]),
-        };
-        self.current_point = match element {
-            PathElement::MoveTo(point) => point,
-            PathElement::Segment(segment) => segment.end(),
-            PathElement::Close(_) => self.contour_start,
+            PathVerb::Cubic => {
+                let [first, second, end] = self.take_points();
+                PathElement::Segment(Segment::Cubic([start, first, second, end]))
+            }
+            PathVerb::Close => {
+                self.current_point = self.contour_start;
+                PathElement::Close([start, self.contour_start])
+            }
         };
         Some(element)
+    }
+}
+
+struct FilledSegments<'a>(PathElements<'a>);
+
+impl Iterator for FilledSegments<'_> {
+    type Item = Segment;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Segment> {
+        loop {
+            let elements = &mut self.0;
+            let start = elements.contour_start;
+            let current = elements.current_point;
+            match elements.next() {
+                Some(PathElement::MoveTo(_)) => {
+                    if current != start {
+                        return Some(Segment::Line([current, start]));
+                    }
+                }
+                Some(element) => return element.drawn_segment(),
+                None => {
+                    // Only emit the last implicit closing line once, even for non-finite paths.
+                    elements.current_point = FloatPoint::default();
+                    elements.contour_start = FloatPoint::default();
+                    return (current != start).then_some(Segment::Line([current, start]));
+                }
+            }
+        }
     }
 }

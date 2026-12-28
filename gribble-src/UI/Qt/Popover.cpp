@@ -245,15 +245,21 @@ static bool popovers_fade()
 }
 #endif
 
+void Popover::move_card_to(QPoint global_position)
+{
+    auto margins = layout()->contentsMargins();
+    move(global_position - QPoint(margins.left(), margins.top()));
+#if defined(AK_OS_LINUX)
+    keep_card_in_place_on_wayland();
+#endif
+}
+
 // A popover fades in quickly as it opens, growing out of its anchor.
 // The arrow points at the tip from the edge of the card nearest it. The popover grows out of the tip.
 void Popover::point_arrow_at(QPoint global_tip, bool card_is_below_tip)
 {
     set_anchor_point(global_tip);
     m_card_is_below_arrow_tip = card_is_below_tip;
-#if defined(AK_OS_LINUX)
-    keep_card_in_place_on_wayland();
-#endif
     place_arrow();
 }
 
@@ -462,6 +468,19 @@ void Popover::setVisible(bool visible)
     QWidget::setVisible(visible);
 }
 
+void Popover::finish_fading_in()
+{
+#if defined(AK_OS_MACOS)
+    if (m_opening_snapshot) {
+        m_opening_snapshot->close();
+        setWindowOpacity(1);
+    }
+#else
+    if (!m_is_fading_out)
+        stop_fading();
+#endif
+}
+
 void Popover::close_immediately()
 {
 #if defined(AK_OS_MACOS)
@@ -575,8 +594,8 @@ void Popover::fade_out(AfterFadingOut after_fading_out)
     if (m_is_fading_out)
         return;
     stop_fading();
-    show_fading_picture();
     m_is_fading_out = true;
+    show_fading_picture();
     m_fading_progress = 1;
     m_fading_animation = new QVariantAnimation(this);
     m_fading_animation->setDuration(Motion::EXIT);
@@ -921,8 +940,7 @@ static int popover_card_x(Popover const& popover, PopoverAlignment alignment, QR
 void move_popover_below(Popover& popover, QWidget& anchor, PopoverAlignment alignment, Optional<QRect> anchor_rect)
 {
     auto rect = anchor_rect.value_or(anchor.rect());
-    auto margins = popover.layout()->contentsMargins();
-    auto card_size = popover.size().shrunkBy(margins);
+    auto card_size = popover.size().shrunkBy(popover.layout()->contentsMargins());
     auto anchor_on_screen = anchor_rect_on_screen(anchor, rect);
     auto gap = popover_anchor_gap(popover);
     QPoint card_position { popover_card_x(popover, alignment, anchor_on_screen, card_size.width()), anchor_on_screen.bottom() + gap };
@@ -939,7 +957,7 @@ void move_popover_below(Popover& popover, QWidget& anchor, PopoverAlignment alig
             card_position.setY(available_geometry.top());
     }
 
-    popover.move(card_position - QPoint(margins.left(), margins.top()));
+    popover.move_card_to(card_position);
 
     if (popover.shows_arrow()) {
         auto card_is_below = card_position.y() > anchor_on_screen.center().y();
@@ -955,8 +973,7 @@ void move_popover_below(Popover& popover, QWidget& anchor, PopoverAlignment alig
 void move_popover_above(Popover& popover, QWidget& anchor, PopoverAlignment alignment, Optional<QRect> anchor_rect)
 {
     auto rect = anchor_rect.value_or(anchor.rect());
-    auto margins = popover.layout()->contentsMargins();
-    auto card_size = popover.size().shrunkBy(margins);
+    auto card_size = popover.size().shrunkBy(popover.layout()->contentsMargins());
     auto anchor_on_screen = anchor_rect_on_screen(anchor, rect);
     auto gap = popover_anchor_gap(popover);
     QPoint card_position { popover_card_x(popover, alignment, anchor_on_screen, card_size.width()), anchor_on_screen.top() - gap - card_size.height() };
@@ -971,7 +988,7 @@ void move_popover_above(Popover& popover, QWidget& anchor, PopoverAlignment alig
             card_position.setY(available_geometry.top());
     }
 
-    popover.move(card_position - QPoint(margins.left(), margins.top()));
+    popover.move_card_to(card_position);
 
     if (popover.shows_arrow()) {
         popover.point_arrow_at(popover_arrow_tip(anchor_on_screen, false), false);

@@ -37,11 +37,11 @@ public:
     double send_request(String const& operation, String const& payload);
     DOM::Document* parse_response_document(String const& body, String const& content_type, String const& final_url);
     bool track_node(DOM::Node&);
-    bool track_observer(DOM::MutationObserver&, bool remove);
+    bool track_observer(GC::Cell&, bool remove);
     void set_dispatcher(WebIDL::CallbackType&);
     HTML::WindowProxy* unsafe_window_proxy() const;
     void detach();
-    bool is_detached() const { return m_wrapper_world->is_detached(); }
+    bool is_detached() const;
 
     // Installs the GM_* / GM.* API surface described by a browser-issued payload into this world.
     // Returns the ordered @require sources that must run before the userscript itself.
@@ -52,12 +52,12 @@ public:
     static void dispatch_gm_message(Page const&, StringView token, StringView installation_id, StringView payload);
 
 private:
-    ScriptWorld(GC::Ref<DOM::Document>, GC::Ref<HTML::Window>, GC::Ref<Bindings::WrapperWorld>, GC::Ref<GC::Cell>);
+    ScriptWorld(GC::Ref<DOM::Document>, GC::Ref<HTML::Window>, GC::Ref<GC::ForeignCell>, GC::Ref<GC::Cell>);
     virtual void visit_edges(Cell::Visitor&) override;
 
     GC::Ref<DOM::Document> m_document;
     GC::Ref<HTML::Window> m_window;
-    GC::Ref<Bindings::WrapperWorld> m_wrapper_world;
+    GC::Ref<GC::ForeignCell> m_wrapper_world;
     GC::Ref<GC::Cell> m_realm;
     bool m_allow_unsafe_window { false };
 
@@ -70,7 +70,7 @@ private:
     String m_gm_token;
     GC::Ptr<WebIDL::CallbackType> m_gm_dispatcher;
     Vector<GC::Ptr<DOM::Node>> m_gm_owned_nodes;
-    Vector<GC::Ptr<DOM::MutationObserver>> m_gm_owned_observers;
+    Vector<GC::Ptr<GC::Cell>> m_gm_owned_observers;
     bool m_gm_installed { false };
     bool m_gm_api_revoked { false };
 };

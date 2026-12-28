@@ -42,11 +42,13 @@ public:
 
     // The Hub hears of the window from now on, starting with how it is now.
     void start_reporting_to_hub();
+    bool close_for_extension();
 
     // ^HubWindow
+    virtual void request_window_close(Function<void(bool closed)> on_complete) override;
     virtual void request_close_preflight(Function<void(bool approved)> on_complete) override;
     virtual void cancel_window_close_preflight() override;
-    virtual bool is_window_close_approved() const override { return m_close_approved && !m_is_deciding_on_downloads; }
+    virtual bool is_window_close_approved() const override;
 
 private:
     virtual bool event(QEvent*) override;
@@ -56,11 +58,12 @@ private:
     virtual void resizeEvent(QResizeEvent*) override;
 
     void connect_view();
+    virtual void title_preface_changed() override;
     void update_title();
     void update_in_use_label();
     void report_to_hub();
     void update_pointer_lock_toast();
-    void close_once_page_agrees();
+    void close_once_page_agrees(Function<void(bool)> on_complete);
     void ask_page_to_close();
     void finish_close_preflight(bool approved);
 
@@ -82,6 +85,7 @@ private:
     bool m_close_approved { false };
     // Set while a close waits for the user to let the active downloads stop.
     bool m_is_deciding_on_downloads { false };
+    bool m_closing_for_extension { false };
     bool m_page_is_closed { false };
 };
 

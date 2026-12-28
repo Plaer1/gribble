@@ -7,11 +7,25 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{ForeignCellSlot, Gc, GcWeak, Trace, Vm};
+use libgc_api::visitor::EdgeStores;
+use libjs_rust::api::{ForeignCellSlot, Gc, GcWeak, Trace, Visitor, Vm};
 
-/// A cell of LibWeb's C++ code, which this keeps alive.
-#[derive(Trace)]
+/// A cell of LibWeb's C++ code, which this keeps alive. It never holds another one, so that a list of them outside the
+/// heap needs no records of its own, see Trace::edge_stores().
 pub(crate) struct CppCell(ForeignCellSlot);
+
+// SAFETY: Visits the one cell in the slot.
+unsafe impl Trace for CppCell {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.0.trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Only from_raw() sets the slot, before it returns the CppCell.
+        unsafe { EdgeStores::assume_immutable() }
+    }
+}
 
 impl Clone for CppCell {
     fn clone(&self) -> Self {
@@ -23,25 +37,24 @@ impl Clone for CppCell {
 /// The C++ classes of the cells that LibWeb's C++ code lends the exports of the crate, which name the class of a
 /// LentCppCell.
 pub(crate) mod cpp_class {
-    pub(crate) use libweb_rust::dom::node_class::node_classes::{Document, Element, Node};
+    pub(crate) use libweb_rust::dom::node_class::node_classes::{Document, Element};
 
     /// A GC::Cell of any class, which the code that the export hands it to does not rely on.
     pub(crate) enum Cell {}
 
-    /// A GC::Function<void()> that runs an abort algorithm.
-    pub(crate) enum AbortAlgorithm {}
     /// A GC::Function<void(double)> that runs with the animation frame callbacks of a Window.
     pub(crate) enum AnimationFrameSteps {}
+    /// An HTML::BrowsingContext.
+    pub(crate) enum BrowsingContext {}
+
+    /// An HTML::LocalNavigable.
+    pub(crate) enum LocalNavigable {}
     /// A Fetch::Fetching::BodyStreamPullSource.
     pub(crate) enum BodyStreamPullSource {}
     /// A GC::Function<void(ByteBuffer)>, a Streams::ReadableStreamDefaultReader::SuccessSteps.
     pub(crate) enum BytesSteps {}
     /// A WebIDL::CallbackType, a cell of the bindings that C++ names as a GC::ForeignCell, see bindings::callback.
     pub(crate) enum CallbackType {}
-    /// A CSS::CSSRule.
-    pub(crate) enum CSSRule {}
-    /// A CSS::CSSStyleSheet.
-    pub(crate) enum CSSStyleSheet {}
     /// An HTML::EnvironmentSettingsObject.
     pub(crate) enum EnvironmentSettingsObject {}
     /// A DOM::Event.
@@ -58,10 +71,12 @@ pub(crate) mod cpp_class {
     pub(crate) enum NativeCallbackSteps {}
     /// An HTML::NavigationParams.
     pub(crate) enum NavigationParams {}
+    /// A Page.
+    pub(crate) enum Page {}
+    /// A PageClient.
+    pub(crate) enum PageClient {}
     /// A GC::Function<GC::Ref<WebIDL::Promise>()>, a Streams::PullAlgorithm.
     pub(crate) enum PromiseAlgorithm {}
-    /// A WebRTC::RTCPeerConnection.
-    pub(crate) enum RTCPeerConnection {}
     /// A Streams::ReadRequest.
     pub(crate) enum ReadRequest {}
     /// An HTML::RemoteWindow.

@@ -381,6 +381,15 @@ impl StyleEngine {
             .get_mut(sheet.0 as usize)
             && let Some(mut replacement) = slot.take()
         {
+            // The rules inserted since the last replacement leave with it.
+            let replaced: HashSet<RuleID> = replacement.rules.iter().map(|old| old.rule).collect();
+            for rule in self.current_rules_in_sheet(sheet) {
+                if !replaced.contains(&rule) {
+                    self.remove_rule(rule);
+                }
+            }
+            // Those deleted since then are gone, so no rule can take their place.
+            replacement.rules.retain(|old| self.current_rule_is_live(old.rule));
             replacement.reused = 0;
             replacement.reuse_disabled = false;
             self.host.sheet_rule_replacement = Some(replacement);
@@ -552,6 +561,13 @@ impl StyleEngine {
 
         changes.sheets = moved(staging.sheet_conditions.pairs()).collect();
         for (scope, before, after) in staging.sheets_in_scope.pairs() {
+            // OPTIMIZATION: A sheet usually arrives after all others, which leaves the start of the list as it was.
+            let same = before
+                .iter()
+                .zip(after)
+                .take_while(|(before, after)| before == after)
+                .count();
+            let (before, after) = (&before[same..], &after[same..]);
             let kept_before = before.iter().filter(|sheet| after.contains(sheet));
             let kept_after = after.iter().filter(|sheet| before.contains(sheet));
             if kept_before.ne(kept_after) {

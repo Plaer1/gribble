@@ -25,6 +25,11 @@
 
 namespace Web::HTML {
 
+static bool has_control_flag(FormAssociatedTextControlElement const& control, u16 flag)
+{
+    return (text_control_core(control).flags & flag) != 0;
+}
+
 static size_t decimal_digit_count(u16 value)
 {
     size_t digits = 1;
@@ -199,16 +204,16 @@ FormStateObservation FormStateObservation::observe_impl(DOM::Document const& doc
         auto& node = *node_root;
         if (auto* element = as_if<DOM::Element>(&node)) {
             if (auto* html_element = as_if<HTMLElement>(element)) {
-                if (html_element->is_form_associated_custom_element()) {
+                if (is_form_associated_custom_element(*html_element)) {
                     mark_unsupported(UnsupportedReason::FormAssociatedCustomElement);
                     return result;
                 }
-                if (node.is_editing_host()) {
+                if (node.is_editable_or_editing_host()) {
                     mark_unsupported(UnsupportedReason::EditableContent);
                     return result;
                 }
             }
-            if (auto shadow_root = element->shadow_root(); shadow_root && !shadow_root->is_user_agent_internal()) {
+            if (auto shadow_root = element->shadow_root(); shadow_root && !DOM::is_user_agent_internal(*shadow_root)) {
                 mark_unsupported(UnsupportedReason::AuthorShadowTree);
                 return result;
             }
@@ -226,67 +231,67 @@ FormStateObservation FormStateObservation::observe_impl(DOM::Document const& doc
                     return result;
                 }
                 // File selections can remain associated with an input after changing its type.
-                if (input->has_selected_files()) {
+                if (DOM::RustFFI::rust_html_snapshot_has_files(input)) {
                     mark_unsupported(UnsupportedReason::FileSelection);
                     return result;
                 }
                 // Do not allow a password value to become serializable by changing the type later.
-                if (input->password_value_was_dirty()) {
+                if (has_control_flag(*input, DOM::RustFFI::INPUT_PASSWORD_WAS_DIRTY)) {
                     mark_unsupported(UnsupportedReason::PasswordChanged);
                     return result;
                 }
-                switch (input->type_state()) {
-                case HTMLInputElement::TypeAttributeState::Password:
-                    if (input->dirty_value_flag()) {
+                switch (input_type_state(*input)) {
+                case InputTypeState::Password:
+                    if (has_control_flag(*input, DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
                         mark_unsupported(UnsupportedReason::PasswordChanged);
                         return result;
                     }
                     break;
-                case HTMLInputElement::TypeAttributeState::FileUpload:
-                    if (input->has_selected_files() || input->dirty_value_flag()) {
+                case InputTypeState::FileUpload:
+                    if (DOM::RustFFI::rust_html_snapshot_has_files(input) || has_control_flag(*input, DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
                         mark_unsupported(UnsupportedReason::FileSelection);
                         return result;
                     }
                     break;
-                case HTMLInputElement::TypeAttributeState::Checkbox:
-                case HTMLInputElement::TypeAttributeState::RadioButton:
-                    if (input->dirty_checkedness_flag()) {
+                case InputTypeState::Checkbox:
+                case InputTypeState::RadioButton:
+                    if (has_control_flag(*input, DOM::RustFFI::INPUT_DIRTY_CHECKEDNESS)) {
                         result.has_dirty_fields = true;
                         if (!activity_only) {
                             field = Field {
                                 .tree_order_index = result.visited_node_count - 1,
                                 .kind = Kind::Checkedness,
-                                .checked = input->checked(),
-                                .indeterminate = input->indeterminate(),
+                                .checked = has_control_flag(*input, DOM::RustFFI::INPUT_CHECKED),
+                                .indeterminate = has_control_flag(*input, DOM::RustFFI::INPUT_INDETERMINATE),
                             };
                         }
                     }
                     break;
-                case HTMLInputElement::TypeAttributeState::Hidden:
-                case HTMLInputElement::TypeAttributeState::SubmitButton:
-                case HTMLInputElement::TypeAttributeState::ImageButton:
-                case HTMLInputElement::TypeAttributeState::ResetButton:
-                case HTMLInputElement::TypeAttributeState::Button:
+                case InputTypeState::Hidden:
+                case InputTypeState::SubmitButton:
+                case InputTypeState::ImageButton:
+                case InputTypeState::ResetButton:
+                case InputTypeState::Button:
                     mark_unsupported(UnsupportedReason::UnsupportedInputType);
                     return result;
-                case HTMLInputElement::TypeAttributeState::Text:
-                case HTMLInputElement::TypeAttributeState::Search:
-                case HTMLInputElement::TypeAttributeState::Telephone:
-                case HTMLInputElement::TypeAttributeState::URL:
-                case HTMLInputElement::TypeAttributeState::Email:
-                case HTMLInputElement::TypeAttributeState::Date:
-                case HTMLInputElement::TypeAttributeState::Month:
-                case HTMLInputElement::TypeAttributeState::Week:
-                case HTMLInputElement::TypeAttributeState::Time:
-                case HTMLInputElement::TypeAttributeState::LocalDateAndTime:
-                case HTMLInputElement::TypeAttributeState::Number:
-                case HTMLInputElement::TypeAttributeState::Range:
-                case HTMLInputElement::TypeAttributeState::Color:
-                    if (input->dirty_value_flag()) {
+                case InputTypeState::Text:
+                case InputTypeState::Search:
+                case InputTypeState::Telephone:
+                case InputTypeState::URL:
+                case InputTypeState::Email:
+                case InputTypeState::Date:
+                case InputTypeState::Month:
+                case InputTypeState::Week:
+                case InputTypeState::Time:
+                case InputTypeState::LocalDateAndTime:
+                case InputTypeState::Number:
+                case InputTypeState::Range:
+                case InputTypeState::Color:
+                    if (has_control_flag(*input, DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
                         result.has_dirty_fields = true;
                         if (activity_only)
                             break;
-                        auto value = input->value();
+                        auto value = text_control_relevant_value(*input);
                         if (value.length_in_code_units() > limits.max_value_code_units - min(total_value_code_units, limits.max_value_code_units)) {
                             result.status = Status::LimitExceeded;
                             result.fields.clear();
@@ -315,10 +320,10 @@ FormStateObservation FormStateObservation::observe_impl(DOM::Document const& doc
                     result.fields.clear();
                     return result;
                 }
-                if (textarea->dirty_value_flag()) {
+                if (has_control_flag(*textarea, DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
                     result.has_dirty_fields = true;
                     if (!activity_only) {
-                        auto value = textarea->value();
+                        auto value = text_control_relevant_value(*textarea);
                         if (value.length_in_code_units() > limits.max_value_code_units - min(total_value_code_units, limits.max_value_code_units)) {
                             result.status = Status::LimitExceeded;
                             result.fields.clear();
@@ -370,7 +375,7 @@ FormStateObservation FormStateObservation::observe_impl(DOM::Document const& doc
                     if (auto* option = as_if<HTMLOptionElement>(&select_node)) {
                         if (option->class_state() & DOM::RustFFI::OPTION_DIRTINESS)
                             selection_is_dirty = true;
-                        if (!activity_only && option_selectedness(*option))
+                        if (!activity_only && (option->class_state() & DOM::RustFFI::OPTION_SELECTEDNESS))
                             selected_option_indexes.append(option_index);
                         ++option_index;
                     }
@@ -592,16 +597,16 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
         auto& node = *node_root;
         if (auto* element = as_if<DOM::Element>(&node)) {
             if (auto* html_element = as_if<HTMLElement>(element)) {
-                if (html_element->is_form_associated_custom_element()) {
+                if (is_form_associated_custom_element(*html_element)) {
                     clear_and_fail(Status::Unsupported, UnsupportedReason::FormAssociatedCustomElement);
                     return result;
                 }
-                if (node.is_editing_host()) {
+                if (node.is_editable_or_editing_host()) {
                     clear_and_fail(Status::Unsupported, UnsupportedReason::EditableContent);
                     return result;
                 }
             }
-            if (auto shadow_root = element->shadow_root(); shadow_root && !shadow_root->is_user_agent_internal()) {
+            if (auto shadow_root = element->shadow_root(); shadow_root && !DOM::is_user_agent_internal(*shadow_root)) {
                 clear_and_fail(Status::Unsupported, UnsupportedReason::AuthorShadowTree);
                 return result;
             }
@@ -609,11 +614,11 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
             Optional<StructuralControl> structural_control;
             Optional<Web::HTML::FormStructureObservation::CapturedFieldState> pending_state;
             if (auto* input = as_if<HTMLInputElement>(element)) {
-                if (input->password_value_was_dirty()) {
+                if (has_control_flag(*input, DOM::RustFFI::INPUT_PASSWORD_WAS_DIRTY)) {
                     clear_and_fail(Status::Unsupported, UnsupportedReason::PasswordChanged);
                     return result;
                 }
-                if (input->has_selected_files()) {
+                if (DOM::RustFFI::rust_html_snapshot_has_files(input)) {
                     clear_and_fail(Status::Unsupported, UnsupportedReason::FileSelection);
                     return result;
                 }
@@ -627,52 +632,52 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                     clear_and_fail(Status::LimitExceeded);
                     return result;
                 }
-                switch (input->type_state()) {
-                case HTMLInputElement::TypeAttributeState::Password:
+                switch (input_type_state(*input)) {
+                case InputTypeState::Password:
                     clear_and_fail(Status::Unsupported, UnsupportedReason::PasswordControl);
                     return result;
-                case HTMLInputElement::TypeAttributeState::FileUpload:
+                case InputTypeState::FileUpload:
                     clear_and_fail(Status::Unsupported, UnsupportedReason::FileControl);
                     return result;
-                case HTMLInputElement::TypeAttributeState::Checkbox:
+                case InputTypeState::Checkbox:
                     structural_control = StructuralControl { .kind = FormControlKind::Checkbox };
-                    if (captured_controls && input->dirty_checkedness_flag())
-                        pending_state = Web::HTML::FormStructureObservation::CapturedFieldState { .checked = input->checked(), .indeterminate = input->indeterminate() };
+                    if (captured_controls && has_control_flag(*input, DOM::RustFFI::INPUT_DIRTY_CHECKEDNESS))
+                        pending_state = Web::HTML::FormStructureObservation::CapturedFieldState { .checked = has_control_flag(*input, DOM::RustFFI::INPUT_CHECKED), .indeterminate = has_control_flag(*input, DOM::RustFFI::INPUT_INDETERMINATE) };
                     break;
-                case HTMLInputElement::TypeAttributeState::RadioButton:
+                case InputTypeState::RadioButton:
                     structural_control = StructuralControl { .kind = FormControlKind::Radio };
-                    if (captured_controls && input->dirty_checkedness_flag())
-                        pending_state = Web::HTML::FormStructureObservation::CapturedFieldState { .checked = input->checked() };
+                    if (captured_controls && has_control_flag(*input, DOM::RustFFI::INPUT_DIRTY_CHECKEDNESS))
+                        pending_state = Web::HTML::FormStructureObservation::CapturedFieldState { .checked = has_control_flag(*input, DOM::RustFFI::INPUT_CHECKED) };
                     break;
-                case HTMLInputElement::TypeAttributeState::Hidden:
-                case HTMLInputElement::TypeAttributeState::SubmitButton:
-                case HTMLInputElement::TypeAttributeState::ImageButton:
-                case HTMLInputElement::TypeAttributeState::ResetButton:
-                case HTMLInputElement::TypeAttributeState::Button:
+                case InputTypeState::Hidden:
+                case InputTypeState::SubmitButton:
+                case InputTypeState::ImageButton:
+                case InputTypeState::ResetButton:
+                case InputTypeState::Button:
                     clear_and_fail(Status::Unsupported, UnsupportedReason::UnsupportedInputType);
                     return result;
-                case HTMLInputElement::TypeAttributeState::Text:
-                case HTMLInputElement::TypeAttributeState::Search:
-                case HTMLInputElement::TypeAttributeState::Telephone:
-                case HTMLInputElement::TypeAttributeState::URL:
-                case HTMLInputElement::TypeAttributeState::Email:
-                case HTMLInputElement::TypeAttributeState::Date:
-                case HTMLInputElement::TypeAttributeState::Month:
-                case HTMLInputElement::TypeAttributeState::Week:
-                case HTMLInputElement::TypeAttributeState::Time:
-                case HTMLInputElement::TypeAttributeState::LocalDateAndTime:
-                case HTMLInputElement::TypeAttributeState::Number:
-                case HTMLInputElement::TypeAttributeState::Range:
-                case HTMLInputElement::TypeAttributeState::Color:
+                case InputTypeState::Text:
+                case InputTypeState::Search:
+                case InputTypeState::Telephone:
+                case InputTypeState::URL:
+                case InputTypeState::Email:
+                case InputTypeState::Date:
+                case InputTypeState::Month:
+                case InputTypeState::Week:
+                case InputTypeState::Time:
+                case InputTypeState::LocalDateAndTime:
+                case InputTypeState::Number:
+                case InputTypeState::Range:
+                case InputTypeState::Color:
                     structural_control = StructuralControl { .kind = FormControlKind::TextInput };
-                    if (captured_controls && input->dirty_value_flag()) {
+                    if (captured_controls && has_control_flag(*input, DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
                         auto remaining_value_budget = limits.max_value_code_units - min(total_captured_value_code_units, limits.max_value_code_units);
-                        auto preflight_value_length = input->current_value_length();
+                        auto preflight_value_length = DOM::RustFFI::rust_html_snapshot_value_length(input);
                         if (preflight_value_length > remaining_value_budget) {
                             clear_and_fail(Status::LimitExceeded);
                             return result;
                         }
-                        auto value = input->value();
+                        auto value = text_control_relevant_value(*input);
                         auto value_length = value.length_in_code_units();
                         if (value_length != preflight_value_length || value_length > remaining_value_budget) {
                             clear_and_fail(Status::LimitExceeded);
@@ -687,7 +692,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                     return result;
                 }
                 if (structural_control.has_value())
-                    structural_control->element.input_type = input->type().to_utf16_string();
+                    structural_control->element.input_type = input_type_keyword(*input).to_utf16_string();
             } else if (is<HTMLTextAreaElement>(element)) {
                 auto remaining_structural_code_units = limits.max_total_structural_code_units - min(total_structural_code_units, limits.max_total_structural_code_units);
                 auto autocomplete_safety = check_autocomplete_tokens(as<HTMLTextAreaElement>(*element), remaining_structural_code_units);
@@ -701,14 +706,14 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                 }
                 structural_control = StructuralControl { .kind = FormControlKind::TextArea };
                 auto& textarea = as<HTMLTextAreaElement>(*element);
-                if (captured_controls && textarea.dirty_value_flag()) {
+                if (captured_controls && has_control_flag(textarea, DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
                     auto remaining_value_budget = limits.max_value_code_units - min(total_captured_value_code_units, limits.max_value_code_units);
-                    auto preflight_value_length = textarea.api_value_length_without_allocation();
+                    auto preflight_value_length = DOM::RustFFI::rust_html_snapshot_value_length(&textarea);
                     if (preflight_value_length > remaining_value_budget) {
                         clear_and_fail(Status::LimitExceeded);
                         return result;
                     }
-                    auto value = textarea.value();
+                    auto value = text_control_relevant_value(textarea);
                     auto value_length = value.length_in_code_units();
                     if (value_length != preflight_value_length || value_length > remaining_value_budget) {
                         clear_and_fail(Status::LimitExceeded);
@@ -731,7 +736,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                 structural_control = StructuralControl { .kind = select->has_attribute("multiple"_utf16_fly_string) ? FormControlKind::SelectMultiple : FormControlKind::SelectOne };
             } else if (is<HTMLImageElement>(*element)) {
                 // Images participate in legacy form named access but have no user-editable control state to capture.
-            } else if (auto* html_element = as_if<HTMLElement>(element); html_element && html_element->is_form_associated_element()) {
+            } else if (auto* html_element = as_if<HTMLElement>(element); html_element && is_form_associated_element(*html_element)) {
                 // Controls with state models outside the explicitly supported set cannot
                 // silently disappear from a purported complete structural target.
                 clear_and_fail(Status::Unsupported, UnsupportedReason::UnsupportedFormControl);
@@ -808,7 +813,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                 }
                 control_path_entries.append(current_path_index);
                 control_select_slots.append(SIZE_MAX);
-                if (auto* input = as_if<HTMLInputElement>(element); input && input->type_state() == HTMLInputElement::TypeAttributeState::RadioButton) {
+                if (auto* input = as_if<HTMLInputElement>(element); input && input_type_state(*input) == InputTypeState::RadioButton) {
                     radio_inputs.append(GC::Ref<HTMLInputElement>(*input));
                     radio_control_indices.append(result.controls.size() - 1);
                 }
@@ -837,7 +842,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                 }
                 if (captured_controls) {
                     auto option_index = select_control.options.size();
-                    if (option_selectedness(*option))
+                    if ((option->class_state() & DOM::RustFFI::OPTION_SELECTEDNESS))
                         selected_indexes_by_control[nearest_select_control].append(option_index);
                     if (option->class_state() & DOM::RustFFI::OPTION_DIRTINESS)
                         select_has_dirty_option[nearest_select_control] = 1;
@@ -928,7 +933,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
         u32 member_count = 0;
         for (size_t other_index = 0; other_index < radio_inputs.size(); ++other_index) {
             auto& other = *radio_inputs[other_index];
-            if (&input.root() != &other.root() || input.form() != other.form())
+            if (&input.root() != &other.root() || form_owner(input) != form_owner(other))
                 continue;
             auto other_name = other.get_attribute("name"_utf16_fly_string);
             if (!other_name.has_value() || *other_name != *name)
@@ -971,14 +976,14 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
             for (size_t other_index = 0; other_index < radio_inputs.size(); ++other_index) {
                 auto other_control_index = radio_control_indices[other_index];
                 if (result.controls[other_control_index].radio_group_first_member_tree_order_index == group_first)
-                    group_is_dirty |= radio_inputs[other_index]->dirty_checkedness_flag();
+                    group_is_dirty |= has_control_flag(*radio_inputs[other_index], DOM::RustFFI::INPUT_DIRTY_CHECKEDNESS);
             }
             if (!group_is_dirty)
                 continue;
             for (size_t other_index = 0; other_index < radio_inputs.size(); ++other_index) {
                 auto other_control_index = radio_control_indices[other_index];
                 if (result.controls[other_control_index].radio_group_first_member_tree_order_index == group_first)
-                    captured_states[other_control_index] = CapturedFieldState { .checked = radio_inputs[other_index]->checked() };
+                    captured_states[other_control_index] = CapturedFieldState { .checked = has_control_flag(*radio_inputs[other_index], DOM::RustFFI::INPUT_CHECKED) };
             }
         }
 

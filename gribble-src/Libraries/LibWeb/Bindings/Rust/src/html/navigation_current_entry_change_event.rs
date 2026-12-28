@@ -8,14 +8,13 @@
 //! NavigationCurrentEntryChangeEvent,
 //! https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-navigationcurrententrychangeevent-interface
 
-use core::mem::offset_of;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::html::navigation_history_entry::NavigationHistoryEntry;
 use crate::html::navigation_type::NavigationType;
@@ -37,26 +36,19 @@ pub(crate) struct NavigationCurrentEntryChangeEvent {
     from: Ref<NavigationHistoryEntry>,
 }
 
-impl Inherits<Event> for NavigationCurrentEntryChangeEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(NavigationCurrentEntryChangeEvent, Event, event);
 
 impl Wrappable for NavigationCurrentEntryChangeEvent {}
 
 impl NavigationCurrentEntryChangeEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
         event_name: &Utf16String,
         event_init: &EventInit,
         navigation_type: Option<NavigationType>,
         from: Ref<NavigationHistoryEntry>,
     ) -> Ref<NavigationCurrentEntryChangeEvent> {
-        let event = Event::new::<NavigationCurrentEntryChangeEvent>(realm, event_name, event_init);
+        let event = Event::new::<NavigationCurrentEntryChangeEvent>(event_name, event_init);
         allocate(vm, |_| NavigationCurrentEntryChangeEvent {
             event,
             navigation_type,
@@ -71,7 +63,6 @@ impl NavigationCurrentEntryChangeEvent {
     ) -> WebIdlResult<Ref<NavigationCurrentEntryChangeEvent>> {
         Ok(Self::create(
             cx.vm(),
-            cx.realm(),
             &r#type,
             &event_init_dict.parent,
             event_init_dict.navigation_type,

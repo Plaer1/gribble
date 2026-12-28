@@ -19,7 +19,6 @@ namespace Web::CSS::Parser {
 
 class Parser;
 struct ParsingParams;
-struct DevToolsStyleDeclaration;
 
 // A shared immutable Rust parse result can be transferred from a worker to the document thread.
 class RustStyleSheetParse {
@@ -42,6 +41,7 @@ public:
     }
 
     auto* handle() const { return m_parse; }
+    [[nodiscard]] auto* leak_handle() { return exchange(m_parse, nullptr); }
     RustRuleList native_rules() const;
 
 private:

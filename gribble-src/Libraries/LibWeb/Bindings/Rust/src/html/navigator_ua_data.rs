@@ -5,6 +5,7 @@
  */
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use ak::Utf16String;
 
@@ -13,7 +14,15 @@ use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::world::{BrandedCallContext, Promise, StoredPromise};
+use crate::bindings::world::{BrandedCallContext, StoredPromise};
+
+pub(crate) fn wrap(cx: &BrandedCallContext<'_>, data: NonNull<c_void>) -> CppInterface {
+    use crate::bindings::generated::cpp_interface_names::NAVIGATOR_UA_DATA;
+    use crate::bindings::wrapper::wrap_typed_cpp_interface;
+
+    // SAFETY: The Navigator getter holds a traced NavigatorUAData implementation cell.
+    unsafe { CppInterface::from_wrapper(wrap_typed_cpp_interface(cx.vm(), cx.realm(), data, NAVIGATOR_UA_DATA)) }
+}
 
 #[derive(Clone)]
 pub(crate) struct NavigatorUABrandVersion {
@@ -114,11 +123,12 @@ pub(crate) fn to_json(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdl
     })
 }
 
-pub(crate) fn get_high_entropy_values<'w>(
+pub(crate) fn get_high_entropy_values(
     this: &CppInterface,
-    cx: &mut BrandedCallContext<'w>,
+    cx: &BrandedCallContext<'_>,
+    promise: StoredPromise,
     hints: Vec<Utf16String>,
-) -> WebIdlResult<Promise<'w>> {
+) -> WebIdlResult<()> {
     let values = values(this);
     let mut result = UADataValues {
         brands: values.brands,
@@ -154,7 +164,6 @@ pub(crate) fn get_high_entropy_values<'w>(
             result.wow64 = values.wow64;
         }
     }
-    let promise = StoredPromise::create(cx.vm(), cx.realm());
     let value = result.to_js(cx)?;
     queue_a_global_task(
         cx.vm(),
@@ -165,5 +174,5 @@ pub(crate) fn get_high_entropy_values<'w>(
             with_temporary_execution_context(promise.realm(), || promise.resolve(vm, value));
         },
     );
-    Ok(promise.load(cx))
+    Ok(())
 }

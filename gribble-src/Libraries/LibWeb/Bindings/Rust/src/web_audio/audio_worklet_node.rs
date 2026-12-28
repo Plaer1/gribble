@@ -6,7 +6,6 @@
 
 #![allow(clippy::collapsible_if, reason = "preserve the C++ branch structure")]
 
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -15,15 +14,15 @@ use std::sync::Arc;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey,
+    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey, RecordedCell,
     TypedArrayBase, TypedArrayKind, Value, Vm, call, construct, create_typed_array,
 };
 use libjs_rust::api::{Gc, Trace};
-use libweb_rust::web_audio::rendering::audio_worklet_pipe::{
+use libweb_webaudio::rendering::audio_worklet_pipe::{
     AudioWorkletPipe, AudioWorkletPipeClient, Config, WorkletPipeState, ring_sizing_for_device_latency,
 };
-use libweb_rust::web_audio::rendering::audio_worklet_render_node::create_audio_worklet_render_node;
-use libweb_rust::web_audio::rendering::render_node::RenderAudioParam;
+use libweb_webaudio::rendering::audio_worklet_render_node::create_audio_worklet_render_node;
+use libweb_webaudio::rendering::render_node::RenderAudioParam;
 
 use super::audio_array::{float32_array_length, overwrite_float32_array};
 use super::audio_node::{
@@ -35,7 +34,7 @@ use super::audio_worklet_global_scope::{AudioWorkletGlobalScope, PendingProcesso
 use super::audio_worklet_processor::AudioWorkletProcessor;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::interface::{
     cell_into_abi, implementation_if_wrapper, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
@@ -51,6 +50,7 @@ use crate::html::structured_serialize::{structured_deserialize_with_transfer, st
 
 // https://webaudio.github.io/web-audio-api/#AudioWorkletNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AudioWorkletNode {
     node: AudioNode,
 
@@ -62,16 +62,12 @@ pub(crate) struct AudioWorkletNode {
     parameter_names: Vec<Utf16String>, // descriptor order; keys for the `parameters` argument
     port: Ref<MessagePort>,
     scope: Gc<EmbedderCell<AudioWorkletGlobalScope>>,
-    processor: Cell<Option<Ref<AudioWorkletProcessor>>>,
+    processor: RecordedCell<Option<Ref<AudioWorkletProcessor>>>,
     #[gc(untraced)]
     pipe: RefCell<Option<Arc<AudioWorkletPipe>>>,
 }
 
-impl Inherits<AudioNode> for AudioWorkletNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(AudioWorkletNode, AudioNode, node);
 
 impl Wrappable for AudioWorkletNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -219,7 +215,7 @@ impl AudioWorkletNode {
             parameter_names: descriptors.iter().map(|descriptor| descriptor.name.clone()).collect(),
             port: node_port,
             scope,
-            processor: Cell::new(None),
+            processor: RecordedCell::new(None),
             pipe: RefCell::new(None),
         });
         node.node.set_this(AnyAudioNode::AudioWorkletNode(node));

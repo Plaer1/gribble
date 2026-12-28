@@ -27,6 +27,9 @@ mod rust_panic;
 
 mod anonymous_buffer;
 pub mod attachment;
+mod buffer_copied_on_receipt;
+mod cancellable_wait;
+mod channel_end;
 pub mod connection;
 pub mod cpp_connection;
 #[cfg(all(target_os = "macos", feature = "cpp_transport"))]
@@ -36,6 +39,9 @@ pub mod cpp_transport;
 mod dispatcher_slot;
 #[cfg(windows)]
 mod handle_broker;
+pub mod hosted_connection;
+#[cfg(all(windows, feature = "cpp_transport"))]
+mod immutable_file_ffi;
 #[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 mod poller;
 mod receive_queue;
@@ -82,14 +88,17 @@ pub mod mach;
 pub mod mach_bootstrap;
 
 pub use attachment::Attachment;
+pub use buffer_copied_on_receipt::BufferCopiedOnReceipt;
+pub use cancellable_wait::{CancellableWait, CancellableWaitStart};
+pub use channel_end::ChannelEnd;
 pub use connection::{
-    Arrival, CallError, Connection, ConnectionClosed, DispatchStatus, Dispatcher, PostError, RequestCancellation,
-    RequestError, UnsentCall,
+    Arrival, CallError, CallId, Connection, ConnectionClosed, DispatchStatus, Dispatcher, PostError,
+    RequestCancellation, RequestError, UnsentCall,
 };
 pub use dispatcher_slot::{ArrivedMessages, DispatcherSlot};
 #[cfg(unix)]
 pub use libcore_rust::system::create_anonymous_file;
-pub use reply::{Reply, ReplyPoster, ReplyTo};
+pub use reply::{CancellationCallback, Reply, ReplyPoster, ReplyTo};
 pub use transport_handle::TransportHandle;
 #[cfg(windows)]
 pub use windows_section::{copy_payload_from_section, copy_payload_to_section};

@@ -303,7 +303,7 @@ impl ExecutableFeedback {
         feedback.storage = allocate_feedback_storage(
             feedback.cache_value_offset() + size_of::<Cell<u16>>() * property_lookup_cache_count as usize,
         );
-        const _: () = assert!(arith_feedback::NONE == 0 && value_feedback::NONE == 0);
+        const _: () = assert!(libjs_abi::feedback::arith_feedback::NONE == 0 && value_feedback::NONE == 0);
         for call in feedback.call() {
             call.value_bucket.set(value_feedback::EMPTY_VALUE_BUCKET_TAG);
         }
@@ -400,6 +400,10 @@ impl CallSite<'_> {
             self.forwarded_argument_count.set(argument_count);
             return;
         };
+        // OPTIMIZATION: No later call changes what the JIT makes of a site that is polymorphic already.
+        if self.flags.get() & call_feedback_flags::FORWARDED_POLYMORPHIC != 0 {
+            return;
+        }
         let flag = if self.forwarding.get() != forwarding as u8 || self.forwarded_argument_count.get() != argument_count
         {
             call_feedback_flags::FORWARDED_POLYMORPHIC

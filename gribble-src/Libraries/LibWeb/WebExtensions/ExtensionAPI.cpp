@@ -21,16 +21,20 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XHR/XMLHttpRequest.h>
+#include <LibWebCommon/WebExtensions/DocumentId.h>
 #include <LibWebCommon/WebExtensions/MatchPatternSet.h>
+#include <LibWebCommon/WebView/HostDisplay.h>
 
 namespace Web::WebExtensions {
 
@@ -85,6 +89,29 @@ public:
     GC::Ptr<WebIDL::CallbackType> handler() const { return m_handler; }
     void set_handler(GC::Ref<WebIDL::CallbackType> handler) { m_handler = handler; }
 
+    bool is_torn_down() const { return m_is_torn_down; }
+
+    i64 frame_id(HTML::WindowProxy& target)
+    {
+        if (m_is_torn_down)
+            return -1;
+        auto navigable = target.navigable();
+        if (!navigable || navigable->is_in_a_destroyed_subtree())
+            return -1;
+        if (navigable->is_top_level_traversable())
+            return 0;
+        // The Hub assigns the ID and the frame keeps it across navigations. Remember the last
+        // lookup so a script can ask for its own ID repeatedly without another round trip.
+        if (m_last_frame == navigable->id())
+            return m_last_frame_id;
+        auto frame = navigable->page().client().page_did_request_extension_frame_info(navigable->id());
+        if (!frame.has_value())
+            return -1;
+        m_last_frame = navigable->id();
+        m_last_frame_id = frame->frame_id;
+        return m_last_frame_id;
+    }
+
     bool send_request(String namespace_name, String function_name, String arguments_json, WebIDL::CallbackType& callback)
     {
         if (m_is_torn_down)
@@ -123,6 +150,13 @@ public:
     {
         if (!m_handler)
             return;
+        // A frame may have been detached since the Hub sent the event or answer. Web IDL cannot call the
+        // handler then. Answer any event that the Hub is still waiting for as having no listeners.
+        if (!m_document->is_fully_active()) {
+            if (delivery.token != 0)
+                reply(delivery.token, false, false, {}, {});
+            return;
+        }
         auto raw = [](Optional<String> const& string) -> FlatPtr { return string.has_value() ? Utf16String::from_utf8(*string).into_raw() : 0; };
         if (delivery.on_response)
             web_extensions_call_handler(*delivery.on_response, 0, 0, raw(delivery.error_or_event_name), raw(delivery.json));
@@ -226,6 +260,8 @@ private:
     Vector<HeldDelivery> m_held_deliveries;
     IPC::ReplyScope m_requests;
     HashTable<u64> m_unanswered_events;
+    HTML::CrossProcessId m_last_frame;
+    i64 m_last_frame_id { -1 };
 };
 
 GC_DEFINE_ALLOCATOR(ExtensionContext);
@@ -289,7 +325,10 @@ void web_extensions_reply(ExtensionContext&, double token, bool has_listeners, b
 void web_extensions_set_handler(ExtensionContext&, WebIDL::CallbackType&);
 void web_extensions_control_response_filter(ExtensionContext&, u8 command, double filter_id, double argument, ReadonlyBytes data);
 u8 web_extensions_public_suffix(u8 query, FlatPtr hostname, u8 options, FlatPtr* result);
-void web_extensions_views(ExtensionContext&, u8 type, i64 tab_id, i64 window_id, void* ctx, void (*on_view)(void*, HTML::WindowProxy*, u8 type, i64 tab_id, i64 window_id, u64 document_namespace_id, u64 document_local_id));
+i64 web_extensions_frame_id(ExtensionContext&, HTML::WindowProxy&);
+FlatPtr web_extensions_document_id(ExtensionContext&, HTML::WindowProxy&);
+u64 web_extensions_current_window_id(ExtensionContext&);
+void web_extensions_views(ExtensionContext&, u8 type, i64 tab_id, i64 window_id, void* ctx, void (*on_view)(void*, HTML::WindowProxy*, u8 type, i64 tab_id, i64 window_id, ReadonlyBytes document_id));
 }
 
 bool web_extensions_send_request(ExtensionContext& context, FlatPtr namespace_name, FlatPtr function_name, FlatPtr arguments_json, WebIDL::CallbackType& callback)
@@ -344,6 +383,7 @@ enum class PublicSuffixAnswer : u8 {
 static constexpr u8 public_suffix_allow_ip_address = 1 << 0;
 static constexpr u8 public_suffix_allow_plain_suffix = 1 << 1;
 static constexpr u8 public_suffix_allow_unknown_suffix = 1 << 2;
+static constexpr u8 public_suffix_display_encoding = 1 << 3;
 
 u8 web_extensions_public_suffix(u8 raw_query, FlatPtr raw_hostname, u8 options, FlatPtr* result)
 {
@@ -384,20 +424,57 @@ u8 web_extensions_public_suffix(u8 raw_query, FlatPtr raw_hostname, u8 options, 
         if (auto suffix = PublicSuffixData::find_matching_public_suffix(*host, No); suffix.has_value())
             return answer_string(*suffix);
         return answer(Null);
-    case PublicSuffixQuery::GetDomain:
-        // FIXME: Give the domain in Unicode for the "display" encoding, once there is a way to turn punycode back.
+    case PublicSuffixQuery::GetDomain: {
+        auto answer_domain = [&](String domain) {
+            if (options & public_suffix_display_encoding)
+                return answer_string(WebView::host_for_display(URL::Host { move(domain) }));
+            return answer_string(domain);
+        };
         if (auto domain = PublicSuffixData::find_matching_registrable_domain(*host, No); domain.has_value())
-            return answer_string(*domain);
+            return answer_domain(domain.release_value());
         if (PublicSuffixData::is_matching_public_suffix(*host, No))
-            return (options & public_suffix_allow_plain_suffix) ? answer_string(host->serialize()) : answer(Null);
+            return (options & public_suffix_allow_plain_suffix) ? answer_domain(host->serialize()) : answer(Null);
         if (!(options & public_suffix_allow_unknown_suffix))
             return answer(Null);
         // NB: The suffix of a host without a known one is its last label, as by the default rule of the list.
         if (auto domain = PublicSuffixData::find_matching_registrable_domain(*host, Yes); domain.has_value())
-            return answer_string(*domain);
-        return (options & public_suffix_allow_plain_suffix) ? answer_string(host->serialize()) : answer(Null);
+            return answer_domain(domain.release_value());
+        return (options & public_suffix_allow_plain_suffix) ? answer_domain(host->serialize()) : answer(Null);
+    }
     }
     return answer(InvalidHostname);
+}
+
+i64 web_extensions_frame_id(ExtensionContext& context, HTML::WindowProxy& target)
+{
+    return context.frame_id(target);
+}
+
+FlatPtr web_extensions_document_id(ExtensionContext& context, HTML::WindowProxy& target)
+{
+    if (context.is_torn_down())
+        return 0;
+    auto navigable = target.navigable();
+    if (!navigable || navigable->is_in_a_destroyed_subtree())
+        return 0;
+
+    // A content script can run at document_start, before the Hub has committed the new document.
+    // Take its ID from the target window itself whenever the document is local to this process.
+    Optional<HTML::CrossProcessId> document_id;
+    if (navigable->is_local_navigable()) {
+        if (auto window = target.window())
+            document_id = window->associated_document().optional_id();
+    } else if (auto frame = navigable->page().client().page_did_request_extension_frame_info(navigable->id()); frame.has_value()) {
+        document_id = frame->document_id;
+    }
+    if (!document_id.has_value())
+        return 0;
+    return Utf16String::from_utf8(document_id_for_api(*document_id)).into_raw();
+}
+
+u64 web_extensions_current_window_id(ExtensionContext& context)
+{
+    return context.document().page().extension_window_id().value_or(0);
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/extension#method-getViews
@@ -405,7 +482,7 @@ u8 web_extensions_public_suffix(u8 raw_query, FlatPtr raw_hostname, u8 options, 
 // negative, and in the window, if it is not -1, where -2 is the window of the context's page, which the context's
 // document can reach. A type of None is any. Each comes with its type, its tab and its window, or -1 if it is not in
 // one, and the ID of its document.
-void web_extensions_views(ExtensionContext& context, u8 raw_type, i64 tab_id, i64 window_id, void* ctx, void (*on_view)(void*, HTML::WindowProxy*, u8 type, i64 tab_id, i64 window_id, u64 document_namespace_id, u64 document_local_id))
+void web_extensions_views(ExtensionContext& context, u8 raw_type, i64 tab_id, i64 window_id, void* ctx, void (*on_view)(void*, HTML::WindowProxy*, u8 type, i64 tab_id, i64 window_id, ReadonlyBytes document_id))
 {
     using enum ExtensionViewType;
     auto type = static_cast<ExtensionViewType>(raw_type);
@@ -417,7 +494,7 @@ void web_extensions_views(ExtensionContext& context, u8 raw_type, i64 tab_id, i6
     //     that acts from no window, as when there is none, has none whose views it could ask for.
     Optional<u64> wanted_window;
     if (window_id == -2)
-        wanted_window = context.document().page().extension_window_id().value_or(0);
+        wanted_window = web_extensions_current_window_id(context);
     else if (window_id >= 0)
         wanted_window = static_cast<u64>(window_id);
     // NB: The WindowProxy of each view is at the same index of the rooted list, which keeps it alive while the callbacks
@@ -461,7 +538,8 @@ void web_extensions_views(ExtensionContext& context, u8 raw_type, i64 tab_id, i6
     }
     for (size_t i = 0; i < views.size(); ++i) {
         auto const& view = views[i];
-        on_view(ctx, window_proxies[i].ptr(), to_underlying(view.type), view.tab_id, view.window_id, view.document_id.namespace_id, view.document_id.local_id);
+        auto document_id = document_id_for_api(view.document_id);
+        on_view(ctx, window_proxies[i].ptr(), to_underlying(view.type), view.tab_id, view.window_id, document_id.bytes());
     }
 }
 
@@ -548,12 +626,16 @@ void hosted_extension_did_unload()
     }
 }
 
-bool process_hosts_extension_pages()
+// Called by Bindings/Rust/src/html/environments.rs.
+extern "C" bool web_extensions_process_hosts_extension_pages();
+
+bool web_extensions_process_hosts_extension_pages()
 {
     return hosted_extension().has_value();
 }
 
-void document_was_created(DOM::Document& document)
+// The document has its Window and its ID, and no script of it ran yet.
+static void document_was_created(DOM::Document& document)
 {
     auto const& extension = hosted_extension();
     if (!extension.has_value())
@@ -600,6 +682,23 @@ void document_was_created(DOM::Document& document)
     web_extensions_run_surface_script(script, context, Utf16String::from_utf8(extension->bootstrap_json).into_raw(), false);
 }
 
+// Called by Bindings/Rust/src/dom/document.rs.
+extern "C" {
+void web_extensions_document_was_created(DOM::Document&, HTML::NavigationParams const&);
+void web_extensions_initial_document_was_created(DOM::Document&);
+}
+
+void web_extensions_document_was_created(DOM::Document& document, HTML::NavigationParams const& navigation_params)
+{
+    document_was_created(document);
+    document_has_content_scripts(document, navigation_params.initialization.content_scripts);
+}
+
+void web_extensions_initial_document_was_created(DOM::Document& document)
+{
+    document_was_created(document);
+}
+
 void load_reached_document(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial)
 {
     auto& latest = latest_load_serials().ensure(document.id()).ensure(extension_uuid, [&] { return extension_load_serial; });
@@ -634,7 +733,9 @@ bool create_content_script_context(DOM::Document& document, String const& extens
 
     auto& settings = document.relevant_settings_object();
     HTML::TemporaryExecutionContext execution_context { settings };
-    auto script = HTML::ClassicScript::create("ladybird-extension-api.js", Utf16String::from_utf8(extension_api_surface_script_source), settings, settings.api_base_url(), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm);
+    // OPTIMIZATION: The surface script runs in every document with content scripts, so it is compiled once.
+    // NB: Its text is not kept here, as LibJS could not free it then once it parks the text.
+    auto script = HTML::ClassicScript::create_cached("ladybird-extension-api.js", Utf16String::from_utf8(extension_api_surface_script_source), settings, settings.api_base_url(), "extension surface script"_utf16, world_realm);
     web_extensions_run_surface_script(script, context, Utf16String::from_utf8(bootstrap_json).into_raw(), true);
     return true;
 }

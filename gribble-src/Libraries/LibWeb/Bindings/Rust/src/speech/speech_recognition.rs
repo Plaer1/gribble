@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::Trace;
+use libjs_rust::api::{RecordedCell, Trace};
 
 use super::speech_grammar_list::SpeechGrammarList;
 use super::speech_recognition_error_event::{
@@ -39,7 +39,7 @@ pub(crate) struct SpeechRecognition {
     event_target: CppEventTarget,
     #[gc(untraced)]
     state: Cell<State>,
-    grammars: Cell<Ref<SpeechGrammarList>>,
+    grammars: RecordedCell<Ref<SpeechGrammarList>>,
     #[gc(untraced)]
     lang: RefCell<Utf16String>,
     continuous: Cell<bool>,
@@ -69,7 +69,7 @@ impl SpeechRecognition {
         let recognition = allocate(cx.vm(), |_| Self {
             event_target: CppEventTarget::new(),
             state: Cell::new(State::Idle),
-            grammars: Cell::new(grammars),
+            grammars: RecordedCell::new(grammars),
             lang: RefCell::new(Utf16String::default()),
             continuous: Cell::new(false),
             interim_results: Cell::new(false),
@@ -164,12 +164,11 @@ impl SpeechRecognition {
             cx.vm(),
             realm.global_object(),
             TaskSource::Permissions,
-            (*this, realm),
-            |vm, (this, realm)| {
+            *this,
+            |vm, this| {
                 if this.state.replace(State::Idle) == State::Starting {
                     let error = SpeechRecognitionErrorEvent::create(
                         vm,
-                        realm,
                         &Utf16String::from_utf8("error"),
                         SpeechRecognitionErrorEventInit {
                             parent: Default::default(),
@@ -180,7 +179,7 @@ impl SpeechRecognition {
                     this.event_target.dispatch_event(error);
                 }
 
-                let end = Event::create(realm, "end", false, false, false);
+                let end = Event::create("end", false, false, false);
                 this.event_target.dispatch_event(end);
             },
         );

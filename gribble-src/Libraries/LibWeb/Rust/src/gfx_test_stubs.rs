@@ -56,6 +56,11 @@ extern "C" fn ladybird_gfx_code_point_has_cursive_script_extension(_code_point: 
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn ladybird_gfx_single_nfc_character(_text: *const u16, _length: usize) -> u32 {
+    unreachable!("no unit test reads a font");
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn ladybird_gfx_code_point_is_default_ignorable(_code_point: u32) -> bool {
     unreachable!("no unit test shapes text");
 }
@@ -86,14 +91,12 @@ extern "C" fn ladybird_gfx_process_next_path_identity() -> u64 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn web_render_clock_hand_pointer_move(
-    _context: u64,
-    _has_position: bool,
-    _x: f32,
-    _y: f32,
-    _buttons: u32,
-    _scrolled_since_frame: bool,
-    _input_event_id: u64,
-) {
-    unreachable!("no unit test hands a render clock a pointer move");
+extern "C" fn web_dedicated_worker_thread_link_ref(_link: *mut c_void) {}
+
+#[unsafe(no_mangle)]
+extern "C" fn web_dedicated_worker_thread_link_unref(_link: *mut c_void) {}
+
+#[unsafe(no_mangle)]
+extern "C" fn web_dedicated_worker_thread_link_heard_of_display_tick(_link: *mut c_void, _ticked: bool) {
+    unreachable!("no unit test has a worker wait for a display tick");
 }

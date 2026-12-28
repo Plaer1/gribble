@@ -57,21 +57,53 @@ barrier. The barrier dirties the card containing the changed slot. A card covers
 During a minor collection, LibGC revisits the old cells overlapping dirty cards and clears
 those cards. For LibJS, see [Class::has_write_barriers](../Libraries/LibJS/Rust/src/gc/class.rs).
 
+In Rust, the types of the fields say whether they record their stores, through
+[Trace::edge_stores](../Libraries/LibGC/RustAPI/src/visitor.rs), and `#[derive(Trace)]`
+combines them. A LibJS class opts in once all its fields do, and drops out if it gets a
+field that does not, like a plain `Cell<Option<Gc<T>>>`. Use a `Member`, a `RecordedCell`,
+a `GcRefCell` or a `ValueStorageSlot` for a reference that changes. A type in LibJS's
+`layout` module cannot use the derive, so list its fields with `trace_fields!` instead,
+which takes every field, traced or not.
+
+A handwritten `Trace` implementation counts as missing stores. It can promise otherwise with
+`EdgeStores::assume_recorded` and its siblings, which are unsafe: a wrong promise frees cells
+that are still in use, and the verifier misses it when another store happens to dirty the
+same cell. Prefer a field type that makes the store and its record in one step.
+
 When modifying a type that has opted in, check all the ways its references can change.
 
-* Assignments to `GC::Member` and LibJS `Member` fields record the store. A slot in a native
-  allocation outside the heap needs a barrier on its owning cell instead. The Rust helper
+* Assignments to `GC::Member`, LibJS `Member`, `RecordedCell` and `ValueStorageSlot` fields
+  record the store, and so do replacing the state of a `GcRefCell` or borrowing it mutably.
+  A slot in a native allocation outside the heap needs a barrier on its owning cell instead.
+* In LibJS, keep such an allocation in an [Owned](../Libraries/LibJS/Rust/src/gc/owned.rs)
+  field of the cell, and its references in an `OwnedSlot` or an `OwnedRefCell`. These can only
+  be changed through the `Owned`, with `store_owned!` and `borrow_owned_mut!`, which dirty the
+  cell.
+  A `Member` or a `GcRefCell` in there would dirty nothing, so it opts the class out.
+* For anything else, the Rust helper
   [remember](../Libraries/LibGC/RustAPI/src/member.rs) takes the address to record.
 * Use [value_storage::store](../Libraries/LibJS/Rust/src/runtime/value_storage.rs) for a
   JavaScript value slot and `value_storage::install` when replacing the backing storage.
   A bulk copy or a move between cards needs `value_storage::remember_range` on the destination.
-  Check the bytecode interpreter and JIT for stores that bypass the runtime.
+  In the interpreter, a store into `HeapSlots` makes the barrier, and flapc rejects a store
+  into a field whose Rust type records its stores. It cannot check a raw address, such as
+  the `u64` a helper returns: alias one that points at slots of a cell to `HeapSlots`. In the JIT, stores take a
+  [StoreAddress](../Libraries/LibJS/JIT/Rust/src/asm/mod.rs), which says why they need no
+  barrier: they go outside the heap, into a field without cells, or into a `NewCell`, which
+  is new only up to the next call or label. These are claims by whoever writes the code,
+  except that the assembler checks how long a cell is new. All others go through `codegen/barriers.rs`.
 * LibGC reads dirty portions of old value storage directly, even if its owner is clean.
   Initialize every slot, including unused capacity up to the end of the allocation.
   The owner must still trace the storage cell and its live values.
+* A cell whose native storage changes in too many places to put a barrier on each can
+  dirty its own card every time it is traced, so that every minor collection visits it. DOM
+  nodes do this once they have rare data or animations.
 * If a type with write barriers reports external memory, dirty its card when the amount
-  changes. LibGC caches this total per block. A dirty card makes LibGC revisit every old
-  cell in that block to recompute the total.
+  changes. LibGC caches this total per card, for the cells that start on it. A dirty card
+  makes LibGC revisit the old cells on it, and those that share a total with one of them.
+  An embedder class that reports external memory does not opt in, as nothing checks this. An
+  executable counts its code once nothing else holds it, which nothing records, so that total
+  can be too low until the next full collection.
 * Initialization can span a collection. A constructor that publishes a new edge after a
   collection may already be writing to an old cell.
 

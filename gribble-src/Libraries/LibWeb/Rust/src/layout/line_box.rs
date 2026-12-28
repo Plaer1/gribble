@@ -68,7 +68,7 @@ pub(crate) struct InlineBoxStrut {
 }
 
 /// What text-overflow elided from the end of a line.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct TextOverflowElision {
     /// The inline length of the line before the ellipsis.
     pub(crate) inline_length: CssPixels,
@@ -78,6 +78,7 @@ pub(crate) struct TextOverflowElision {
     /// How much of its inline length that fragment lost at its left end, where the ellipsis is on the left. And there,
     /// the fragments are still where the content put them, rather than where the line box starts.
     pub(crate) ellipsis_fragment_inline_length_lost_on_left: Option<CssPixels>,
+    pub(crate) ellipsis_fragment_glyphs_before_cut: Option<Box<libgfx_rust::text_layout::GlyphBuffer>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -109,6 +110,7 @@ struct BidiFragmentPlacement {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct LineBoxData {
+    pub(crate) original_available_inline_size: AvailableSize,
     pub(crate) start: super::fragmentation::LinePosition,
     pub(crate) fragments: Vec<line_box_fragment::LineBoxFragmentData>,
     pub(crate) static_position_markers: Vec<StaticPositionMarker>,
@@ -151,23 +153,39 @@ impl LineBoxData {
         cut_fragment_start: CssPixels,
         original_fragment_inline_length: CssPixels,
         fragment_inline_length_lost_on_left: Option<CssPixels>,
-    ) {
+    ) -> &mut TextOverflowElision {
+        self.hanging_space_inline_size = CssPixels::default();
         let origin = if self.uses_last_line_alignment.is_some() {
             TextOverflowOrigin::LineBoxStart(self.placed_inline_start)
         } else {
             TextOverflowOrigin::CutFragmentStart(cut_fragment_start)
         };
-        self.text_overflow_elision = Some(TextOverflowElision {
+        self.text_overflow_elision.insert(TextOverflowElision {
             inline_length: self.inline_length,
             origin,
             ellipsis_fragment_inline_length: original_fragment_inline_length,
             ellipsis_fragment_inline_length_lost_on_left: fragment_inline_length_lost_on_left,
-        });
-        self.hanging_space_inline_size = CssPixels::default();
+            ellipsis_fragment_glyphs_before_cut: None,
+        })
+    }
+
+    /// The inline offset and length of a fragment on this line without the ellipsis.
+    pub(crate) fn unelided_inline_extent(
+        &self,
+        fragment: &line_box_fragment::LineBoxFragmentData,
+    ) -> (CssPixels, CssPixels) {
+        match &self.text_overflow_elision {
+            Some(elision) if fragment.has_text_overflow_ellipsis => (
+                fragment.inline_offset - elision.ellipsis_fragment_inline_length_lost_on_left.unwrap_or_default(),
+                elision.ellipsis_fragment_inline_length,
+            ),
+            _ => (fragment.inline_offset, fragment.inline_length),
+        }
     }
 
     pub(crate) fn new(direction: u8, writing_mode: u8, start: super::fragmentation::LinePosition) -> Self {
         Self {
+            original_available_inline_size: Default::default(),
             start,
             fragments: Vec::new(),
             static_position_markers: Vec::new(),
@@ -204,6 +222,9 @@ impl LineBoxData {
         self.fragments.push(fragment);
     }
 
+    // The text loop calls this once per word or space. Let it discard
+    // the checks for edges, bidi and justification it knows are absent.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_fragment(
         &mut self,
@@ -239,15 +260,7 @@ impl LineBoxData {
             && leading_size == CssPixels::default()
             && let Some(last) = self.fragments.last_mut()
             && last.can_merge_text(layout_node, start, glyphs)
-            && match (last.bidi_position, bidi) {
-                (None, None) => true,
-                (Some(previous), Some((position, paragraph))) => {
-                    previous.paragraph == position.paragraph
-                        && previous.offset + last.length_in_code_units() == position.offset
-                        && paragraph.shaping_level_at(previous.offset) == paragraph.shaping_level_at(position.offset)
-                }
-                _ => false,
-            }
+            && bidi::can_merge_text(last.bidi_position, last.length_in_code_units(), bidi)
         {
             debug_assert_eq!(last.block_length, content_block_size());
             last.merge_text(length, glyphs, content_inline_size, trailing_whitespace);

@@ -10,7 +10,6 @@
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/PseudoElement.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Layout/Node.h>
 
@@ -28,11 +27,6 @@ AbstractElement::AbstractElement(Element const& element, Optional<CSS::PseudoEle
     , m_pseudo_element(move(pseudo_element))
     , m_name_argument(move(name_argument))
 {
-}
-
-void AbstractElement::visit(GC::Cell::Visitor& visitor) const
-{
-    visitor.visit(m_element);
 }
 
 void AbstractElement::visit_edges(GC::Cell::Visitor& visitor) const
@@ -83,18 +77,6 @@ Optional<AbstractElement> AbstractElement::element_to_inherit_style_from() const
     return AbstractElement { const_cast<DOM::Element&>(*element) };
 }
 
-GC::Ptr<Node> AbstractElement::root()
-{
-    if (m_pseudo_element.has_value()) {
-        if (auto pseudo_element = m_element->get_pseudo_element(*m_pseudo_element); pseudo_element.has_value())
-            return pseudo_element->root();
-
-        return nullptr;
-    }
-
-    return m_element->root();
-}
-
 CSS::ComputedStyleRecordView AbstractElement::computed_style() const
 {
     return m_element->computed_style(m_pseudo_element);
@@ -123,27 +105,16 @@ CSS::Parser::ValueParserFFI::DeclarationBlock const* AbstractElement::inline_sty
     if (!CSS::is_element_reference_pseudo_element(*m_pseudo_element))
         return nullptr;
 
-    auto pseudo_element = m_element->get_pseudo_element(*m_pseudo_element);
-
-    if (!pseudo_element.has_value())
+    auto referenced_element = m_element->referenced_element(*m_pseudo_element);
+    if (!referenced_element)
         return nullptr;
 
-    return as<ElementReferencePseudoElement>(*pseudo_element).referenced_element()->inline_style_declarations();
+    return referenced_element->inline_style_declarations();
 }
 
 RefPtr<CSS::CustomPropertyData const> AbstractElement::custom_property_data() const
 {
     return m_element->custom_property_data(m_pseudo_element);
-}
-
-void AbstractElement::set_custom_property_data(RefPtr<CSS::CustomPropertyData const> data)
-{
-    m_element->set_custom_property_data(m_pseudo_element, move(data));
-}
-
-void AbstractElement::replace_custom_property_data(Badge<CSS::StyleComputer>, RefPtr<CSS::CustomPropertyData const> data, CSS::IsAnimationOverlay is_animation_overlay)
-{
-    m_element->replace_custom_property_data(m_pseudo_element, move(data), is_animation_overlay);
 }
 
 bool AbstractElement::custom_property_data_is_animation_overlay() const

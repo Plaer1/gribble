@@ -11,6 +11,9 @@
 //! - Int32 operations that leave their left-hand side as it is, like
 //!   `x | 0`, become that value, and commutative ones take constants as
 //!   their right-hand sides.
+//! - Tests of the sign of int32 values that are never negative become
+//!   constants, and comparisons of the doubles of int32 values compare the
+//!   int32 values.
 //! - Branches on constants become jumps; truthiness branches on boxed
 //!   booleans test the unboxed boolean. Truthiness and sign tests on boxed
 //!   int32 values compare the unboxed value with 0.
@@ -288,9 +291,11 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::Float64(_)
         | BranchCondition::ResolvedString
         | BranchCondition::Builtin(_)
+        | BranchCondition::Accessor { .. }
         | BranchCondition::PropertyIteratorCacheValid
         | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
+        | BranchCondition::IndexInBothBounds
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::OrdinaryIsExtensible
@@ -345,8 +350,20 @@ fn object_or_null(graph: &mut Graph, block: BlockId, input: NodeId, work: &Zone)
     true
 }
 
+/// The int32 value that `double`, an operand of a double comparison, compares like, if there is one: what it is the
+/// conversion of, or the constant it is.
+fn compared_int32(graph: &mut Graph, double: NodeId) -> Option<NodeId> {
+    if graph.node(double).op == Op::Int32ToFloat64 {
+        return Some(graph.node(double).inputs[0]);
+    }
+    let number = float64_of(graph, double)?;
+    let integer = number as i32;
+    // NB: Comparisons do not tell -0 from +0.
+    (f64::from(integer) == number).then(|| graph.typed_constant(u64::from(integer.cast_unsigned()), Repr::Int32))
+}
+
 /// The number a tagged constant is, if it is one.
-fn constant_number(graph: &Graph, node: NodeId) -> Option<f64> {
+pub(super) fn constant_number(graph: &Graph, node: NodeId) -> Option<f64> {
     if graph.node(node).repr != Some(Repr::Tagged) {
         return None;
     }
@@ -412,6 +429,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
                     | Op::Int32Max
                     | Op::Uint32Min
                     | Op::Int32Compare { .. }
+                    | Op::Float64Compare { .. }
             ) {
                 continue;
             }
@@ -462,7 +480,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
                 Op::UnboxInt32 => boxed(Op::BoxInt32, inputs[0]),
                 // NB: Inlined callees return values that representation
                 //     selection may have found to be boxes, never empty.
-                Op::EmptyToUndefined => graph.is_known_non_empty(inputs[0], 0..0, work).then_some(inputs[0]),
+                Op::EmptyToUndefined => graph.is_known_non_empty(inputs[0], work).then_some(inputs[0]),
                 Op::CheckNonNegativeInt32 => int32_of(graph, inputs[0])
                     .filter(|value| *value >= 0)
                     .map(|_| inputs[0]),
@@ -549,6 +567,13 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
                     (Some(lhs), Some(rhs)) => {
                         Some(graph.typed_constant(u64::from(comparison.compare_int32(lhs, rhs)), Repr::Bool))
                     }
+                    (None, Some(0))
+                        if matches!(comparison, Comparison::LessThan | Comparison::GreaterThanEquals)
+                            && graph.is_non_negative_int32(inputs[0]) =>
+                    {
+                        let holds = comparison == Comparison::GreaterThanEquals;
+                        Some(graph.typed_constant(u64::from(holds), Repr::Bool))
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -589,6 +614,17 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
             if let Some(constant) = folded {
                 replacements.replace(node, constant);
                 removed.insert(node.index());
+                continue;
+            }
+            // OPTIMIZATION: Doubles of int32 values compare like the int32 values.
+            if let Op::Float64Compare { comparison } = graph.node(node).op
+                && inputs.iter().any(|input| graph.node(*input).op == Op::Int32ToFloat64)
+                && let Some(lhs) = compared_int32(graph, inputs[0])
+                && let Some(rhs) = compared_int32(graph, inputs[1])
+            {
+                let data = &mut graph.nodes[node.index()];
+                data.op = Op::Int32Compare { comparison };
+                data.inputs.assign(&[lhs, rhs]);
                 continue;
             }
             // NB: Once no check of a double goes anymore, an int32 check of a

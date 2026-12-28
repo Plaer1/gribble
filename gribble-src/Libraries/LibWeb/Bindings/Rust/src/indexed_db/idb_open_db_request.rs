@@ -12,23 +12,20 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::indexed_db::idb_request::{IDBRequest, IDBRequestSource};
 
 // https://w3c.github.io/IndexedDB/#idbopendbrequest
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct IDBOpenDBRequest {
     request: IDBRequest,
 }
 
-impl Inherits<IDBRequest> for IDBOpenDBRequest {
-    fn parent(&self) -> &IDBRequest {
-        &self.request
-    }
-}
+inherits!(IDBOpenDBRequest, IDBRequest, request);
 
 impl Wrappable for IDBOpenDBRequest {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -46,9 +43,9 @@ impl GetTheParent for IDBOpenDBRequest {
 
 impl IDBOpenDBRequest {
     // NOTE: The source of an open request is always null.
-    pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<IDBOpenDBRequest> {
+    pub(crate) fn create(vm: &Vm) -> Ref<IDBOpenDBRequest> {
         let request = allocate(vm, |_| IDBOpenDBRequest {
-            request: IDBRequest::new(realm, IDBRequestSource::Empty),
+            request: IDBRequest::new(IDBRequestSource::Empty),
         });
         request.request.event_target().set_owner(request);
         request

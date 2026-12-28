@@ -42,6 +42,10 @@ impl SharedCompiledSheet {
         &self.contents
     }
 
+    pub(super) fn base_url(&self) -> &[u8] {
+        &self.base_url
+    }
+
     fn has_key(&self, contents_lookup: PointerLookup, base_url: &[u8]) -> bool {
         self.contents_lookup == contents_lookup && *self.base_url == *base_url
     }
@@ -89,14 +93,7 @@ impl SharedCompiledSheets {
     }
 
     fn release(&self, host: &DocumentHost, sheet: &SharedCompiledSheet) {
-        super::rule_writes::begin_sheet_rules_replacement(host, sheet.sheet);
-        let declaration_block = host.next_declaration_block_version();
-        if let Some(sheet) = sheet.sheet.checked_sub(1).map(super::pipeline::rule_store::SheetID) {
-            host.queue_change(ArenaChange::Style(StyleChange::FinishSheetRulesReplacement {
-                sheet,
-                declaration_block,
-            }));
-        }
+        super::sheet_input::release_sheet_rules(host, sheet.sheet);
         self.by_contents.borrow_mut().remove(&sheet.contents.identity());
         let mut sheets = self.sheets.borrow_mut();
         let variants = sheets.get_mut(&sheet.contents_lookup).expect("the sheet is shared");
@@ -286,36 +283,11 @@ pub unsafe extern "C" fn rust_style_sheets_evaluate_shared_compiled_media(
     }
 }
 
-/// The native identity and base URL of the contents `sheet` takes its compiled program from, if it shares one, and, where
-/// `rules` is given, a reference to their rules. The URL stays valid while the sheet shares the program.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_sheet_shared_compiled_contents(
-    sheet: &NativeStyleSheet,
-    identity: &mut u64,
-    base_url: &mut *const u8,
-    base_url_length: &mut usize,
-    rules: Option<&mut *const NativeRuleList>,
-) -> bool {
-    let Some(shared) = sheet.shared_compiled() else {
-        return false;
-    };
-    *identity = shared.contents.identity();
-    *base_url = shared.base_url.as_ptr();
-    *base_url_length = shared.base_url.len();
-    if let Some(rules) = rules {
-        *rules = Rc::into_raw(shared.contents.shared_rules().clone());
-    }
-    true
-}
-
-/// A reference to the rules of the document's shared compiled sheet whose contents have the native identity `identity`,
-/// or null.
-pub(crate) fn shared_compiled_rules(host: &DocumentHost, identity: u64) -> *const NativeRuleList {
+/// The rules of the document's shared compiled sheet whose contents have the native identity `identity`.
+pub(crate) fn shared_compiled_rules(host: &DocumentHost, identity: u64) -> Option<Rc<NativeRuleList>> {
     host.shared_compiled_sheets()
         .by_contents
         .borrow()
         .get(&identity)
-        .map_or(std::ptr::null(), |shared| {
-            Rc::into_raw(shared.contents.shared_rules().clone())
-        })
+        .map(|shared| shared.contents.shared_rules().clone())
 }

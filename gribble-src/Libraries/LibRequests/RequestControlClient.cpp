@@ -123,17 +123,11 @@ void RequestControlClient::look_up_authentication_entry(int client_id, URL::URL 
     reply(entry_id);
 }
 
-void RequestControlClient::prompt_for_credentials(int client_id, u64 prompt_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm, IPC::Reply<Optional<u64>> reply)
+void RequestControlClient::prompt_for_credentials(int client_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm, IPC::Reply<Optional<u64>> reply)
 {
     if (!on_prompt_for_credentials)
         return reply({});
-    on_prompt_for_credentials(client_id, prompt_id, page_id, url, partition_context, realm, move(reply));
-}
-
-void RequestControlClient::close_prompt_for_credentials(int client_id, u64 prompt_id)
-{
-    if (on_close_prompt_for_credentials)
-        on_close_prompt_for_credentials(client_id, prompt_id);
+    on_prompt_for_credentials(client_id, page_id, url, partition_context, realm, move(reply));
 }
 
 void RequestControlClient::store_url_credentials(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm)
@@ -211,10 +205,10 @@ void RequestControlClient::disk_cache_size_changed(u64 size)
         on_disk_cache_size_changed(size);
 }
 
-NonnullRefPtr<Core::Promise<Empty>> RequestControlClient::designate_request_adopter(RequestTransferLeaseKey transfer_lease, int adopter_client_id)
+NonnullRefPtr<Core::Promise<Empty>> RequestControlClient::designate_request_adopter(RequestTransferLeaseKey transfer_lease, int adopter_client_id, BodyOnly body_only)
 {
     auto promise = Core::Promise<Empty>::construct();
-    async_designate_request_adopter(transfer_lease.source_client_id, transfer_lease.source_request_id, adopter_client_id, IPC::settling(promise));
+    async_designate_request_adopter(transfer_lease.source_client_id, transfer_lease.source_request_id, adopter_client_id, body_only == BodyOnly::Yes, IPC::settling(promise));
     return promise;
 }
 

@@ -92,12 +92,12 @@ private:
     virtual void did_change_state() override { push_state_to_ui(); }
     virtual void did_unregister_view_id() override;
     virtual bool supports_discarding() const override { return m_is_tab; }
-    virtual void did_request_discard() override;
+    virtual void did_request_discard(u64 generation) override;
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const override { return widget_position; }
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const override { return content_position; }
     virtual void did_request_context_menu(WebView::ContextMenuRequest) override;
-    virtual bool should_begin_navigation(Web::HTML::PreparedNavigationDescriptor&, Optional<WebView::WebContentPage::SourceOfNavigation>&, bool is_native_url_navigation) override;
+    virtual bool should_begin_navigation(Web::HTML::PreparedNavigationDescriptor&, WebView::WebContentPage::NavigationInitiator&, WebView::ShowPendingURL show_pending_url) override;
     virtual void did_make_link_to_highlight(Optional<URL::URL>) override;
     virtual void did_change_session_history(WebView::SessionHistorySnapshot const&, URL::URL const&) override;
     virtual void did_visit_page(URL::URL const&, Optional<String> const& title, WebView::HistoryVisitTransition) override;
@@ -120,9 +120,9 @@ private:
     bool m_requires_logical_tab_identity_binding { false };
     struct PendingNavigation {
         Web::HTML::PreparedNavigationDescriptor descriptor;
-        Optional<WebView::WebContentPage::SourceOfNavigation> source;
+        WebView::WebContentPage::NavigationInitiator source;
         WebView::BlobURLHandle blob_url;
-        bool is_native_url_navigation;
+        WebView::ShowPendingURL show_pending_url;
     };
     Optional<PendingNavigation> m_navigation_waiting_for_logical_identity;
     WebView::TabRestoreDisposition m_tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
@@ -140,6 +140,10 @@ private:
     IPC::ReplyScope m_file_picker_replies;
     IPC::ReplyScope m_date_picker_replies;
     IPC::ReplyScope m_permission_replies;
+    IPC::ReplyScope m_authentication_reply;
+    IPC::ReplyScope m_display_capture_choice;
+    IPC::ReplyScope m_paste_confirmation;
+    IPC::ReplyScope m_select_dropdown;
     IPC::ReplyScope m_security_key_prompt;
 };
 

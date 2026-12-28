@@ -109,6 +109,9 @@ class Message:
     def has_cpp_class(self) -> bool:
         return not (self.is_received_in_rust() and self.is_sent_from_rust())
 
+    def is_response_decoded_in_cpp(self) -> bool:
+        return self.has_response() and not self.is_sent_from_rust()
+
 
 @dataclass
 class Endpoint:
@@ -137,6 +140,9 @@ class Endpoint:
 
     def names_rust_for_some_message(self) -> bool:
         return any(message.is_received_in_rust() or message.is_sent_from_rust() for message in self.messages)
+
+    def names_rust_for_every_message(self) -> bool:
+        return all(message.is_received_in_rust() or message.is_sent_from_rust() for message in self.messages)
 
     def validate(self) -> None:
         if self.route is None:
@@ -389,7 +395,7 @@ def cpp_reply_type(endpoint: Endpoint, message: Message) -> str:
 
 
 def cpp_reply_callback(endpoint: Endpoint, message: Message) -> str:
-    return f"Function<void(IPC::ReplyOr<{cpp_reply_type(endpoint, message)}>)>"
+    return f"IPC::ReplyCallback<{cpp_reply_type(endpoint, message)}>"
 
 
 def cpp_reply_argument(message: Message) -> str:
@@ -747,6 +753,7 @@ def write_message_class(
     endpoint: Endpoint,
     name: str,
     parameters: List[Parameter],
+    is_decoded: bool,
     response_type: str = "",
 ) -> None:
     pascal_name = pascal_case(name)
@@ -793,23 +800,24 @@ def write_message_class(
         "virtual StringView message_name() const override",
         f'return "{endpoint.name}::{pascal_name}"sv;',
     )
-    body = io.StringIO()
-    body.write("IPC::Decoder decoder { stream, attachments };\n")
-    for parameter in parameters:
-        body.write(f"auto {parameter.name} = {cpp_field_decode(parameter)};\n")
-        if "UTF8" in parameter.attributes:
-            body.write(f"""if (!Utf8View({parameter.name}).validate())
+    if is_decoded:
+        body = io.StringIO()
+        body.write("IPC::Decoder decoder { stream, attachments };\n")
+        for parameter in parameters:
+            body.write(f"auto {parameter.name} = {cpp_field_decode(parameter)};\n")
+            if "UTF8" in parameter.attributes:
+                body.write(f"""if (!Utf8View({parameter.name}).validate())
     return Error::from_string_literal("Decoded {parameter.name} is invalid UTF-8");
 """)
-    constructor_args = ", ".join(f"move({p.name})" for p in parameters)
-    body.write(f"return make<{pascal_name}>({constructor_args});\n")
-    write_method(
-        out,
-        implementation,
-        qualified_name,
-        f"static ErrorOr<NonnullOwnPtr<{pascal_name}>> decode(AK::FixedMemoryStream& stream, Queue<IPC::Attachment>& attachments)",
-        body.getvalue(),
-    )
+        constructor_args = ", ".join(f"move({p.name})" for p in parameters)
+        body.write(f"return make<{pascal_name}>({constructor_args});\n")
+        write_method(
+            out,
+            implementation,
+            qualified_name,
+            f"static ErrorOr<NonnullOwnPtr<{pascal_name}>> decode(AK::FixedMemoryStream& stream, Queue<IPC::Attachment>& attachments)",
+            body.getvalue(),
+        )
     encode_params = ", ".join(f"{make_argument_type(p.type_for_encoding)} {p.name}" for p in parameters)
     body = io.StringIO()
     body.write(f"""IPC::MessageBuffer buffer;
@@ -956,12 +964,13 @@ def write_proxy_method(
             reply = f"move(static_cast<{response_name}&>(*response.value()))"
         body.write(f"""
         auto message_buffer = MUST(Messages::{endpoint.name}::{pascal_name}::static_encode({call_args}));
-        m_connection.send_request(message_buffer, {response_name}::static_message_id(), [on_reply = move(on_reply)](IPC::ReplyOr<NonnullOwnPtr<IPC::Message>> response) {{
+        auto terms = on_reply.terms();
+        m_connection.send_request(message_buffer, {response_name}::static_message_id(), {{ [on_reply = move(on_reply)](IPC::ReplyOr<NonnullOwnPtr<IPC::Message>> response) {{
             if (response.is_error())
-                on_reply(response.release_error());
+                on_reply.deliver(response.release_error());
             else
-                on_reply({reply});
-        }});""")
+                on_reply.deliver({reply});
+        }}, move(terms) }});""")
     else:
         # Async messages silently ignore send failures (e.g. peer disconnected).
         body.write(f"""
@@ -1030,7 +1039,7 @@ public:
 
     for message in endpoint.messages:
         names = [] if message.is_received_in_rust() else [message.name]
-        if message.has_response() and message.has_cpp_class() and not message.is_sent_from_rust():
+        if message.is_response_decoded_in_cpp():
             names.append(message.response_name())
 
         for name in names:
@@ -1360,7 +1369,7 @@ def write_bound_proxy_method(
         body.write(f"            {call};\n")
         body.write("        else\n")
         body.write(
-            "            Core::deferred_invoke([on_reply = move(on_reply)] { on_reply(IPC::ReplyError::PeerDisconnected); });\n"
+            "            Core::deferred_invoke([on_reply = move(on_reply)] { on_reply.deliver(IPC::ReplyError::PeerDisconnected); });\n"
         )
     elif return_type == "void":
         body.write(f"            {call};\n")
@@ -1422,8 +1431,10 @@ def write_endpoint(out: TextIO, implementation: TextIO, endpoint: Endpoint) -> N
         response_name = ""
         if message.has_response():
             response_name = message.response_name()
-            write_message_class(out, implementation, endpoint, response_name, message.outputs)
-        write_message_class(out, implementation, endpoint, message.name, message.inputs, response_name)
+            is_decoded = message.is_response_decoded_in_cpp()
+            write_message_class(out, implementation, endpoint, response_name, message.outputs, is_decoded)
+        is_decoded = not message.is_received_in_rust()
+        write_message_class(out, implementation, endpoint, message.name, message.inputs, is_decoded, response_name)
     out.write(f"\n}} // namespace Messages::{endpoint.name}\n")
     implementation.write(f"\n}} // namespace Messages::{endpoint.name}\n")
     write_proxy_class(out, implementation, endpoint)
@@ -1722,6 +1733,12 @@ def build(
         names.append("EnumBits")
     for name in sorted(names):
         out.write(f"#include <AK/{name}.h>\n")
+    # NB: A channel end names an endpoint, whose own header stays out of every header that mentions an end of its.
+    channel_endpoints = sorted(set(re.findall(r"\bIPC::ChannelEnd<(\w+)>", member_types)))
+    if channel_endpoints:
+        out.write("#include <LibIPC/ChannelEnd.h>\n\n")
+    for endpoint_class in channel_endpoints:
+        out.write(f"class {endpoint_class};\n")
 
     implementation.write(f'#include "{header_name}"\n\n')
     if document.endpoints:
@@ -1855,6 +1872,11 @@ def rust_type(cpp_type: str) -> str:
         # NB: The pointee goes by itself on the wire, so whether to share it is up to the crate.
         if template == "NonnullRefPtr":
             return rust_type(arguments[0])
+        # NB: The number of the endpoint is the same in every crate, unlike the type that stands for it in one.
+        if template == "IPC::ChannelEnd":
+            if not re.fullmatch(r"\w+Endpoint", arguments[0]):
+                raise RuntimeError(f"{cpp_type} does not name an endpoint")
+            return f"::libipc_rust::ChannelEnd<{string_hash(arguments[0].removesuffix('Endpoint'))}>"
         raise RuntimeError(f"No Rust type for {cpp_type}")
     # NB: Namespaced user types are supplied by the crate, with "::" as "_".
     if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)+", cpp_type):
@@ -2052,11 +2074,13 @@ def write_rust_handler(out: TextIO, endpoint: Endpoint) -> None:
 
     impl ::libipc_rust::Endpoint for Endpoint {
         const MAGIC: u32 = ENDPOINT_MAGIC;
+        type End = ::libipc_rust::ChannelEnd<ENDPOINT_MAGIC>;
         type Message = Message;
         type Handler = dyn Handler;
 
-        fn decode(bytes: &[u8], attachments: ::std::vec::Vec<::libipc_rust::Attachment>) -> ::std::result::Result<Message, ::libipc_rust::wire::DecodeError> {
-            Message::decode(bytes, attachments)
+        fn decode(message: ::libipc_rust::transport::ReceivedMessage) -> ::std::result::Result<Message, ::libipc_rust::wire::DecodeError> {
+            let (bytes, attachments) = message.into_parts();
+            Message::decode(bytes.as_ref(), attachments)
         }
 
         fn handle(handler: &mut Self::Handler, message: Message, reply_to: ::libipc_rust::ReplyTo) -> ::std::result::Result<::std::option::Option<::libipc_rust::wire::EncodedMessage>, ::libipc_rust::wire::DispatchError> {
@@ -2080,7 +2104,8 @@ pub mod {rust_field_name(snake_case(endpoint.name))} {{
 """)
 
     out.write("\n    pub mod messages {\n")
-    only_messages_naming_rust = endpoint.names_rust_for_some_message()
+    # A process that owns its end of the connection in Rust needs every message of the endpoint.
+    only_messages_naming_rust = endpoint.names_rust_for_some_message() and not endpoint.names_rust_for_every_message()
     message_output = io.StringIO()
     variants: List[str] = []
     message_id = 0
@@ -2154,6 +2179,7 @@ pub mod {rust_field_name(snake_case(endpoint.name))} {{
         }
 """)
     out.write("    }\n")
+    write_rust_stub(out, endpoint)
     write_rust_handler(out, endpoint)
     out.write("}\n")
 

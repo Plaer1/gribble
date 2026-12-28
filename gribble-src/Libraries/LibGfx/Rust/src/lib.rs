@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+// The unit tests link through it what the libraries that link the crate link it with.
+#[cfg(test)]
+use ladybird_test_links as _;
+
 #[cfg(feature = "allocator")]
 extern crate ladybird_allocator;
 
@@ -36,6 +40,7 @@ pub mod paint_enums;
 pub mod path;
 pub mod png_encoder;
 pub mod sfnt;
+mod simd;
 // NB: LibGfx's copy of the crate has this on every platform. Another copy has it where nothing in it depends on the
 //     features of the crate.
 #[cfg(any(
@@ -48,7 +53,9 @@ pub mod sfnt;
 mod system_fonts;
 pub mod text_layout;
 mod text_shaping;
+pub mod trigonometry;
 pub mod typeface;
+pub mod typeface_source;
 pub mod woff;
 pub mod woff2;
 pub mod yuv;

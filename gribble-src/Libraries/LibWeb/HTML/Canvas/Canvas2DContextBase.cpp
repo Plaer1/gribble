@@ -12,11 +12,9 @@
  */
 
 #include <LibCompositing/CanvasColorSpace.h>
-#include <LibCompositing/Video/VideoFrameHold.h>
 #include <LibGfx/AffineTransform.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -27,9 +25,9 @@
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/ImageBitmap.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Page/Page.h>
@@ -79,21 +77,11 @@ struct ImageSourceFacts {
     bool has_image_data { false };
     // Whether the image data of an image element, or the media data of a video, is CORS-cross-origin.
     bool is_cors_cross_origin { false };
-    // The state of the current request of an img element.
-    u8 current_request_state { 0 };
     // The readyState of a video.
     u8 ready_state { 0 };
     // The width and the height of a video.
     i32 width { 0 };
     i32 height { 0 };
-};
-
-// `CapturedVideoFrameAbi` of Bindings/Rust/src/canvas_2d/canvas.rs.
-struct CapturedVideoFrame {
-    // A Compositing::VideoFrameHold with a reference that Rust takes over.
-    Compositing::VideoFrameHold* hold { nullptr };
-    u64 sink_handle { 0 };
-    u64 generation { 0 };
 };
 
 }
@@ -117,8 +105,8 @@ void web_canvas_2d_canvas_environment(void* canvas, bool with_color_style, doubl
 void web_canvas_2d_canvas_update_style_for_filter(void* canvas);
 Gfx::DecodedImageFrame* web_canvas_2d_image_frame_from_pixels(u8 const* first_row, size_t pitch, i32 width, i32 height, u8 color_space);
 void web_canvas_2d_image_source_facts(void* source, CanvasImageSourceKind, ImageSourceFactsWanted, ImageSourceFacts* out_facts);
-Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasImageSourceKind, i32 raster_width, i32 raster_height, bool* out_rasterized);
-bool web_canvas_2d_capture_video_frame(void* source, CapturedVideoFrame* out_frame);
+Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasImageSourceKind, i32 raster_width, i32 raster_height, bool premultiply_alpha, bool* out_rasterized);
+Compositor::RustFFI::ActiveVideoSink const* web_canvas_2d_video_sink_to_capture(void* source);
 bool web_canvas_2d_video_transport(void* source, Compositor::CompositorHost::Canvas2DTransport* out_transport);
 }
 
@@ -129,12 +117,12 @@ static HTMLCanvasElement& canvas_from(void* canvas)
 
 void web_canvas_2d_canvas_did_change_content(void* canvas)
 {
-    canvas_from(canvas).did_change_canvas_content();
+    canvas_content_changed(canvas_from(canvas));
 }
 
 void web_canvas_2d_canvas_did_create_backing_storage(void* canvas)
 {
-    canvas_from(canvas).did_create_canvas_backing_storage();
+    did_create_canvas_backing_storage(canvas_from(canvas));
 }
 
 static bool transport_for(Page& page, Compositor::CompositorHost::Canvas2DTransport* out_transport)
@@ -211,11 +199,15 @@ void web_canvas_2d_canvas_font_environment(void* canvas, bool update_layout, Can
 void web_canvas_2d_canvas_environment(void* canvas, bool with_color_style, double* out_viewport_width, double* out_viewport_height, CSS::StyleValueFFI::FfiColorResolutionStyle* out_color_style)
 {
     auto& canvas_element = canvas_from(canvas);
-    auto viewport_rect = canvas_element.canvas_viewport_rect();
+    CSSPixelRect viewport_rect;
+    if (auto navigable = canvas_element.navigable())
+        viewport_rect = navigable->viewport_rect();
     *out_viewport_width = viewport_rect.width().to_double();
     *out_viewport_height = viewport_rect.height().to_double();
-    if (with_color_style)
-        *out_color_style = canvas_element.canvas_color_resolution_style().to_ffi();
+    if (with_color_style) {
+        canvas_element.document().update_style_for_element(canvas_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        *out_color_style = CSS::ColorResolutionStyle::for_element(canvas_element).to_ffi();
+    }
 }
 
 void web_canvas_2d_canvas_update_style_for_filter(void* canvas)
@@ -276,16 +268,14 @@ void web_canvas_2d_image_source_facts(void* source, CanvasImageSourceKind kind, 
             facts.natural_aspect_ratio_denominator = aspect_ratio->denominator().raw_value();
         }
         facts.has_image_data = image_data != nullptr;
-        if (auto* image_element = as_if<HTMLImageElement>(cell))
-            facts.current_request_state = image_element->current_request_state();
         return;
     }
     case CanvasImageSourceKind::HTMLVideoElement: {
         auto& video = as<HTMLVideoElement>(cell);
-        facts.ready_state = to_underlying(video.ready_state());
-        facts.is_cors_cross_origin = video.media_data_is_cors_cross_origin();
-        facts.width = video.video_width();
-        facts.height = video.video_height();
+        facts.ready_state = to_underlying(media_ready_state(video));
+        facts.is_cors_cross_origin = media_data_is_cors_cross_origin(video);
+        facts.width = video_width(video);
+        facts.height = video_height(video);
         return;
     }
     }
@@ -294,17 +284,19 @@ void web_canvas_2d_image_source_facts(void* source, CanvasImageSourceKind kind, 
 
 // The frame of an image. A vector image is rasterized at the raster size instead of its natural size, if
 // that size is not empty and the raster can be made, and out_rasterized says whether it was.
-Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasImageSourceKind kind, i32 raster_width, i32 raster_height, bool* out_rasterized)
+Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasImageSourceKind kind, i32 raster_width, i32 raster_height, bool premultiply_alpha, bool* out_rasterized)
 {
     *out_rasterized = false;
     auto frame = [&] -> Optional<Gfx::DecodedImageFrame> {
-        auto image_data = shown_image_data_of(image_element_from(source, kind));
+        auto& element = image_element_from(source, kind);
+        auto image_data = shown_image_data_of(element);
         if (!image_data)
             return {};
+        auto color_scheme = up_to_date_vector_image_color_scheme_of(element);
 
         Gfx::IntSize raster_size { raster_width, raster_height };
         if (!raster_size.is_empty() && image_data->is_vector()) {
-            if (auto raster_frame = image_data->default_frame(raster_size); raster_frame.has_value()) {
+            if (auto raster_frame = image_data->default_frame(raster_size, color_scheme); raster_frame.has_value()) {
                 *out_rasterized = true;
                 return raster_frame;
             }
@@ -315,26 +307,16 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasIma
         if (natural_size.width.has_value() && natural_size.height.has_value())
             size = { natural_size.width->to_int(), natural_size.height->to_int() };
 
-        return image_data->default_frame(size);
+        return image_data->default_frame(size, color_scheme, premultiply_alpha);
     }();
     if (!frame.has_value())
         return nullptr;
     return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
-bool web_canvas_2d_capture_video_frame(void* source, CapturedVideoFrame* out_frame)
+Compositor::RustFFI::ActiveVideoSink const* web_canvas_2d_video_sink_to_capture(void* source)
 {
-    auto& video = as<HTMLVideoElement>(*static_cast<GC::Cell*>(source));
-    auto captured_frame = video.capture_current_video_frame();
-    if (!captured_frame.has_value())
-        return false;
-    VERIFY(captured_frame->hold);
-    *out_frame = {
-        .hold = &captured_frame->hold.release_nonnull().leak_ref(),
-        .sink_handle = captured_frame->sink_handle.value(),
-        .generation = captured_frame->generation,
-    };
-    return true;
+    return video_sink_to_capture(as<HTMLVideoElement>(*static_cast<GC::Cell*>(source)));
 }
 
 bool web_canvas_2d_video_transport(void* source, Compositor::CompositorHost::Canvas2DTransport* out_transport)

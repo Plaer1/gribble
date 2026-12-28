@@ -40,7 +40,7 @@ impl RecordFont {
     fn of(view: &super::StyleRecordView<'_>) -> Self {
         let font = unsafe { view.payloads[group_index::FONT].cast::<FontValues>().deref() };
         Self {
-            metrics: FfiFontMetrics::of(font),
+            metrics: crate::css::style_compute::font_metrics_of(font),
             depends_on_viewport_metrics: view.dependency_flags & FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS != 0,
             inline_axis_is_horizontal: view.payloads.inherited_bits().writing_mode()
                 == crate::css::css_enums::writing_mode::HORIZONTAL_TB,
@@ -300,62 +300,119 @@ impl RetainedState {
             groups |= 1 << group_index::MISC_LAYOUT;
         }
 
-        // Colors resolve against the element's font as it stood when the overlay was last
-        // published, or against the animated font where the overlay rebuilds the font group.
-        let record = RecordFont::of(&view);
-        let rebuilds_font = groups & (1 << group_index::FONT) != 0;
-        if rebuilds_font && font.is_none() {
-            return Err(NeedsHostFont);
-        }
-        let font_inputs = font.filter(|_| rebuilds_font);
-        let own_font = match font_inputs {
-            Some(font) => built_font_metrics(font),
-            None => record.metrics,
-        };
-        let length = FfiLengthResolutionContext::new(
-            self.document_style_computation_inputs.viewport_size(),
-            (own_font, record.depends_on_viewport_metrics),
-            self.root_font_metrics(),
-            record.inline_axis_is_horizontal,
-        );
-        // The element's own color resolves first, since every other group resolves `currentcolor`
-        // against it.
-        let color_data = longhands.effective_value(Some(overlay), prop::COLOR).optional_data();
-        let color = color_data
-            .and_then(|color| {
-                to_color(
-                    color,
-                    &ColorResolutionInput {
-                        scheme: Some(used_color_scheme),
-                        current_color: Some(Rgba::BLACK),
-                        current_color_value: color_data,
-                        length: Some(&length),
-                        channels: None,
-                    },
-                )
-            })
-            .unwrap_or(Rgba::BLACK);
-        let color_input = ColorResolutionInput {
-            scheme: Some(used_color_scheme),
-            current_color: Some(color),
-            current_color_value: color_data,
-            length: Some(&length),
-            channels: None,
-        };
-        let build_inputs = crate::css::table_group_builder::GroupBuildInputs {
-            color_input: &color_input,
-            used_color_scheme,
-            box_display_before_transformation_raw: display_before_box_type_transformation_raw,
-            font: font_inputs,
-            defaults: &self.process_style.default_groups,
-        };
         let mut rebuilt = [std::ptr::null(); group_index::COUNT];
         let source = crate::css::table_group_builder::LonghandSource::Longhands {
             longhands,
             animated_overlay: Some(overlay),
         };
-        unsafe {
-            crate::css::table_group_builder::build_group_payloads(&source, groups, &build_inputs, &mut rebuilt);
+        let transform = group_index::TRANSFORM;
+        if groups == 1 << transform
+            && longhands.same_record_as(view.longhands())
+            && overlay.entries().iter().all(|entry| {
+                matches!(
+                    entry.property,
+                    prop::TRANSFORM | prop::TRANSLATE | prop::ROTATE | prop::SCALE
+                )
+            })
+        {
+            // OPTIMIZATION: Only the transform functions changed. Reuse the base record's
+            //               origins, perspective and motion path without resolving fonts or colors.
+            // SAFETY: We copied the base record's live transform payload above.
+            rebuilt[transform] = unsafe {
+                patch_group_payload(
+                    transform,
+                    payloads[transform],
+                    |values| crate::css::table_group_builder::fill_transform_functions(&source, values),
+                    GroupShares::new(&self.process_style.default_groups, transform, None),
+                )
+            };
+        } else {
+            // Resolve colors against the animated font if the sample rebuilds the font group.
+            let record = RecordFont::of(&view);
+            let rebuilds_font = groups & (1 << group_index::FONT) != 0;
+            if rebuilds_font && font.is_none() {
+                return Err(NeedsHostFont);
+            }
+            let font_inputs = font.filter(|_| rebuilds_font);
+            let own_font = match font_inputs {
+                Some(font) => built_font_metrics(font),
+                None => record.metrics,
+            };
+            let length = FfiLengthResolutionContext::new(
+                self.document_style_computation_inputs.viewport_size(),
+                (own_font, record.depends_on_viewport_metrics),
+                self.root_font_metrics(),
+                record.inline_axis_is_horizontal,
+            );
+            // The element's own color resolves first, since every other group resolves `currentcolor`
+            // against it.
+            let color_data = longhands.effective_value(Some(overlay), prop::COLOR).optional_data();
+            let color = color_data
+                .and_then(|color| {
+                    to_color(
+                        color,
+                        &ColorResolutionInput {
+                            scheme: Some(used_color_scheme),
+                            current_color: Some(Rgba::BLACK),
+                            current_color_value: color_data,
+                            length: Some(&length),
+                            channels: None,
+                        },
+                    )
+                })
+                .unwrap_or(Rgba::BLACK);
+            let color_input = ColorResolutionInput {
+                scheme: Some(used_color_scheme),
+                current_color: Some(color),
+                current_color_value: color_data,
+                length: Some(&length),
+                channels: None,
+            };
+            let build_inputs = crate::css::table_group_builder::GroupBuildInputs {
+                color_input: &color_input,
+                used_color_scheme,
+                box_display_before_transformation_raw: display_before_box_type_transformation_raw,
+                font: font_inputs,
+                defaults: &self.process_style.default_groups,
+            };
+            // OPTIMIZATION: Where `color` is all the overlay changes of the inherited text group, only the colors in the
+            //               group can differ from those of the base record's. Patch them into a copy of that group.
+            let text = group_index::INHERITED_TEXT;
+            let patches_text_colors = groups & (1 << text) != 0
+                && !rebuilds_every_group
+                && !rebuilds_font
+                && longhands.same_record_as(view.longhands())
+                && overlay.entries().iter().all(|entry| {
+                    entry.property == prop::COLOR
+                        || crate::css::property_metadata::property_style_group_index(entry.property).map(usize::from)
+                            != Some(text)
+                });
+            let built_groups = if patches_text_colors {
+                groups & !(1 << text)
+            } else {
+                groups
+            };
+            unsafe {
+                crate::css::table_group_builder::build_group_payloads(
+                    &source,
+                    built_groups,
+                    &build_inputs,
+                    &mut rebuilt,
+                );
+            }
+            if patches_text_colors {
+                // SAFETY: We copied the base record's live inherited text payload above.
+                rebuilt[text] = unsafe {
+                    patch_group_payload(
+                        text,
+                        payloads[text],
+                        |values| {
+                            crate::css::table_group_builder::fill_inherited_text_colors(&source, &color_input, values);
+                        },
+                        GroupShares::new(&self.process_style.default_groups, text, None),
+                    )
+                };
+            }
         }
         // A sample may add a will-change hint without changing any interaction longhand.
         // In that case keep the base group's scrolling, snapping and selection values.
@@ -372,7 +429,7 @@ impl RetainedState {
                         values.implicit_will_change =
                             RetainedWillChangePropertyList::from_vec(overlay.implicit_will_change.clone());
                     },
-                    GroupShares::new(build_inputs.defaults, interaction, None),
+                    GroupShares::new(&self.process_style.default_groups, interaction, None),
                 )
             };
             groups |= 1 << interaction;
@@ -448,7 +505,7 @@ impl super::StyleEngine {
         node: StyleNodeID,
         record: u64,
         samples: super::animations::AnimationTimelineSamples<'_>,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         bounds: super::style_invalidation::SampleBounds,
     ) -> Result<(super::layout_style::DerivedStyleRecord, AnimatedOverlay), NeedsHost> {
         use crate::css::animation as anim;
@@ -542,7 +599,7 @@ impl super::StyleEngine {
         mut overlay: AnimatedOverlay,
         fresh: Option<&[super::effect_descriptions::PublishedEffect]>,
         composed: crate::css::style_compute::SampledEffects,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         bounds: super::style_invalidation::SampleBounds,
         timeline_samples: super::animations::AnimationTimelineSamples<'_>,
     ) -> Result<(super::layout_style::DerivedStyleRecord, AnimatedOverlay), NeedsHost> {
@@ -557,7 +614,7 @@ impl super::StyleEngine {
                 timeline_samples,
             )?
             .outcome;
-        if outcome == crate::css::style_compute::FfiHostAnimationSampleOutcome::Cleared {
+        if outcome == crate::css::style_compute::HostAnimationSampleOutcome::Cleared {
             overlay = AnimatedOverlay::default();
         }
         let sample = self.compose_overlay_over_record(node, record, &overlay, bounds)?;
@@ -639,9 +696,9 @@ impl super::StyleEngine {
         overlay: &mut AnimatedOverlay,
         fresh: Option<&[super::effect_descriptions::PublishedEffect]>,
         composed: crate::css::style_compute::SampledEffects,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         timeline_samples: super::animations::AnimationTimelineSamples<'_>,
-    ) -> Result<crate::css::style_compute::FfiHostAnimationSampleResult, NeedsHost> {
+    ) -> Result<crate::css::style_compute::HostAnimationSampleResult, NeedsHost> {
         let base = super::StyleRecordView::of_host_record(record).retained_record();
         let longhands = ViewLonghands::of_record(&base);
         // A keyframe substitutes against the custom properties of the element and of its parent, as the host's
@@ -705,7 +762,7 @@ impl super::StyleEngine {
             custom_property_registration_generation: inputs.custom_property_registration_generation,
             element_box_slot: crate::layout::node_data::NodeSlotId::INVALID.index,
         };
-        crate::css::style_compute::sample_without_host(
+        let result = crate::css::style_compute::sample_without_host(
             &input,
             overlay,
             self,
@@ -713,7 +770,18 @@ impl super::StyleEngine {
             composed,
             transform_reference_box,
             timeline_samples,
-        )
+        )?;
+        // NB: Only the host publishes custom properties, here those that follow the font, or no longer do.
+        let holds_following = self
+            .retained
+            .sampled_custom_property_store(node)
+            .flatten()
+            .is_some_and(|store| store.follows_animated_font());
+        match self.follow_animated_font(node, None, record, overlay) {
+            Some(following) if following.is_empty() && !holds_following => {}
+            _ => return Err(NeedsHost),
+        }
+        Ok(result)
     }
 
     /// The elements whose style a size query or container-relative unit decided below `container`, whose content box a
@@ -1370,6 +1438,10 @@ fn built_font_metrics(font: &crate::css::table_group_builder::FfiFontGroupBuildI
         [font.font_x_height, font.font_cap_height, font.font_zero_advance],
         CssPixels::from_raw(font.line_height_used_raw).to_double(),
     )
+    .with_ideographic_advance(
+        font.font_has_ideographic_advance
+            .then_some(font.font_ideographic_advance),
+    )
 }
 
 /// What resolving an element's font asks the document's resolver, as the C++ font computer would
@@ -1542,7 +1614,7 @@ pub(super) fn computed_font_size_adjust_from_font(
                 crate::css::style_value::RetainedStyleValueData::from_owned,
             ),
             crate::css::style_value::RetainedStyleValueData::from_owned(StyleValueData::Number {
-                value: resolved.font_size_adjust_from_font,
+                value: f64::from(resolved.font_size_adjust_from_font),
             }),
         ]),
     }
@@ -1634,6 +1706,8 @@ pub(super) fn font_group_build_inputs<'a>(
         font_x_height: resolved.x_height,
         font_cap_height: resolved.cap_height,
         font_zero_advance: resolved.zero_advance,
+        font_ideographic_advance: resolved.ideographic_advance().unwrap_or_default(),
+        font_has_ideographic_advance: resolved.ideographic_advance().is_some(),
         first_available_font: resolved.first_available_font.as_pointer(),
         font_cascade_list: resolved.font_cascade_list.as_pointer(),
         font_weight: request.font_weight,

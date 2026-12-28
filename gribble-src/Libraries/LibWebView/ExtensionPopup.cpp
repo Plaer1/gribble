@@ -64,24 +64,22 @@ void ExtensionPopup::attach_to_view()
     view.on_preferred_size_change = [this](Gfx::IntSize size, Web::DevicePixelSize viewport_size) {
         did_change_preferred_size(size, viewport_size);
     };
-    view.on_first_paint = [this](Web::HTML::CrossProcessId document_id, bool is_contentful) {
+    view.on_first_paint = [this](Web::HTML::CrossProcessId document_id, bool is_contentful, u64 frame_generation) {
         // The page that the popup is leaving may still paint until the next one takes its place, which says nothing
         // about that one.
         if (document_id == m_departing_document_id)
             return;
         if (m_painted_document_id != document_id) {
             m_painted_document_id = document_id;
-            m_painted_content = false;
+            m_content_frame_generation.clear();
             m_show_incomplete_timer->stop();
         }
-        m_painted_content |= is_contentful;
+        if (is_contentful && !m_content_frame_generation.has_value())
+            m_content_frame_generation = frame_generation;
         did_load_or_paint();
     };
+    view.on_frame_presented = [this] { show_if_ready(); };
 
-    // NB: A popup has nowhere to show a dialog, so they close at once.
-    view.on_request_alert = [&view](auto const&) { view.alert_closed(); };
-    view.on_request_confirm = [&view](auto const&) { view.confirm_closed(false); };
-    view.on_request_prompt = [&view](auto const&, auto const&) { view.prompt_closed({}); };
     view.on_request_before_unload = [](auto const&, auto on_complete) { on_complete(true); };
 
     ViewImplementation::NavigationListener listener;
@@ -93,7 +91,7 @@ void ExtensionPopup::attach_to_view()
         if (weak_this->view().has_traversable())
             weak_this->m_departing_document_id = weak_this->view().traversable().active_document().id();
         weak_this->m_painted_document_id.clear();
-        weak_this->m_painted_content = false;
+        weak_this->m_content_frame_generation.clear();
         weak_this->m_show_incomplete_timer->stop();
     };
     listener.on_load_finish = [weak_this = make_weak_ptr()](URL::URL const&) {
@@ -155,12 +153,17 @@ bool ExtensionPopup::has_painted()
 
 bool ExtensionPopup::shows_content()
 {
-    return m_painted_content && has_painted();
+    return m_content_frame_generation.has_value() && has_painted();
 }
 
 bool ExtensionPopup::has_something_to_show()
 {
     return shows_content() || (m_has_loaded && has_painted());
+}
+
+bool ExtensionPopup::has_presented_content()
+{
+    return shows_content() && view().page().presented_frame_generation() >= *m_content_frame_generation;
 }
 
 void ExtensionPopup::did_load_or_paint()
@@ -201,10 +204,14 @@ void ExtensionPopup::show_if_ready()
 
     // A page that has not reported its size at the viewport of the popup's size yet is waited for until the timer runs
     // out.
-    if (!m_viewport_before_resize.has_value())
+    if (m_viewport_before_resize.has_value()) {
+        if (!m_resize_timer->is_active())
+            m_resize_timer->start();
+        return;
+    }
+
+    if (has_presented_content())
         show();
-    else if (!m_resize_timer->is_active())
-        m_resize_timer->start();
 }
 
 void ExtensionPopup::show()
@@ -247,6 +254,9 @@ private:
         : HeadlessWebView(move(theme), ExtensionPopup::minimum_size.to_type<Web::DevicePixels>(), owner_view.is_private())
     {
         m_is_extension_popup = true;
+        on_request_alert = [this](auto const&, auto const&) { alert_closed(); };
+        on_request_confirm = [this](auto const&, auto const&) { confirm_closed(false); };
+        on_request_prompt = [this](auto const&, auto const&, auto const&) { prompt_closed({}); };
         set_owner_view(owner_view);
     }
 };

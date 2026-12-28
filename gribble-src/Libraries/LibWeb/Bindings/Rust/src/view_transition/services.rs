@@ -6,7 +6,8 @@
 
 use core::ffi::c_void;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::Utf16FlyString;
+use libweb_rust::dom::element_visibility;
 
 use crate::dom::document::CppDocument;
 use crate::dom::element::CppElement;
@@ -14,7 +15,6 @@ use crate::html::navigable::CppNavigable;
 
 unsafe extern "C" {
     fn web_dom_document_ensure_dynamic_view_transition_style_sheet(document: *mut c_void);
-    fn web_dom_document_set_dynamic_view_transition_style_sheet_rules(document: *mut c_void, rules: usize);
     fn web_dom_document_set_rendering_suppression_for_view_transitions(document: *mut c_void, value: bool);
     fn web_view_transition_document_set_captured_classes(
         document: *mut c_void,
@@ -35,9 +35,7 @@ unsafe extern "C" {
         classes: *mut c_void,
         append: unsafe extern "C" fn(*mut c_void, usize),
     );
-    fn web_view_transition_element_skips_its_contents(element: *mut c_void) -> bool;
     fn web_view_transition_element_flat_tree_parent_element(element: *mut c_void) -> *mut c_void;
-    fn web_view_transition_element_set_captured_in_a_view_transition(element: *mut c_void, value: bool);
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -51,15 +49,6 @@ impl CppDocument {
     pub(super) fn ensure_dynamic_view_transition_style_sheet(&self) {
         // SAFETY: The Document is live.
         unsafe { web_dom_document_ensure_dynamic_view_transition_style_sheet(self.as_ptr()) };
-    }
-
-    /// Replaces the rules of the dynamic view transition style sheet with those `rules` is the text of.
-    /// https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet
-    pub(super) fn set_dynamic_view_transition_style_sheet_rules(&self, rules: Utf16String) {
-        // SAFETY: The Document is live and has the style sheet, and the text is handed over.
-        unsafe {
-            web_dom_document_set_dynamic_view_transition_style_sheet_rules(self.as_ptr(), rules.into_raw());
-        }
     }
 
     /// https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions
@@ -150,8 +139,7 @@ impl CppElement {
 
     /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
     pub(super) fn skips_its_contents(&self) -> bool {
-        // SAFETY: The element is live.
-        unsafe { web_view_transition_element_skips_its_contents(self.as_ptr()) }
+        element_visibility::skips_its_contents(self.on_main_thread(), self.cell())
     }
 
     /// https://drafts.csswg.org/css-scoping-1/#flat-tree
@@ -164,7 +152,6 @@ impl CppElement {
 
     /// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
     pub(super) fn set_captured_in_a_view_transition(&self, value: bool) {
-        // SAFETY: The element is live.
-        unsafe { web_view_transition_element_set_captured_in_a_view_transition(self.as_ptr(), value) };
+        element_visibility::set_captured_in_a_view_transition(self.on_main_thread(), self.cell(), value);
     }
 }

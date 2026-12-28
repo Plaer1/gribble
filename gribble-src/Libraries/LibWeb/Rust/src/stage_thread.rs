@@ -20,6 +20,7 @@
 //! threads that run.
 
 use crate::render_state::TaskBoundary;
+use ak::thread_qos::{ThreadQoS, set_current_thread_qos};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::marker::PhantomData;
@@ -101,8 +102,12 @@ thread_local! {
 
 static THREAD_SETUP: OnceLock<extern "C" fn()> = OnceLock::new();
 
-/// Runs the setup `stage_thread_set_thread_setup` installed, on a thread that serves the same purpose as a stage thread.
+/// Gives the calling thread the class of a stage thread, and runs the setup `stage_thread_set_thread_setup` installed.
+/// For stage threads and those that serve the same purpose.
 pub(crate) fn run_thread_setup() {
+    // NB: The main thread waits for these threads to produce a frame, so they run at its own class. Below it, any busy
+    //     thread of another process could keep it waiting. They still work at a lower one.
+    let _ = set_current_thread_qos(ThreadQoS::UserInteractive, -1);
     if let Some(setup) = THREAD_SETUP.get() {
         setup();
     }
@@ -804,6 +809,14 @@ impl<R> InFlight<R> {
         self.flight.wait_for_answer()
     }
 
+    /// Waits for the job as [`Self::join`] does, but has it run to its end: it hears no stop word.
+    pub(crate) fn join_whole(self, _right: R::JoinRight) -> R
+    where
+        R: Flown,
+    {
+        self.flight.wait_for_answer()
+    }
+
     /// Takes the job back where it was submitted with [`StageThread::submit_reclaimable`] and the thread has not
     /// claimed it yet, for the submitting thread to run it itself. The flight never lands then, so its thread is told as
     /// it would be of a landing: what waits behind the flight on its event loop goes on only once that wakes.
@@ -1129,6 +1142,8 @@ mod tests {
         assert!(test_thread().ran_every_job_handed_from_here());
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_job_that_panics_panics_in_the_thread_that_waits_for_it() {
         let panicked = std::panic::catch_unwind(|| test_thread().run(|| panic!("the job panicked")));
@@ -1190,6 +1205,8 @@ mod tests {
         assert_eq!(order, (0..8).collect::<Vec<_>>());
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_submitted_job_that_panics_panics_where_it_is_taken_in() {
         let flight = test_thread().submit(|_| -> u32 { panic!("the job panicked") });
@@ -1241,6 +1258,8 @@ mod tests {
         assert_eq!(landed_here.join(()), 3);
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_relay_dropped_unlanded_lands_a_panic() {
         let flight = test_thread().submit_relayed(|relay: Relay<u32>| drop(relay));

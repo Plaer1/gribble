@@ -11,9 +11,9 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
-#include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/NotificationManager.h>
+#include <LibWebView/Passkeys.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
@@ -90,7 +90,7 @@ void TestWebView::reset_permissions()
 // this view.
 void TestWebView::reset_virtual_authenticators()
 {
-    WebView::AuthenticatorManager::the().remove_virtual_authenticators_of_view(view_id());
+    WebView::Passkeys::remove_virtual_authenticators_of_view(view_id());
 }
 
 // A test's notifications live in the UI process, keyed by a page id the next test in this view gets too, so they may
@@ -154,8 +154,7 @@ void TestWebView::on_test_complete(TestCompletion completion)
     m_pending_prompt_text.clear();
     m_is_fullscreen = Web::ViewportIsFullscreen::No;
 
-    m_device_pixel_ratio = 1.0;
-    page().async_set_viewport(viewport_size(), m_device_pixel_ratio, Web::ViewportIsFullscreen::No);
+    set_device_pixel_ratio_for_testing(page(), 1.0);
 
     m_test_promise->resolve(move(completion));
 }

@@ -13,6 +13,8 @@
 use super::Codegen;
 use super::DIRECT_CALL_TEMPS;
 use super::SlowPathCall;
+use super::call::PROXY_GET_RECORD_BYTES;
+use super::elements::store_takes_temp;
 use super::probes::PUT_BY_ID_RECORD_BYTES;
 use super::slow_path_call;
 use crate::asm::Gpr;
@@ -151,6 +153,27 @@ pub enum OutputConstraint {
     Return,
 }
 
+/// Which inputs a node computes its output from as two-address instructions do (those that write their result over an
+/// operand), so that the output may take the register of such an input where it dies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InPlace {
+    Never,
+    FirstInput,
+    /// Input 0 or input 1: the operation is commutative.
+    EitherInput,
+}
+
+impl InPlace {
+    /// How many inputs, from the first one on, the output may take the register of.
+    pub fn input_count(self) -> usize {
+        match self {
+            InPlace::Never => 0,
+            InPlace::FirstInput => 1,
+            InPlace::EitherInput => 2,
+        }
+    }
+}
+
 /// The registers a node's code clobbers, beyond its temps, its output and the scratch register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clobbers {
@@ -171,6 +194,8 @@ pub enum Record {
     /// The operands of the slow path of its instruction, and the stack arguments of its call, which the frame layout
     /// sizes from the bytecode (see `Codegen::lay_out_frame()`).
     SlowPathOperands,
+    /// Nothing, but the arguments of its `Call` are at the bottom of the machine frame for the call stub.
+    CallArguments,
 }
 
 /// What the lowering of a node needs (see `lowering_info()`).
@@ -181,9 +206,7 @@ pub struct LoweringInfo {
     /// How many general purpose registers it computes with, besides its inputs and its output, which no input is in.
     pub temps: u8,
     pub clobbers: Clobbers,
-    /// Whether it computes its output from its first input as two-address instructions do, so that the output may take
-    /// the register of that input where it dies.
-    pub reuses_first_input: bool,
+    pub in_place: InPlace,
     /// Whether its code uses the saves area (see `Locals::saves`), wherever it runs.
     pub uses_saves_area: bool,
     /// Whether, in an inlined callee, it runs in the published frames of the inlined calls it is in (see
@@ -211,7 +234,7 @@ impl LoweringInfo {
             } else {
                 Clobbers::Nothing
             },
-            reuses_first_input: false,
+            in_place: InPlace::Never,
             uses_saves_area: false,
             publishes_frames: false,
             may_leave_from_inlined_callee: false,
@@ -301,7 +324,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             plain
         }
         // The environment's binding values.
-        Op::StoreEnvironmentBinding { .. } => plain.with_temps(1),
+        Op::StoreEnvironmentBinding { .. } => plain.with_immediate(1).with_temps(1),
         Op::BoxCell
         | Op::SetLexicalEnvironment
         | Op::SetLexicalAndVariableEnvironment
@@ -327,7 +350,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::PrimitiveToString | Op::ToObject | Op::ArrayCreate => LoweringInfo::runtime_call(node),
         // NB: The inserted values go on the native stack from wherever they
         //     are.
-        Op::CallArraySplice => {
+        Op::CallArraySplice { .. } => {
             let mut info = LoweringInfo::runtime_call(node);
             info.inputs.set_from(3, InputConstraint::Anywhere);
             info
@@ -375,12 +398,17 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             if node.inputs.is_empty() {
                 info
             } else {
-                // NB: Calls in inlined callees return their result.
+                // NB: Calls in inlined callees return their result. Constants go straight to the callee's frame.
                 LoweringInfo {
+                    inputs: InputConstraints::all(InputConstraint::RegisterOrConstant, node.inputs.len()),
                     output: if node.repr.is_some() {
                         OutputConstraint::Return
                     } else {
                         OutputConstraint::None
+                    },
+                    record: match node.op {
+                        Op::CallDirect { is_proxy_get: true, .. } => Record::Bytes(PROXY_GET_RECORD_BYTES),
+                        _ => Record::None,
                     },
                     ..info.with_temps(DIRECT_CALL_TEMPS)
                 }
@@ -399,15 +427,15 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             may_leave_from_inlined_callee: true,
             ..plain
         },
-        Op::CheckInt32 | Op::CheckNumber | Op::BoxInt32 | Op::BoxBool => plain,
-        // NB: Comparisons and int32 arithmetic take a constant right-hand side as an immediate.
-        Op::Int32Binary { op: BinaryOp::Mul } => LoweringInfo {
-            reuses_first_input: true,
+        Op::CheckInt32 | Op::CheckNumber | Op::BoxBool => plain,
+        Op::BoxInt32 => LoweringInfo {
+            in_place: InPlace::FirstInput,
             ..plain
         },
+        // NB: Comparisons and int32 arithmetic take a constant right-hand side as an immediate.
         // The quotient of a remainder.
         Op::Int32Binary { op: BinaryOp::Mod } => LoweringInfo {
-            reuses_first_input: true,
+            in_place: InPlace::FirstInput,
             ..plain.with_immediate(1).with_temps(1)
         },
         Op::Int32Binary {
@@ -416,17 +444,26 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         | Op::Int32WrappingBinary {
             op: BinaryOp::UnsignedRightShift,
         } => LoweringInfo {
-            reuses_first_input: true,
+            in_place: InPlace::FirstInput,
             ..plain.with_shift_amount(1)
         },
+        Op::Int32Binary {
+            op: BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor,
+        }
+        | Op::Int32WrappingBinary {
+            op: BinaryOp::Add | BinaryOp::Mul,
+        } => LoweringInfo {
+            in_place: InPlace::EitherInput,
+            ..plain.with_immediate(1)
+        },
         Op::Int32Binary { .. } | Op::Int32WrappingBinary { .. } => LoweringInfo {
-            reuses_first_input: true,
+            in_place: InPlace::FirstInput,
             ..plain.with_immediate(1)
         },
         Op::Int32Compare { .. } | Op::TaggedEquals { .. } => plain.with_immediate(1),
         // The object's address.
-        Op::CheckElements { .. } | Op::CheckTypedArray | Op::CheckArray | Op::CheckDate => plain.with_temps(1),
-        Op::CheckPropertyAbsenceCacheable => plain.with_temps(2),
+        Op::CheckTypedArray | Op::CheckDate => plain.with_temps(1),
+        Op::CheckPropertyAbsenceCacheable => plain.with_temps(1),
         Op::CheckNonNegativeInt32
         | Op::CheckUint32IsInt32
         | Op::LoadTypedArrayLength
@@ -434,18 +471,23 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         | Op::LoadAtomicTypedArrayLength
         | Op::LoadAtomicTypedArrayDataOffset
         | Op::LoadTypedArrayKind
+        | Op::LoadProxyHandler
+        | Op::LoadProxyTarget
         | Op::LoadDateValue => plain,
         Op::TypedArrayDataAddress => LoweringInfo {
-            reuses_first_input: true,
-            ..plain
+            in_place: InPlace::FirstInput,
+            ..plain.with_immediate(0)
         },
         Op::CheckTypedArrayStorage => plain,
         Op::CheckBounds => plain.with_immediate(0).with_immediate(1),
-        // The elements or the element address.
-        Op::LoadElementAt { kind } => plain.with_immediate(1).with_temps(1).keeping_typed_array_alive(*kind),
+        Op::CheckBothBounds => plain.with_immediate(0),
+        Op::LoadElementAt { kind } => plain.with_immediate(1).keeping_typed_array_alive(*kind),
         // The elements or the element address. Stores of integer and tagged constants store immediates.
         Op::StoreElementAt { kind } => {
-            let info = plain.with_immediate(1).with_temps(1).keeping_typed_array_alive(*kind);
+            let info = plain
+                .with_immediate(1)
+                .with_temps(u8::from(store_takes_temp(*kind)))
+                .keeping_typed_array_alive(*kind);
             if kind.stored_repr() == Repr::Float64 {
                 info
             } else {
@@ -467,15 +509,15 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             .with_immediate(3)
             .with_temps(1)
             .keeping_view_alive(),
-        Op::CheckNotHole | Op::CheckInitialized | Op::CellAddress => plain,
+        Op::CheckNotHole | Op::CheckInitialized | Op::CellAddress | Op::CheckElements { .. } | Op::CheckArray => plain,
         // The heap and a value.
         Op::AllocateObject { .. } => plain.with_temps(2).saving_registers(),
         // The object's property storage.
-        Op::InitializeNamed { .. } => plain.with_temps(1),
+        Op::InitializeNamed { .. } => plain.with_immediate(1).with_object_address(2).with_temps(1),
         // The element storage and a value.
         Op::AllocateArray { .. } => plain.with_temps(2).saving_registers(),
         // The array's elements.
-        Op::InitializeElement { .. } => plain.with_temps(1),
+        Op::InitializeElement { .. } => plain.with_immediate(1).with_temps(1),
         // The function and a value.
         Op::AllocateFunction { .. } => plain.with_temps(2).saving_registers(),
         // The environment and a value.
@@ -485,9 +527,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             output: OutputConstraint::Return,
             ..plain
         },
-        // The tag of an operand, with a bit that tells two of the tags apart set.
         Op::CheckNoAlias => plain,
-        Op::CheckIdentityComparable => plain.with_temps(1),
+        Op::CheckIdentityComparable => plain,
         Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
         Op::CheckClosure { .. } => plain.with_temps(1),
@@ -499,14 +540,14 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::HasInPrototypeChain => plain.with_temps(1),
         Op::AssumeValid | Op::CheckInterrupt | Op::LoadGlobalBinding { .. } => plain,
         // The environment's binding values.
-        Op::StoreGlobalBinding { .. } => plain.with_temps(1),
+        Op::StoreGlobalBinding { .. } => plain.with_immediate(0).with_temps(1),
         // The object's property storage, then the accessor.
         Op::CheckAccessorFunction { .. } => plain.with_object_address(1).with_temps(1),
         Op::LoadDirectGetter { .. } => plain.with_temps(1),
-        Op::ProbeDirectIndexedGetter => plain.with_temps(2),
+        Op::ProbeDirectIndexedGetter { .. } => plain.with_temps(2),
         Op::LoadAccessorFunction { .. } | Op::LoadNamed { .. } => plain.with_object_address(1),
         // The object's property storage.
-        Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_object_address(2).with_temps(1),
+        Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_immediate(1).with_object_address(2).with_temps(1),
         Op::Jump { .. } => plain,
         Op::Branch { condition, .. } => branch_lowering_info(*condition, plain),
         Op::BranchTruthy { .. } | Op::BranchOnPc { .. } => plain,
@@ -554,7 +595,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         | Op::Uint32Min
         | Op::Int32ToFloat64 => plain,
         Op::BoolToInt32 => LoweringInfo {
-            reuses_first_input: true,
+            in_place: InPlace::FirstInput,
             ..plain
         },
         // NB: Rounding reads its input after writing its output.
@@ -564,30 +605,36 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             op: Float64UnaryOp::Round,
         } => plain,
         // OPTIMIZATION: The SSE instructions of x86 write their result over their first operand, which then needs no
-        //     copy where it dies.
+        //     copy where it dies. Those of commutative operations may take the operands in any order.
+        Op::Float64Binary {
+            op: BinaryOp::Add | BinaryOp::Mul,
+        } => LoweringInfo {
+            in_place: InPlace::EitherInput,
+            ..plain
+        },
         Op::Float64Unary { .. } | Op::Float64Binary { .. } => LoweringInfo {
-            reuses_first_input: true,
+            in_place: InPlace::FirstInput,
             ..plain
         },
         Op::Float64Min | Op::Float64Max | Op::CallFloat64Function { .. } | Op::Float64Compare { .. } => plain,
         Op::Float64ToInt32 | Op::Float64ToUint8Clamped | Op::CheckFloat64Int32 => plain,
-        Op::Uint32ShiftRight => plain.with_shift_amount(1),
         Op::Uint32ToFloat64 | Op::StringAddress | Op::StringLength | Op::LoadStringCodeUnit => plain,
         Op::SingleCharacterString => plain,
         Op::SameValue | Op::StrictlyEquals { .. } => plain.saving_registers(),
         // Both string addresses, then their storage words.
+        Op::StringEqualsValue { short_string, .. } if *short_string != 0 => plain.with_temps(1).saving_registers(),
         Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => plain.with_temps(2).saving_registers(),
         // The new rope string, its length and a temp.
         Op::ConcatenateStrings { .. } => plain.with_temps(3).saving_registers(),
         Op::IntegerToString => plain,
-        // The array, then its prototypes.
-        Op::CheckAppendableArray => plain.with_temps(2),
+        Op::CheckAppendableArray => plain,
         Op::LoadElementsLength => plain,
         // The object's elements.
-        Op::LoadElementsCapacity | Op::AppendElement | Op::PopElement => plain.with_temps(1),
-        Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration | Op::OpenPropertyIteration => {
-            plain.saving_registers()
-        }
+        Op::LoadElementsCapacity | Op::PopElement => plain.with_temps(1),
+        Op::AppendElement => plain.with_immediate(2).with_temps(1),
+        Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration => plain.saving_registers(),
+        // The receiver, its shape or an object of its prototype chain, and the keys.
+        Op::OpenPropertyIteration => plain.with_temps(3).saving_registers(),
         Op::LoadArrayIteratorArray | Op::LoadArrayIteratorIndex => plain,
         Op::StoreArrayIteratorIndex | Op::FinishArrayIterator => plain,
         Op::LoadPropertyIteratorKeyCount | Op::LoadPropertyIteratorKey => plain,
@@ -601,8 +648,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         // The object, its shape and the cache entry.
         Op::ProbeKeyedCache { .. } => plain.with_temps(3),
         // The object, its shape, the cache entry and the named property storage of property additions.
-        // NB: It calls no runtime function: the subroutine that grows named property storage keeps every register
-        //     but the scratch register, saving the ones it uses in the saves area.
+        // NB: It calls no runtime function: the stub that grows named property storage keeps every register
+        //     but the scratch register, and takes its inputs in the saves area.
         Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => LoweringInfo {
             uses_saves_area: true,
             ..plain.with_temps(4)
@@ -620,16 +667,48 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
     }
 }
 
+/// Whether the lowering of `op` leaves zeros in the high 32 bits of its `Repr::Int32` output. Code generation clears
+/// them after the other ones, and has the code check these where it verifies the lowerings.
+/// NB: Element accesses use int32 values as 64-bit indices, so an op belongs here only if the last instruction that
+///     writes its output is a 32-bit one on every path (which all of them are whose names in the macro assembler end in
+///     32, and the loads of up to 32 bits).
+pub(super) fn zero_extends_int32_output(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::AppendElement
+            | Op::ArgumentCount
+            | Op::BoolToInt32
+            | Op::CheckFloat64Int32
+            | Op::CheckInt32
+            | Op::Float64ToInt32
+            | Op::Int32Binary { .. }
+            | Op::Int32Max
+            | Op::Int32Min
+            | Op::Int32WrappingBinary { .. }
+            | Op::LoadElementAt { .. }
+            | Op::LoadElementsCapacity
+            | Op::LoadElementsLength
+            | Op::LoadStringCodeUnit
+            | Op::LoadTypedArrayLength
+            | Op::StringLength
+            | Op::Uint32Min
+            | Op::UnboxInt32
+    )
+}
+
 /// What a branch on `condition` needs, beyond `plain`.
 #[inline(always)]
 fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> LoweringInfo {
     match condition {
         BranchCondition::Bool
+        | BranchCondition::IdentityComparable
         | BranchCondition::Nullish
         | BranchCondition::Undefined
         | BranchCondition::Object
         | BranchCondition::NonNegativeInt32
+        | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
+        | BranchCondition::IndexInBothBounds
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::OrdinaryIsExtensible
@@ -649,19 +728,19 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         // NB: Comparisons take a constant right-hand side as an immediate.
         BranchCondition::Int32(_) | BranchCondition::TaggedEquals { .. } => plain.with_immediate(1),
         // The address of the object.
-        BranchCondition::ElementsKind(_) | BranchCondition::Date => plain.with_temps(1),
-        // The array's prototypes.
-        BranchCondition::HoleFillableArray => plain.with_temps(1),
-        // The tag of an operand, with a bit set.
-        BranchCondition::IdentityComparable => plain.with_temps(1),
+        BranchCondition::Date => plain.with_temps(1),
+        BranchCondition::HoleFillableArray => plain,
         // The object's prototypes.
         BranchCondition::PlainArrayPrototypeChain => plain.with_temps(1),
         // The object's shape.
         BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => plain.with_temps(1),
         // The function object.
         BranchCondition::Builtin(_) => plain.with_temps(1),
-        // The object, the property iterator cache, and a temp.
-        BranchCondition::PropertyIteratorCacheValid => plain.with_temps(2),
+        BranchCondition::Accessor { getter: None } => plain,
+        // The accessor.
+        BranchCondition::Accessor { getter: Some(_) } => plain.with_temps(1),
+        // The object's shape or number of elements.
+        BranchCondition::PropertyIteratorCacheValid => plain.with_temps(1),
     }
 }
 
@@ -672,6 +751,7 @@ fn slow_path_record(opcode: crate::bytecode::OpCode, on_values: bool) -> Record 
         Some(SlowPathCall::Record) => Record::SlowPathOperands,
         // NB: Binary slow paths called on values write their result into the record.
         Some(SlowPathCall::BinaryValues) if on_values => Record::Bytes(8),
+        Some(SlowPathCall::JitCall) if on_values && opcode == crate::bytecode::OpCode::Call => Record::CallArguments,
         Some(SlowPathCall::BinaryValues | SlowPathCall::JumpValues | SlowPathCall::JitCall) | None => Record::None,
     }
 }
