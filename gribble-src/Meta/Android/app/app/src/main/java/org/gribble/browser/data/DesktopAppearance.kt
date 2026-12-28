@@ -27,6 +27,7 @@ internal fun UserSettings.nativeWebsiteSettings(privateTab: Boolean = false): JS
         .put("enableForceDark", darkEnabled)
         .put("forceDarkOptions", JSONObject(darkOptions))
         .put("forceDarkPerHost", JSONObject(darkOverrides))
+        .put("backgroundOnlyPerHost", JSONObject(backgroundOnlyHosts))
     if (!privateTab) writeNativeElements(content)
     writeToolbar(appearance,content)
     return JSONObject().put("settingsSchemaVersion", 2).put("firstRunComplete", true)
@@ -100,6 +101,11 @@ internal fun UserSettings.prepareDesktopChanges(draft: JSONObject, permissions: 
         .put("lowMotion",a.getBoolean("lowMotion"))
     val enabled = content.getBoolean("enableForceDark")
     val overrides = content.getJSONObject("forceDarkPerHost")
+    val only = content.optJSONObject("backgroundOnlyPerHost") ?: JSONObject()
+    val backgrounds = JSONObject()
+    for (host in only.keys()) {
+        if (only.opt(host) == true && overrides.opt(host) == false) backgrounds.put(host,true)
+    }
     require(overrides.keys().asSequence().all { it.isNotBlank() && overrides.get(it) is Boolean })
     val normalized = AppearancePolicy.request("normalize",
         JSONObject().put("options", content.getJSONObject("forceDarkOptions"))).getJSONObject("options")
@@ -130,6 +136,7 @@ internal fun UserSettings.prepareDesktopChanges(draft: JSONObject, permissions: 
         showBand = band
         this.background = scene.toString()
         darkOptions = normalized.toString()
+        backgroundOnlyHosts = backgrounds.toString()
         darkOverrides = overrides.toString()
         darkEnabled = enabled
     }

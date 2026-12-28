@@ -607,10 +607,17 @@ impl<O: Observer> PaintRecorder<'_, O> {
         style_source: crate::layout::node_data::NodeSlotId,
         window_is_focused: bool,
     ) -> paint::text::SelectionStyleAnswer {
-        let background_color = self.default_selection_background(style_source, window_is_focused);
+        let accent = self.inputs.selection_accent;
+        let themed = window_is_focused && accent.alpha() != 0;
+        let background_color = if themed {
+            accent
+        } else {
+            self.default_selection_background(style_source, window_is_focused)
+        };
         paint::text::SelectionStyleAnswer {
             facts: crate::painting::host::FfiSelectionStyleFacts {
                 background_color,
+                text_color: themed.then_some(libgfx_rust::Color::from_rgb(22, 24, 29)).into(),
                 wash_color: background_color,
                 ..Default::default()
             },

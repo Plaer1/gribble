@@ -17,9 +17,31 @@ enum class BrowserUIDensity : u8 {
     Compact,
 };
 
-enum class BrowserUITheme : u8 {
-    Default,
-    OpenClank,
+// Keep the wire and persisted names together. Neutral is a compatibility fallback.
+#define ENUMERATE_COLOR_THEMES(X) \
+    X(Neutral, "neutral") \
+    X(Dark, "dark") \
+    X(Light, "light") \
+    X(Midnight, "midnight") \
+    X(Paper, "paper") \
+    X(Cyberpunk, "cyberpunk") \
+    X(Retrowave, "retrowave") \
+    X(Forest, "forest") \
+    X(Ocean, "ocean") \
+    X(Ume, "ume") \
+    X(Copper, "copper") \
+    X(Terminal, "terminal") \
+    X(Organs, "organs") \
+    X(Lavender, "lavender") \
+    X(Gpt, "gpt") \
+    X(Claude, "claude") \
+    X(Cute, "cute") \
+    X(OpenClank, "open-clank")
+
+enum class ColorTheme : u8 {
+#define __ENUMERATE_COLOR_THEME(name, string) name,
+    ENUMERATE_COLOR_THEMES(__ENUMERATE_COLOR_THEME)
+#undef __ENUMERATE_COLOR_THEME
 };
 
 // A validated browser presentation value. It is data only; renderer callers must still verify native page ownership
@@ -29,7 +51,7 @@ struct BrowserUIPresentation {
     Optional<u8> font_size;
     BrowserUIDensity density { BrowserUIDensity::Regular };
     bool compact_tab_titles { false };
-    BrowserUITheme theme { BrowserUITheme::Default };
+    ColorTheme theme { ColorTheme::Neutral };
     Optional<String> browser_background_json;
     u8 chrome_roundness { 50 };
     bool low_motion { false };

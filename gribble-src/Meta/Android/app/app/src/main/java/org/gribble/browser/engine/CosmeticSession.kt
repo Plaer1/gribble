@@ -23,6 +23,29 @@ internal class CosmeticSession(
     fun start() {
         val watch = SceneAssets.read(view.context,"cosmetic-watch.js")
         view.evaluateJavascript("(() => { $guard return ($watch)('$signal',${!ignore}); })()", ::render)
+        scope.launch {
+            val resources = withContext(Dispatchers.Default) {
+                GribbleFilter.ready()
+                GribbleFilter.pageResources(url.toByteArray())
+            } ?: return@launch
+            if (!current(this@CosmeticSession)) return@launch
+            val procedural = resources[1].decodeToString()
+            if (procedural.isNotEmpty() && procedural != "[]") {
+                val evaluator = SceneAssets.read(view.context,"procedural-filters.js")
+                view.evaluateJavascript("""
+                    (() => {
+                        $active
+                        globalThis.gribbleCosmetics.stopProcedural = ($evaluator)(${JSONObject.quote(procedural)});
+                    })()
+                """.trimIndent(),null)
+            }
+            val script = resources[0].decodeToString()
+            if (script.isNotEmpty()) {
+                // Reconfiguration and repeated page-finished callbacks must not stack hooks.
+                val key = JSONObject.quote("gribble-scriptlets-" + script.hashCode())
+                view.evaluateJavascript("(() => { $active if (window[$key]) return; window[$key] = true;\n$script\n})()",null)
+            }
+        }
     }
 
     fun receive(message: String): Boolean {

@@ -15,7 +15,7 @@ import org.gribble.browser.ui.pages.ranked
 internal fun colorChecks(context: Context) {
     for (dark in listOf(true,false)) {
         val catalog = BrowserColors(context,dark)
-        check(catalog.themes.size == 11)
+        check(catalog.themes.size == 17)
         val links = searchableSections(emptyList(),false)
         for (theme in catalog.themes) {
             check(links.ranked(theme.label).any { it.title == "Browser theme" })
@@ -29,7 +29,7 @@ internal fun colorChecks(context: Context) {
         }
         check(catalog.palette("open-clank").toolbar.toArgb() ==
             (if (dark) 0xff25272c else 0xfffff9e7).toInt())
-        check(catalog.palette("harbor").strip != catalog.palette("moss").strip)
+        if (dark) check(catalog.palette("midnight").strip != catalog.palette("forest").strip)
     }
 }
 
@@ -52,17 +52,17 @@ internal fun Instrumentation.colorPickerChecks(activity: MainActivity, ui: (() -
             model.open(ChromePage.Settings)
         }
         findVisible("Appearance",true)
-        findVisible("Lagoon",true)
+        findVisible("Paper",true)
         waitForIdleSync()
         val original = UserSettings(activity)
-        check(original.colorTheme == "lagoon" && original.reducedEmojis)
-        capture("lagoon")
+        check(original.colorTheme == "paper" && original.reducedEmojis)
+        capture("paper")
         findVisible("Theme",true)
         findVisible("Dark",true)
         waitForIdleSync()
-        findVisible("Blossom",true)
-        capture("blossom")
-        check(UserSettings(activity).appearance == "dark" && UserSettings(activity).colorTheme == "blossom")
+        findVisible("Midnight",true)
+        capture("midnight")
+        check(UserSettings(activity).appearance == "dark" && UserSettings(activity).colorTheme == "midnight")
         findVisible("Open Clank",true)
         waitForIdleSync()
         check(!UserSettings(activity).reducedEmojis)
@@ -78,7 +78,8 @@ internal fun Instrumentation.colorPickerChecks(activity: MainActivity, ui: (() -
         waitForIdleSync()
         val saved = UserSettings(activity)
         check(saved.reducedEmojis && saved.colorTheme == "open-clank")
-        check(saved.background == original.background && saved.darkOptions == original.darkOptions)
+        check(org.json.JSONObject(saved.background).getString("pattern") == "clanker-signal-weave")
+        check(saved.darkOptions == original.darkOptions)
     } finally {
         ui { activity.finish() }
         waitForIdleSync()

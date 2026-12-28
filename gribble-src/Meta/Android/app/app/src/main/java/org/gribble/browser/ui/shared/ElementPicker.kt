@@ -28,6 +28,8 @@ internal fun ElementPicker(model: BrowserModel, tab: GribbleEngineBox.Tab, mode:
     val host = elementHost(tab.url,tab.isPrivate) ?: return
     val zap = mode == ElementMode.Zap
     val block = mode == ElementMode.Block
+    val undoKey = remember(view, mode) { java.util.UUID.randomUUID().toString() }
+    var hidden by remember(view, mode) { mutableIntStateOf(0) }
     var path by remember { mutableStateOf(emptyList<ElementMatch>()) }
     var previewing by remember { mutableStateOf(true) }
     var level by remember { mutableIntStateOf(0) }
@@ -62,7 +64,9 @@ internal fun ElementPicker(model: BrowserModel, tab: GribbleEngineBox.Tab, mode:
     DisposableEffect(view,mode) {
         onDispose {
             request++
-            if (model.engine.webViewForTab(tab.id) === view) show(null)
+            if (model.engine.webViewForTab(tab.id) === view) {
+                if (zap) ElementStyles.finishZap(view,undoKey) else show(null)
+            }
             if (model.picking == mode) model.picking = null
         }
     }
@@ -80,7 +84,9 @@ internal fun ElementPicker(model: BrowserModel, tab: GribbleEngineBox.Tab, mode:
                     if (!current()) return@detectTapGestures dismiss()
                     if (zap) {
                         atTop = point.y > size.height / 2
-                        ElementStyles.zap(view,tab.url,point.x/size.width,point.y/size.height)
+                        ElementStyles.zap(view,tab.url,undoKey,point.x/size.width,point.y/size.height) { changed ->
+                            if (changed && current()) hidden++
+                        }
                         return@detectTapGestures
                     }
                     val ticket = ++request
@@ -99,9 +105,22 @@ internal fun ElementPicker(model: BrowserModel, tab: GribbleEngineBox.Tab, mode:
         Surface(Modifier.align(if (atTop) Alignment.TopCenter else Alignment.BottomCenter)
             .padding(8.dp).fillMaxWidth(),shape=RoundedCornerShape(16.dp),shadowElevation=6.dp) {
             Column(Modifier.padding(horizontal=14.dp,vertical=8.dp)) {
+                if (zap) {
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                        Text(mode.label,Modifier.weight(1f),style=MaterialTheme.typography.titleSmall)
+                        TextButton(enabled=hidden>0,onClick={
+                            if (!current()) return@TextButton dismiss()
+                            ElementStyles.undoZap(view,tab.url,undoKey)
+                            hidden--
+                        }) { Text(uiText("Undo")) }
+                        Button(onClick=::dismiss) { Text(uiText("Done")) }
+                    }
+                    Text(uiText("Tap elements to hide them. Drag to scroll."),style=MaterialTheme.typography.bodySmall)
+                    return@Column
+                }
                 Text(mode.label,style=MaterialTheme.typography.titleMedium)
                 Text(host,style=MaterialTheme.typography.labelMedium)
-                Text(if (zap) uiText("Tap elements to hide them. Drag to scroll.") else message,maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodySmall)
+                Text(message,maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodySmall)
                 if (choice != null) PreviewSwitch(previewing,if (block) uiText("Highlight matches") else uiText("Preview style")) { enabled ->
                     if (!current()) dismiss()
                     else {
@@ -119,8 +138,8 @@ internal fun ElementPicker(model: BrowserModel, tab: GribbleEngineBox.Tab, mode:
                         }
                         Spacer(Modifier.weight(1f))
                     }
-                    TextButton(onClick=::dismiss) { Text(if (zap) uiText("Stop") else uiText("Cancel")) }
-                    if (!zap) Button(enabled=choice!=null && previewing,onClick={
+                    TextButton(onClick=::dismiss) { Text(uiText("Cancel")) }
+                    Button(enabled=choice!=null && previewing,onClick={
                         val rule = choice ?: return@Button
                         if (!current()) return@Button dismiss()
                         try {

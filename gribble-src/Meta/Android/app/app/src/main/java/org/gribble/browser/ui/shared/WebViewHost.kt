@@ -5,6 +5,11 @@ import android.view.ViewGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import org.gribble.browser.model.ChromePage
+import org.gribble.browser.engine.ElementMode
+import org.gribble.browser.engine.elementHost
+import org.gribble.browser.data.exemptSites
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.ui.platform.LocalContext
 import android.webkit.WebView
@@ -48,7 +53,7 @@ fun WebViewHost(
     }
 
     val context = LocalContext.current
-    var origin by remember(tabId) { mutableStateOf<Offset?>(null) }
+    var webPress by remember(tabId) { mutableStateOf<WebPress?>(null) }
     var selection by remember(tabId) { mutableStateOf<SelectionActions?>(null) }
     var target by remember(tabId) { mutableStateOf("") }
     val tab = model.tabs.firstOrNull { it.id == tabId } ?: return
@@ -79,14 +84,14 @@ fun WebViewHost(
                     val image = hit.type == WebView.HitTestResult.IMAGE_TYPE ||
                         hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
                     val selected = holder.selection?.takeIf { press == PressTarget.SELECTION && it.active }
-                    if (!enabled || hit.type == WebView.HitTestResult.EDIT_TEXT_TYPE ||
+                    if (!enabled || press == PressTarget.SITE_MENU || hit.type == WebView.HitTestResult.EDIT_TEXT_TYPE ||
                         (!image && (press == PressTarget.FIELD || press == PressTarget.TEXT ||
                             (press == null && hit.type == WebView.HitTestResult.UNKNOWN_TYPE)))) {
                         false
                     } else {
                         selection = selected
                         target = hit.extra.orEmpty().takeIf { it.startsWith("https://") || it.startsWith("http://") }.orEmpty()
-                        origin = holder.down
+                        webPress = WebPress(holder.down).also { holder.menuPress = it }
                         true
                     }
                 }
@@ -98,7 +103,7 @@ fun WebViewHost(
         if (tabId == model.activeTabId) model.picking?.let { mode ->
             ElementPicker(model,tab,mode)
         }
-        origin?.let { point ->
+        webPress?.let { press ->
             val url = target.ifEmpty { tab.url }
             val actions = buildList {
                 if (target.isNotEmpty()) {
@@ -111,6 +116,11 @@ fun WebViewHost(
                     add(RadialAction(Icons.AutoMirrored.Filled.ArrowBack, "Back") { model.engine.back(tabId) })
                     add(RadialAction(Icons.Filled.Refresh, "Reload") { model.engine.reload(tabId) })
                 }
+                val clean = org.gribble.browser.data.withoutTracking(url)
+                if (clean != url) add(RadialAction(Icons.Filled.LinkOff, "Copy without tracking") {
+                    context.getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("URL", clean))
+                })
                 add(RadialAction(Icons.Filled.Bookmark, "Bookmark") {
                     model.library.addBookmark(if (url == tab.url) tab.title else url, url)
                     android.widget.Toast.makeText(context, uiText("Bookmarked"), android.widget.Toast.LENGTH_SHORT).show()
@@ -126,7 +136,40 @@ fun WebViewHost(
                     if (tabId != model.activeTabId) model.selectTab(tabId)
                     model.showDarkSettings()
                 })
-                if (tabId == model.activeTabId) add(RadialAction(Icons.Filled.Search, "Find") { model.beginFind() })
+                val active = tabId == model.activeTabId
+                if (active) add(RadialAction(Icons.Filled.Search, "Find") { model.beginFind() })
+                val host = elementHost(tab.url, tab.isPrivate)
+                val pick = active && !tab.isLoading && host != null && model.settings.javaScriptEnabled
+                if (pick) add(RadialAction(Icons.Filled.VisibilityOff, "Hide element") { model.picking = ElementMode.Zap })
+                add(RadialAction(Icons.Filled.Tab, "Tabs", listOf(
+                    RadialAction(Icons.Filled.GridView, "All tabs") { model.tabControls.capture(); model.showTabsSheet = true },
+                    RadialAction(Icons.Filled.ContentCopy, "Duplicate tab") { model.duplicateTab(tabId) },
+                    RadialAction(Icons.Filled.Layers, "New stack") { model.moveTabToNewStack(tabId) },
+                    RadialAction(Icons.Filled.Lock, "New private tab") { model.newPrivateTab() },
+                    RadialAction(Icons.Filled.History, "Reopen closed tab") { model.reopenClosedTab() }
+                )))
+                add(RadialAction(Icons.Filled.Tune, "Page tools", buildList {
+                    add(RadialAction(Icons.AutoMirrored.Filled.ArrowForward, "Forward") { model.engine.forward(tabId) })
+                    if (target.isEmpty()) add(RadialAction(Icons.Filled.ContentCopy, "Copy page URL") {
+                        context.getSystemService(android.content.ClipboardManager::class.java)
+                            .setPrimaryClip(android.content.ClipData.newPlainText("URL", tab.url))
+                    })
+                    if (active) {
+                        add(RadialAction(Icons.Filled.ZoomIn, "Zoom in") { model.zoomIn() })
+                        add(RadialAction(Icons.Filled.ZoomOut, "Zoom out") { model.zoomOut() })
+                        if (pick && host != null && model.contentBlocking && host !in model.settings.exemptSites() &&
+                            model.settings.cosmeticFilters && model.settings.useMyFilters)
+                            add(RadialAction(Icons.Filled.Block, "Block element") { model.picking = ElementMode.Block })
+                    }
+                    add(RadialAction(Icons.Filled.Security, "Filter settings") { model.showBlockingSettings() })
+                }))
+                add(RadialAction(Icons.Filled.Folder, "Library", listOf(
+                    RadialAction(Icons.Filled.Bookmarks, "Bookmarks") { model.open(ChromePage.Bookmarks) },
+                    RadialAction(Icons.Filled.History, "History") { model.open(ChromePage.History) },
+                    RadialAction(Icons.Filled.Download, "Downloads") { model.open(ChromePage.Downloads) },
+                    RadialAction(Icons.Filled.Code, "Scripts") { model.open(ChromePage.UserScripts) },
+                    RadialAction(Icons.Filled.Settings, "Settings") { model.showSettings() }
+                )))
             }
             val byName = actions.associateBy { it.label }
             val ordered = model.settings.visibleCommands(byName.keys.toList()).map(byName::getValue)
@@ -135,8 +178,8 @@ fun WebViewHost(
                 current?.mode?.hide(60_000)
                 onDispose { if (current?.active == true) current.mode.hide(0) }
             }
-            RadialMenu(point, ordered, model.settings, current) {
-                origin = null
+            RadialMenu(press, ordered, model.settings, current) {
+                webPress = null
                 selection = null
             }
         }
@@ -189,8 +232,29 @@ private class FrameHolder(context: android.content.Context) :
     }
 
     var suspendHidden = false
+    var menuPress: WebPress? = null
     var down = Offset.Zero
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        // Android keeps dispatching the opening finger to the WebView even
+        // after Compose has placed the menu over it. End the page gesture once.
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) menuPress = null
+        menuPress?.let { press ->
+            if (!press.intercepted) {
+                press.intercepted = true
+                cancelProbe()
+                val cancel = android.view.MotionEvent.obtain(event)
+                cancel.action = android.view.MotionEvent.ACTION_CANCEL
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
+            }
+            val point = Offset(event.x, event.y)
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_MOVE -> press.update(point)
+                android.view.MotionEvent.ACTION_UP -> press.finish(point)
+                else -> press.cancel()
+            }
+            return true
+        }
         when (event.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 cancelProbe()

@@ -92,6 +92,7 @@ pub(crate) struct RecordingInputs {
     pub inactive_selection_background_from_palette: Color,
     pub inactive_selection_background_light: Color,
     pub inactive_selection_background_dark: Color,
+    pub selection_accent: Color,
     pub palette_is_dark: bool,
     // Whether the document's supported color schemes name `light` or `dark`.
     pub document_supports_light_or_dark: bool,

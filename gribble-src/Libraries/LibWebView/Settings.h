@@ -57,26 +57,6 @@ enum class ThemePreference : u8 {
     Dark,
 };
 
-// The colors of the browser's own tabs, toolbars and menus. Each theme is made from one or two base colors.
-#define ENUMERATE_COLOR_THEMES(X) \
-    X(Neutral, "neutral")         \
-    X(Harbor, "harbor")           \
-    X(Glacier, "glacier")         \
-    X(Lagoon, "lagoon")           \
-    X(Moss, "moss")               \
-    X(Saffron, "saffron")         \
-    X(Copper, "copper")           \
-    X(Cherry, "cherry")           \
-    X(Blossom, "blossom")         \
-    X(Lavender, "lavender")       \
-    X(OpenClank, "open-clank")
-
-enum class ColorTheme : u8 {
-#define __ENUMERATE_COLOR_THEME(name, string) name,
-    ENUMERATE_COLOR_THEMES(__ENUMERATE_COLOR_THEME)
-#undef __ENUMERATE_COLOR_THEME
-};
-
 struct NewTabBackground {
     String base_color;
     bool enabled { false };
@@ -123,6 +103,11 @@ struct Appearance {
     Optional<u8> browser_font_size;
     u8 chrome_roundness { 50 };
     bool specify_edge_hardness { false };
+    bool vsync { true };
+    u32 fps_cap { 0 };
+    // Detached views use a free-running clock at the timer's millisecond resolution.
+    static constexpr u32 timer_fps = 1000;
+    double timer_rate() const { return fps_cap ? fps_cap : timer_fps; }
     bool video_frame_generation { false };
     UpscalingAlgorithm video_upscaling { UpscalingAlgorithm::Off };
     UpscalingAlgorithm canvas_upscaling { UpscalingAlgorithm::Off };
@@ -162,6 +147,7 @@ struct ContentSettings {
 
     bool enable_force_dark { false };
     HashMap<String, bool> force_dark_per_host;
+    HashTable<String> background_only_per_host;
     JsonObject force_dark_options;
 
     // Per-host CSS selectors styled by the moon-menu Background/Invert element pickers.
@@ -708,7 +694,9 @@ public:
     // Private windows start from the profile's choices, and keep their own in memory only, for as long as the private
     // session lasts.
     bool force_dark_for_host(StringView host, IsPrivate) const;
-    void set_force_dark_for_host(String const& host, bool enabled, IsPrivate);
+    void set_force_dark_for_host(String const& host, bool enabled, IsPrivate, bool background_only = false);
+    bool background_only_for_host(StringView host, IsPrivate) const;
+    HashTable<String> background_only_hosts(IsPrivate) const;
     HashMap<String, bool> force_dark_per_host(IsPrivate) const;
     bool has_private_force_dark_for_host(StringView host) const { return m_private_force_dark_per_host.contains(host); }
     void reset_private_force_dark_for_host(StringView host);
@@ -874,6 +862,7 @@ private:
     bool m_dns_override_by_command_line { false };
 
     HashMap<String, bool> m_private_force_dark_per_host;
+    HashTable<String> m_private_background_only_per_host;
     HashMap<String, double> m_private_zoom_per_host;
 
     Vector<SettingsObserver&> m_observers;

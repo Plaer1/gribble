@@ -46,9 +46,11 @@ Parser::Parser(ParsingParams context)
 {
 }
 
-RustRuleList Parser::parse_as_stylesheet_contents(Utf16View source)
+RustRuleList Parser::parse_as_stylesheet_contents(Utf16View source, bool* parsed_cleanly)
 {
     auto parse = parse_stylesheet(source);
+    if (parsed_cleanly)
+        *parsed_cleanly = ValueParserFFI::rust_css_syntax_parse_is_clean(parse.handle());
     return parse.native_rules();
 }
 

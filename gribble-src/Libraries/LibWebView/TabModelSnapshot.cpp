@@ -410,6 +410,8 @@ static ErrorOr<size_t> encoded_json_size(TabModelSnapshot const& snapshot)
         TRY(counter.field_string("url"sv, record.url.serialize().bytes_as_string_view(), first_field));
         TRY(counter.field_boolean("pinned"sv, record.pinned, first_field));
         TRY(counter.field_boolean("keepAwake"sv, record.keep_awake, first_field));
+        if (record.muted)
+            TRY(counter.field_boolean("muted"sv, record.muted, first_field));
         TRY(counter.field_string("lifecycle"sv, lifecycle_name(record.lifecycle), first_field));
         TRY(counter.field_unsigned_decimal("generation"sv, record.generation, first_field));
         TRY(counter.field_signed_decimal("lastActive"sv, record.last_active.milliseconds_since_epoch(), first_field));
@@ -746,7 +748,7 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::from_snapshot(TabModelSnap
         auto identity = identity_by_id.find(row.record.id);
         if (identity == identity_by_id.end())
             return invalid_snapshot();
-        result.tabs.append({ .identity = identity->value, .parent_stack = row.record.parent_stack, .keep_awake = row.record.keep_awake, .display_title_override = row.record.display_title_override });
+        result.tabs.append({ .identity = identity->value, .parent_stack = row.record.parent_stack, .keep_awake = row.record.keep_awake, .muted = row.record.muted, .display_title_override = row.record.display_title_override });
     }
     result.stacks.ensure_capacity(snapshot.stacks.size());
     for (auto const& row : snapshot.stacks) {
@@ -791,6 +793,8 @@ ErrorOr<String> TabModelStackSnapshot::encode() const
         if (tab.parent_stack.has_value())
             TRY(append_json_signed_decimal_field(builder, "parent"sv, tab.parent_stack->value, first_field));
         TRY(append_json_boolean_field(builder, "keepAwake"sv, tab.keep_awake, first_field));
+        if (tab.muted)
+            TRY(append_json_boolean_field(builder, "muted"sv, tab.muted, first_field));
         if (tab.display_title_override.has_value())
             TRY(append_json_string_field(builder, "displayTitle"sv, tab.display_title_override->bytes_as_string_view(), first_field));
         TRY(builder.try_append('}'));
@@ -913,6 +917,7 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
             return invalid_snapshot();
         tab.identity.incarnation = incarnation.value();
         tab.keep_awake = keep_awake.value();
+        tab.muted = object.get_bool("muted"sv).value_or(false);
         if (auto display_title = object.get_string("displayTitle"sv); display_title.has_value())
             tab.display_title_override = display_title.value();
         if (auto parent = TRY(parse_optional_decimal(object, "parent"sv, true)); parent.has_value())
@@ -1077,6 +1082,7 @@ ErrorOr<TabModelSnapshot> TabModelStackSnapshot::apply_to(TabModelSnapshot nativ
             return invalid_snapshot();
         tab.record.parent_stack = metadata->value->parent_stack;
         tab.record.keep_awake = metadata->value->keep_awake;
+        tab.record.muted = metadata->value->muted;
         tab.record.display_title_override = metadata->value->display_title_override;
     }
 
@@ -1207,6 +1213,8 @@ ErrorOr<String> TabModelSnapshot::encode() const
         TRY(append_json_string_field(builder, "url"sv, record.url.serialize().bytes_as_string_view(), first_field));
         TRY(append_json_boolean_field(builder, "pinned"sv, record.pinned, first_field));
         TRY(append_json_boolean_field(builder, "keepAwake"sv, record.keep_awake, first_field));
+        if (record.muted)
+            TRY(append_json_boolean_field(builder, "muted"sv, record.muted, first_field));
         TRY(append_json_string_field(builder, "lifecycle"sv, lifecycle_name(record.lifecycle), first_field));
         TRY(append_json_unsigned_decimal_field(builder, "generation"sv, record.generation, first_field));
         TRY(append_json_signed_decimal_field(builder, "lastActive"sv, record.last_active.milliseconds_since_epoch(), first_field));
@@ -1322,6 +1330,7 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
         record.url = url.release_value();
         record.pinned = pinned.value();
         record.keep_awake = keep_awake.value();
+        record.muted = object.get_bool("muted"sv).value_or(false);
         record.lifecycle = parsed_lifecycle.value();
         record.generation = generation;
         record.last_active = UnixDateTime::from_milliseconds_since_epoch(last_active);

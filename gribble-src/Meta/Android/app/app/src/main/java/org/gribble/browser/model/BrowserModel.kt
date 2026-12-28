@@ -116,7 +116,12 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     var showTabsSheet by mutableStateOf(false)
     var showMenu by mutableStateOf(false)
     var openPage by mutableStateOf(ChromePage.None)
-    var pendingDownload by mutableStateOf<Pair<String, String>?>(null)
+    private var httpsDownload by mutableStateOf<Pair<String, String>?>(null)
+    val pendingDownload get() = engine.blobs.pending?.let { it.origin to it.name } ?: httpsDownload
+    fun dismissDownload() {
+        engine.blobs.cancel()
+        httpsDownload = null
+    }
     var lastErrorMessage by mutableStateOf<String?>(null)
 
     val activeTab: GribbleEngineBox.Tab?
@@ -144,7 +149,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
 
     init {
         engine.bindSettings(settings)
-        engine.handleDownloads { url, name -> if (pendingDownload == null) pendingDownload = url to name }
+        engine.handleDownloads { url, name -> if (pendingDownload == null) httpsDownload = url to name }
         engine.onDocumentTitleUpdate = { id ->
             if (settings.detectTabTitles && id != activeTabId && id !in tiledIds)
                 unread[id] = true
@@ -216,7 +221,6 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun start() {
-        filterLists.checkOnLaunch()
         if (tabs.isNotEmpty()) return
         when (settings.startup) {
             "restore" -> restoreSession()
@@ -247,6 +251,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
             val stack = stacks.firstOrNull { it.id == tab.stackId }
             rows[tab.id] = snapshot.length()+1
             snapshot.put(org.json.JSONObject().put("url",tab.url).put("gribble",tab.native).put("active",tab.id == activeTabId)
+                .put("muted",engine.audio.muted(tab.id))
                 .put("displayTitle",tabControls.alias(tab.id)).put("pinned",tab.id in tabControls.pins).put("lastUsed",tabControls.timestamp(tab.id))
                 .put("stack",tab.stackId).put("name",stack?.name).put("color",stack?.colorIndex)
                 .put("collapsed",stack?.collapsed))
@@ -278,7 +283,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
             val gribble = row.optBoolean("gribble")
             if (gribble && (!settings.restoreGribble || !org.gribble.browser.BuildConfig.HAS_RENDERER)) continue
             val url = row.optString("url")
-            if (!url.startsWith("https://") || !createPage(url,false,gribble,settings.lazyRestore)) continue
+            if (!url.startsWith("https://") || !engine.restoreTab(url,gribble,settings.lazyRestore,row.optBoolean("muted"))) continue
             restoredIds[i+1] = tabs.last().id
             if (gribble) engine.nativeTabs[tabs.last().id]?.restoreHistory(row.optJSONArray("navigation"))
             val group = row.optInt("stack")
@@ -365,7 +370,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         for (tab in tabs) {
             val id = tab.id
             fun protected() = id == activeTabId || id in tiledIds || id in tabControls.pins ||
-                id == tabControls.editingAddress
+                (minutes > 0 && engine.audio.hasPlayback(id)) || id == tabControls.editingAddress
             if (protected() || tab.isLoading || tab.sleeping) {
                 idleSince.remove(id)
                 continue
@@ -512,27 +517,16 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
 
     // ---- DevTools ----
 
-    var consoleLogs by mutableStateOf<List<String>>(emptyList())
-        private set
+    // Keep logs, drafts and history in the current page composition, including for private tabs.
+    fun devToolsEval(tabId: Int, script: String, onResult: (String) -> Unit): Boolean =
+        activeTabId == tabId && engine.devToolsEval(tabId, script) {
+            if (activeTabId == tabId && openPage == ChromePage.DevTools) onResult(it)
+        }
 
-    fun refreshConsole() {
-        consoleLogs = engine.consoleSnapshot().map { it.message }
-    }
-
-    fun clearConsole() {
-        engine.clearConsole()
-        consoleLogs = emptyList()
-    }
-
-    fun devToolsEval(script: String, onResult: (String) -> Unit) {
-        if (activeTabId != -1) engine.devToolsEval(activeTabId, script, onResult)
-        else onResult("no tab")
-    }
-
-    fun domSnapshot(onResult: (String) -> Unit) {
-        if (activeTabId != -1) engine.domSnapshot(activeTabId, onResult)
-        else onResult("")
-    }
+    fun domSnapshot(tabId: Int, onResult: (String) -> Unit): Boolean =
+        activeTabId == tabId && engine.domSnapshot(tabId) {
+            if (activeTabId == tabId && openPage == ChromePage.DevTools) onResult(it)
+        }
 
     /** Desktop user-script library. */
     val userScripts: List<String>

@@ -85,7 +85,7 @@ public:
     RustDeclarationBlock parse_as_property_declaration_block(Utf16View, bool* parsed_cleanly = nullptr);
     Vector<DevToolsStyleDeclaration> parse_as_devtools_property_declaration_block(Utf16View);
     Optional<RustRule> parse_as_css_rule(Utf16View);
-    RustRuleList parse_as_stylesheet_contents(Utf16View);
+    RustRuleList parse_as_stylesheet_contents(Utf16View, bool* parsed_cleanly = nullptr);
 
     enum class SelectorParsingMode {
         Standard,

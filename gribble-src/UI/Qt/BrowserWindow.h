@@ -30,6 +30,7 @@
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/BookmarkStackPlan.h>
+#include <UI/Qt/BrowserImport.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/TabBar.h>
 #include <UI/Qt/WindowCloseCoordinator.h>
@@ -437,6 +438,7 @@ private:
     friend class TabBar;
     friend class BrowserWindowTabTestHarness;
     friend class BrowserCommandDispatcher;
+    friend QString apply_browser_import(BrowserWindow&, QJsonObject const&, QString const&);
 
     bool close_tab(int index, SessionStore::KeepForReopening, TabCloseKind);
     void request_close_stack(WebView::StackId);

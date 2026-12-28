@@ -8,7 +8,7 @@ import android.view.Menu
 import android.webkit.WebView
 import androidx.compose.ui.geometry.Offset
 
-internal enum class PressTarget { PAGE, TEXT, SELECTION, FIELD }
+internal enum class PressTarget { PAGE, TEXT, SELECTION, FIELD, SITE_MENU }
 
 // WebView reports UNKNOWN_TYPE for both words and margins. Test actual glyph
 // rectangles, since caretRangeFromPoint also returns the nearest word in a gap.
@@ -21,8 +21,12 @@ internal fun WebView.probePress(point: Offset, result: (PressTarget) -> Unit) {
       const x = ${point.x} * scale + (viewport?.offsetLeft || 0);
       const y = ${point.y} * scale + (viewport?.offsetTop || 0);
       const el = document.elementFromPoint(x, y);
-      if (!el || el.closest('img,video,canvas,picture')) return 'PAGE';
+      if (!el) return 'PAGE';
       if (el.isContentEditable || el.closest('textarea,input,iframe')) return 'FIELD';
+      if (document.documentElement.hasAttribute('data-openclank-custom-context-menu') &&
+          el.closest('[data-copal-context-object]') && !el.closest('[data-openclank-native-context-menu]'))
+          return 'SITE_MENU';
+      if (el.closest('img,video,canvas,picture')) return 'PAGE';
       const contains = range => {
         for (const r of range.getClientRects())
           if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return true;

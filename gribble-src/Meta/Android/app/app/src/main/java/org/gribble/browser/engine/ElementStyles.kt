@@ -134,15 +134,34 @@ internal object ElementStyles {
         apply(view,url,listOfNotNull(choice),true,outlineOnly = true)
     }
 
-    fun zap(view: WebView, url: String, x: Float, y: Float) {
+    // Keep nodes in place so undo restores form values, handlers and original display priority.
+    fun zap(view: WebView, url: String, key: String, x: Float, y: Float, changed: (Boolean) -> Unit) {
+        view.evaluateJavascript("""
+            (() => {
+                if (location.href !== ${JSONObject.quote(url)}) return false;
+                const v = window.visualViewport;
+                const el = document.elementFromPoint(v.offsetLeft + $x*v.width, v.offsetTop + $y*v.height);
+                if (!el?.style || el === document.documentElement || el === document.body) return false;
+                const stack = document[${JSONObject.quote(key)}] ??= [];
+                stack.push([el, el.style.display, el.style.getPropertyPriority("display")]);
+                el.style.setProperty("display", "none", "important");
+                return true;
+            })()
+        """.trimIndent()) { changed(it == "true") }
+    }
+
+    fun undoZap(view: WebView, url: String, key: String) {
         view.evaluateJavascript("""
             (() => {
                 if (location.href !== ${JSONObject.quote(url)}) return;
-                const v = window.visualViewport;
-                const el = document.elementFromPoint(v.offsetLeft + $x*v.width, v.offsetTop + $y*v.height);
-                if (el && el !== document.documentElement && el !== document.body) el.remove();
+                const previous = document[${JSONObject.quote(key)}]?.pop();
+                if (previous) previous[0].style.setProperty("display", previous[1], previous[2]);
             })()
         """.trimIndent(),null)
+    }
+
+    fun finishZap(view: WebView, key: String) {
+        view.evaluateJavascript("delete document[${JSONObject.quote(key)}]", null)
     }
 
     fun hit(view: WebView, url: String, x: Float, y: Float, mode: ElementMode, done: (List<ElementMatch>) -> Unit) {

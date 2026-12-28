@@ -368,7 +368,11 @@ fun TabStackActionsMenu(
             onClick={onDismiss(); model.tabControls.pin(tab.id,!pinned)})
         val audio = model.engine.audio
         if (tab.native || audio.supported) DropdownMenuItem(text={ Text(if (audio.muted(tab.id)) uiText("Unmute tab") else uiText("Mute tab")) },
-            onClick={ onDismiss(); audio.toggle(tab.id) })
+            onClick={
+                onDismiss()
+                audio.setMuted(tab.id, !audio.muted(tab.id))
+                model.saveSession()
+            })
         DropdownMenuItem(text={ Text(uiText("Duplicate tab")) },enabled=!tab.native || tab.url.startsWith("https://"),onClick={onDismiss();model.duplicateTab(tab.id)})
         if (model.settings.multiSelect) DropdownMenuItem(text={ Text(uiText("Select tabs")) },
             onClick={onDismiss();model.tabControls.toggle(tab.id)})

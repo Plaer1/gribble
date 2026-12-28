@@ -11,15 +11,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 
 @Composable
-fun DownloadPrompt(url: String, name: String, dismiss: () -> Unit) {
+internal fun DownloadPrompt(url: String, name: String, blob: org.gribble.browser.engine.BlobDownloads.Transfer?, dismiss: () -> Unit) {
     val context = LocalContext.current
+    val progress = blob?.progress
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(uiText("Save to Downloads?")) },
-        text = { Text(uiText("%1\nFrom %2\nAndroid will keep this file and its download record.", name, Uri.parse(url).host)) },
+        text = {
+            androidx.compose.foundation.layout.Column {
+                Text(uiText("%1\nFrom %2\nAndroid will keep this file and its download record.", name, blob?.origin ?: Uri.parse(url).host))
+                if (blob != null && blob.size >= 0) Text(android.text.format.Formatter.formatFileSize(context,blob.size))
+                if (progress != null) {
+                    if (blob.size < 0) androidx.compose.material3.LinearProgressIndicator()
+                    else androidx.compose.material3.LinearProgressIndicator(progress = { progress })
+                }
+            }
+        },
         dismissButton = { TextButton(onClick = dismiss) { Text(uiText("Cancel")) } },
         confirmButton = {
-            TextButton(onClick = {
+            if (progress == null) TextButton(onClick = {
+                if (blob != null) return@TextButton blob.start()
                 dismiss()
                 runCatching {
                     val request = DownloadManager.Request(Uri.parse(url))

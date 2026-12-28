@@ -234,6 +234,7 @@ public:
     bool site_skin_active() const { return m_state.site_skin_active; }
     bool uses_window_backdrop() const { return m_state.uses_window_backdrop; }
     bool is_playing_audio() const { return m_state.plays_audio_indicator_active; }
+    void restore_page_mute();
     void toggle_page_mute_state() { HubConnection::the().async_view_toggle_page_mute_state(view_id()); }
     void set_audio_policy_suppressed(bool suppressed)
     {
@@ -398,6 +399,7 @@ private:
     };
     void release_navigation_once_opened();
     Optional<Variant<DeferredLoad, Web::HTML::PreparedNavigationDescriptor>> m_navigation_once_opened;
+    bool m_restore_mute_on_open { false };
     bool m_pinned { false };
     Optional<u64> m_discarded_tab_state_id_once_opened;
     Optional<WebView::SessionHistorySnapshot> m_session_history_snapshot_once_opened;

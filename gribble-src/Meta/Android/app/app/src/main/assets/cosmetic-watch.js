@@ -43,6 +43,7 @@
         signal,
         keys: () => [[...classes].join('\n'), [...ids].join('\n')],
         stop() {
+            this.stopProcedural?.();
             observer?.disconnect();
             clearTimeout(timer);
             delete globalThis.gribbleCosmetics;

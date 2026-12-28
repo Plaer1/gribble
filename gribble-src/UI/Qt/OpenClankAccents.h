@@ -6,12 +6,10 @@
 
 #pragma once
 
-#include <AK/Array.h>
 #include <AK/String.h>
+#include <LibWebCommon/Appearance/OpenClankAccents.h>
 
 namespace Ladybird {
-
-inline constexpr Array<u32, 5> open_clank_accents { 0xf6be48, 0x62c7e8, 0xa8de53, 0xff776e, 0xed6ab0 };
 
 inline String open_clank_stack_color(i64 stack_id)
 {

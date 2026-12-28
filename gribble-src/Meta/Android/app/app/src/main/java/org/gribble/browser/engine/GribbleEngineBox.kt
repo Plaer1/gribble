@@ -57,6 +57,8 @@ class GribbleEngineBox : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val backend = AndroidWebEngine()
     internal val audio get() = backend.audio
+    internal val uploads get() = backend.uploads
+    internal val blobs get() = backend.blobs
     internal val access get() = backend.access
     val isolatedSessions get() = backend.sessions.isolated
     fun clearSiteStorage() = backend.sessions.clearAll()
@@ -174,6 +176,9 @@ class GribbleEngineBox : AutoCloseable {
     internal val regularNativeTabs get() = nativeTabs.values.filterNot { it.isPrivate }
     internal fun createNativeTab(target: String? = null, isPrivate: Boolean = false) =
         backend.newTab(target,isPrivate,gribble = true)
+    internal fun restoreTab(url: String, gribble: Boolean, lazy: Boolean, muted: Boolean) =
+        backend.newTab(url, deferred = lazy && !gribble, gribble = gribble, muted = muted)
+
     fun wake(id: Int) = backend.wake(id)
     fun checkBeforeDiscard(id: Int, stillIdle: () -> Boolean) = backend.checkBeforeDiscard(id,stillIdle)
     fun discard(id: Int) = backend.discard(id)
@@ -234,9 +239,9 @@ class GribbleEngineBox : AutoCloseable {
     fun pasteAndMatchStyle(tabId: Int, html: String, plain: String): Boolean =
         backend.pasteAndMatchStyle(tabId, html, plain)
 
-    fun consoleSnapshot(): List<AndroidWebEngine.ConsoleEntry> = backend.consoleSnapshot()
+    fun consoleSnapshot(tabId: Int? = null): List<AndroidWebEngine.ConsoleEntry> = backend.consoleSnapshot(tabId)
 
-    fun clearConsole() = backend.clearConsole()
+    fun clearConsole(tabId: Int) = backend.clearConsole(tabId)
 
     fun devToolsEval(tabId: Int, script: String, callback: (String) -> Unit): Boolean =
         backend.devToolsEval(tabId, script, callback)

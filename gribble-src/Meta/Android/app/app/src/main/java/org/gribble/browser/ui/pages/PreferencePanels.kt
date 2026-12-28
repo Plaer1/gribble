@@ -34,6 +34,22 @@ internal fun PreferencePanels(page: String, model: BrowserModel) {
                 Toggle(uiText("Show loading progress"),prefs.showProgress) { prefs.showProgress = it }
                 Toggle(uiText("Show phone home button"),prefs.showHome) { prefs.showHome = it }
             }
+            Section("Display and video") {
+                val display = androidx.compose.ui.platform.LocalView.current.display
+                val rates = display?.supportedModes.orEmpty().filter {
+                    it.physicalWidth == display?.mode?.physicalWidth && it.physicalHeight == display.mode.physicalHeight
+                }.map { kotlin.math.round(it.refreshRate).toInt() }.filter { it in 1..240 }.distinct().sorted()
+                val choices = linkedMapOf("0" to uiText("Automatic"))
+                for (hz in rates) choices[hz.toString()] = "$hz Hz"
+                Choice(uiText("Preferred refresh rate"), prefs.displayRate.takeIf { it in choices } ?: "0", choices) {
+                    prefs.displayRate = it
+                }
+                Note(uiText("Android controls VSync and may override this request to save power."))
+                Toggle(uiText("Sharpen upscaled video"), prefs.videoSharpen) { prefs.videoSharpen = it }
+                Toggle(uiText("Blend intermediate frames"), prefs.videoBlend,
+                    uiText("Adds a blended frame between low-rate frames. Fast motion may ghost.")) { prefs.videoBlend = it }
+                Note(uiText("Start a video, then choose Video tools in the browser menu. Requires WebGL 2 and a readable video up to 1080p."))
+            }
             Section("Page scrollbars") {
                 Toggle(uiText("Always show scrollbars"),prefs.pinScrollbars,uiText("Keep scrollbars visible on scrollable pages in both engines.")) {
                     prefs.pinScrollbars = it
@@ -194,7 +210,7 @@ internal fun PreferencePanels(page: String, model: BrowserModel) {
                     }
                 }
                 TextButton(onClick = {
-                    prefs.radius="264";prefs.radialReverse=false;prefs.radialLabels=true
+                    prefs.radius="264";prefs.radialReverse=false;prefs.radialLabels=false
                     prefs.commandOrder="";prefs.hiddenCommands=""
                 }) { Text(uiText("Restore radial defaults")) }
             }
@@ -232,7 +248,7 @@ internal fun PreferencePanels(page: String, model: BrowserModel) {
                     Toggle(uiText("Dark Reader compatibility updates"),prefs.allowDataChecks,uiText("Check GitHub at the interval set in Dark Reader.")) {
                         prefs.allowDataChecks=it
                     }
-                    Toggle(uiText("Filter list updates"),prefs.autoFilters,uiText("Check enabled subscriptions at launch, at most once a day.")) {
+                    Toggle(uiText("Filter list updates"),prefs.autoFilters,uiText("Check each enabled list daily while browsing.")) {
                         prefs.autoFilters=it
                     }
                 } else Note(uiText("Automatic checks are paused. Your selections are saved."))

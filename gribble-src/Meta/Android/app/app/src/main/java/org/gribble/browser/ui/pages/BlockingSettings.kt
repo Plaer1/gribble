@@ -36,7 +36,7 @@ internal fun BlockingSettings(model: BrowserModel, action: String?, consume: () 
         LaunchedEffect(pages) { pages.forEach { it.readBlockingCount() } }
         val counts = pages.mapNotNull { it.blocked }
         if (counts.isNotEmpty()) Note(uiText("%1 blocked in open Gribble tabs", counts.sum()))
-        Toggle(uiText("Starter filters"),prefs.starterFilters,uiText("15 bundled network rules")) { prefs.starterFilters=it; update() }
+        Toggle(uiText("Starter filters"),prefs.starterFilters,uiText("Bundled ad and tracker rules, including hidden ad slots")) { prefs.starterFilters=it; update() }
         Toggle(uiText("Block remote fonts"),prefs.blockFonts) { prefs.blockFonts=it; update() }
         Toggle(uiText("Block website scripts"),prefs.blockScripts,uiText("Blocks external script requests. Inline scripts can still run.")) { prefs.blockScripts=it; update() }
         if (BuildConfig.HAS_RENDERER) {
@@ -74,10 +74,10 @@ internal fun BlockingSettings(model: BrowserModel, action: String?, consume: () 
         Button(enabled=!manager.busy,onClick={catalog=true}) { Text(uiText("Browse filter lists")) }
         TextButton(enabled=!manager.busy,onClick={file.launch(arrayOf("text/*","application/octet-stream"))}) { Text(uiText("Import local list…")) }
         Note(uiText("Plain text only. Up to 8 MB per file and 24 MB in total. Scriptlets are not executed."))
-        Toggle(uiText("Update lists on launch"),prefs.autoFilters,if (prefs.automaticConnections) uiText("Check enabled subscriptions at most once a day.")
+        Toggle(uiText("Automatic filter updates"),prefs.autoFilters,if (prefs.automaticConnections) uiText("Check each enabled list daily while browsing.")
             else uiText("Paused in Privacy and security. Manual updates are available.")) { prefs.autoFilters=it }
-        if (rows.any { it.source.urls.isNotEmpty() && it.enabled })
-            TextButton(enabled=!manager.busy,onClick={manager.refresh()}) { Text(uiText("Update enabled lists")) }
+        if (prefs.needsDefaultFilters || rows.any { it.source.urls.isNotEmpty() && it.enabled })
+            TextButton(enabled=!manager.busy,onClick={manager.refresh()}) { Text(if (prefs.needsDefaultFilters) uiText("Download recommended lists") else uiText("Update enabled lists")) }
         for (entry in rows) key(entry.id) {
             HorizontalDivider()
             Toggle(entry.source.title,entry.enabled,

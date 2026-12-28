@@ -17,6 +17,7 @@
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/CopyWithoutTracking.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 
@@ -284,6 +285,15 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
                 return;
             Application::the().set_clipboard_text(MUST(String::from_byte_string(WebView::url_text_to_copy(bookmark->bookmark().url))));
         });
+        if (auto item = m_store.find_item_by_id(id); item.has_value() && item->is_bookmark() && item->bookmark().url.scheme().is_one_of("http"sv, "https"sv)) {
+            add_menu_action(*menu, "Copy without tracking"sv, [this, id] {
+                auto bookmark = m_store.find_item_by_id(id);
+                if (!bookmark.has_value() || !bookmark->is_bookmark())
+                    return;
+                auto address = qstring_from_ak_string(bookmark->bookmark().url.serialize());
+                Application::the().set_clipboard_text(ak_string_from_qstring(url_without_tracking(address)));
+            });
+        }
         add_menu_action(*menu, "Delete"sv, [this, id]() { m_store.remove_item(id); });
         menu->addSeparator();
         add_menu_action(*menu, "New Folder…"sv, move(add_folder));

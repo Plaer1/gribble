@@ -783,7 +783,7 @@ private:
                 if (auto temporary = style.get_object("temporary"sv); temporary.has_value()) {
                     auto choices = Settings::parse_content_settings(JsonValue { *temporary });
                     for (auto const& [host, enabled] : choices.force_dark_per_host)
-                        settings.set_force_dark_for_host(host, enabled, IsPrivate::Yes);
+                        settings.set_force_dark_for_host(host, enabled, IsPrivate::Yes, choices.background_only_per_host.contains(host));
                     for (auto const& [host, zoom] : choices.zoom_per_host)
                         settings.set_zoom_for_host(host, zoom, IsPrivate::Yes);
                 }

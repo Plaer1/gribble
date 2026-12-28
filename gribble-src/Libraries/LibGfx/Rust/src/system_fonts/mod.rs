@@ -29,6 +29,7 @@ mod host;
 pub(crate) mod ipc_types;
 mod matcher;
 #[cfg(all(target_os = "android", not(test)))]
+/// cbindgen:ignore
 mod matcher_android;
 #[cfg(all(feature = "core-text", not(test)))]
 mod matcher_core_text;

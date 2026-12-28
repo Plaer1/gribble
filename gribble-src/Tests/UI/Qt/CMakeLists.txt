@@ -32,6 +32,7 @@ set(TEST_SOURCES
     TestBookmarkStackImport.cpp
     TestBookmarkStoreBulk.cpp
     TestBookmarkStackPlan.cpp
+    TestCopyWithoutTracking.cpp
     TestChromeIcons.cpp
     TestClipboardItem.cpp
     TestDisplaySourcePicker.cpp

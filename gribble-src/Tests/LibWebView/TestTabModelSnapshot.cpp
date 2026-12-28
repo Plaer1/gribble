@@ -414,6 +414,7 @@ TEST_CASE(single_space_and_local_pins_round_trip_across_stack_snapshots)
     MUST(model.insert_tab({ .id = 21, .window_id = window, .parent_stack = outer, .title = "First"_string, .url = parse_url("https://example.test/first"sv) }));
     MUST(model.insert_tab({ .id = 22, .window_id = window, .parent_stack = outer, .title = "Second"_string, .url = parse_url("https://example.test/second"sv) }));
     MUST(model.insert_tab({ .id = 23, .window_id = window, .parent_stack = inner, .url = parse_url("https://example.test/child"sv) }));
+    MUST(model.set_muted(21, true));
     MUST(model.set_display_title_override(21, " "_string));
     MUST(model.set_item_pinned(second, true));
     MUST(model.set_item_pinned(inner_item, true));
@@ -433,6 +434,7 @@ TEST_CASE(single_space_and_local_pins_round_trip_across_stack_snapshots)
     EXPECT(restored.is_pinned(inner_item));
     EXPECT(!restored.is_pinned(second));
     EXPECT_EQ(restored.stack(inner)->name, " "_string);
+    EXPECT(restored.tab(21)->muted);
     EXPECT_EQ(restored.tab(21)->display_title_override, Optional<String> { " "_string });
     EXPECT_EQ(restored.children(window, outer), model.children(window, outer));
 
@@ -446,5 +448,6 @@ TEST_CASE(single_space_and_local_pins_round_trip_across_stack_snapshots)
     auto recovered = MUST(combined.restore());
     EXPECT(recovered.is_pinned(inner_item));
     EXPECT_EQ(recovered.children(window, outer), model.children(window, outer));
+    EXPECT(recovered.tab(21)->muted);
     EXPECT_EQ(recovered.tab(21)->display_title_override, Optional<String> { " "_string });
 }

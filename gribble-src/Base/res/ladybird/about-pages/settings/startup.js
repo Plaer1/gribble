@@ -77,6 +77,12 @@ specificNewTabPageURL.addEventListener("change", () => {
     saveStartupSettings();
 });
 
+document.querySelector("#browser-import").addEventListener("click", event => {
+    if (event.isTrusted) ladybird.sendMessage("importBrowserData", {});
+});
+
 document.addEventListener("WebUIMessage", event => {
+    if (event.detail.name === "loadFeatures")
+        document.querySelector("#browser-import-row").classList.toggle("hidden", !event.detail.data?.browserImport);
     if (event.detail.name === "loadSettings") loadSettings(event.detail.data);
 });

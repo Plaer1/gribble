@@ -14,6 +14,7 @@
 #include <LibDevTools/Forward.h>
 #include <LibWebCommon/WebView/ConsoleOutput.h>
 #include <LibWebView/WebUI.h>
+#include <LibHTTP/Cookie/Cookie.h>
 
 namespace WebView {
 
@@ -28,6 +29,20 @@ public:
 private:
     virtual void register_interfaces() override;
 
+    void register_target_interface(StringView, Interface);
+    void register_storage_edits();
+    void clear_storage_state();
+    u64 m_storage_listener { 0 };
+    u64 m_idb_listener { 0 };
+    Vector<HTTP::Cookie::Cookie> m_visible_cookies;
+    void register_dom_edits();
+    u64 m_dom_listener { 0 };
+    void register_console_edits();
+    void send_target();
+    u64 m_generation { 0 };
+    u64 m_navigation_listener { 0 };
+    u64 m_close_listener { 0 };
+    bool m_navigating { false };
     void send_tabs();
     void bind_tab(DevTools::TabDescription const&);
     void unbind_tab();
@@ -84,6 +99,8 @@ private:
     Vector<u64> m_inspect_listener_tab_ids;
     u64 m_node_properties_request { 0 };
     u64 m_style_sheet_request { 0 };
+    bool can_inspect(DevTools::TabDescription const&) const;
+    String m_owner;
     u64 m_own_view_id { 0 };
     bool m_node_picker_active { false };
     bool m_debugger_attached { false };

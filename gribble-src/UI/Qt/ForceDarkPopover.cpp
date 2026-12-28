@@ -78,19 +78,20 @@ ForceDarkPopover::ForceDarkPopover(QWidget* parent, WebView::Settings& settings)
     row_layout->addWidget(label, 1);
     m_override = new QComboBox(row);
     m_override->setAccessibleName(QObject::tr("Website dark appearance override for this site"));
-    m_override->setMinimumContentsLength(12);
+    m_override->setMinimumContentsLength(16);
     m_override->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    m_override->setMaximumWidth(150);
+    m_override->setMaximumWidth(205);
     m_override->addItem(QObject::tr("Use global rule"), -1);
     m_override->addItem(QObject::tr("Always request dark"), 1);
     m_override->addItem(QObject::tr("Never request dark"), 0);
+    m_override->addItem(QObject::tr("Background only"), 2);
     m_override->setToolTip(QObject::tr("Saved site override. This is the configured request, not whether a filter is applied to an already-dark page."));
     QObject::connect(m_override, &QComboBox::currentIndexChanged, this, [this](int) {
         if (!m_site_supported || m_host.is_empty())
             return;
         auto decision = m_override->currentData().toInt();
         if (decision >= 0)
-            m_settings.set_force_dark_for_host(m_host, decision == 1, m_private_window ? WebView::IsPrivate::Yes : WebView::IsPrivate::No);
+            m_settings.set_force_dark_for_host(m_host, decision == 1, m_private_window ? WebView::IsPrivate::Yes : WebView::IsPrivate::No, decision == 2);
         else if (m_private_window)
             m_settings.reset_private_force_dark_for_host(m_host);
         else
@@ -165,7 +166,11 @@ void ForceDarkPopover::content_settings_changed()
     if (m_private_window && m_settings.has_private_force_dark_for_host(m_host))
         explicit_override = m_settings.force_dark_for_host(m_host, WebView::IsPrivate::Yes);
     QSignalBlocker blocker(m_override);
-    m_override->setCurrentIndex(!explicit_override.has_value() ? 0 : (*explicit_override ? 1 : 2));
+    auto choice = explicit_override.has_value() ? static_cast<int>(*explicit_override) : -1;
+    if (m_settings.background_only_for_host(m_host, m_private_window ? WebView::IsPrivate::Yes : WebView::IsPrivate::No))
+        choice = 2;
+    m_override->setCurrentIndex(m_override->findData(choice));
+    update_status();
 }
 
 void ForceDarkPopover::set_skin(bool active, bool light)
@@ -185,6 +190,8 @@ void ForceDarkPopover::update_status()
         status = QObject::tr("Force dark is available on HTTP and HTTPS pages.");
     else if (m_private_window)
         status = QObject::tr("Changes in this private window are temporary.");
+    else if (m_override->currentData().toInt() == 2)
+        status = QObject::tr("Gribble shows your background and keeps this site’s colors.");
     else if (m_skin_active)
         status = m_skin_light ? tr("Gribble is forcing light mode on this site.") : tr("Gribble is forcing dark mode on this site.");
     else

@@ -13,10 +13,20 @@ internal fun UserSettings.darkChoice(host: String, privateTab: Boolean): Boolean
     return JSONObject(darkOverrides).opt(host) as? Boolean
 }
 
-internal fun UserSettings.setDarkChoice(host: String, privateTab: Boolean, enabled: Boolean?) {
+internal fun UserSettings.backgroundOnly(host: String, privateTab: Boolean): Boolean {
+    if (privateTab && host in privateDarkChoices) return host in privateBackgroundOnly
+    return darkChoice(host, false) == false && JSONObject(backgroundOnlyHosts).optBoolean(host)
+}
+
+internal fun UserSettings.setDarkChoice(host: String, privateTab: Boolean, enabled: Boolean?, backgroundOnly: Boolean = false) {
+    require(!backgroundOnly || enabled == false)
     if (privateTab) {
+        privateBackgroundOnly = if (backgroundOnly) privateBackgroundOnly + host else privateBackgroundOnly - host
         privateDarkChoices = if (enabled == null) privateDarkChoices - host else privateDarkChoices + (host to enabled)
     } else {
+        backgroundOnlyHosts = JSONObject(backgroundOnlyHosts).apply {
+            if (backgroundOnly) put(host,true) else remove(host)
+        }.toString()
         darkOverrides = JSONObject(darkOverrides).apply {
             if (enabled == null) remove(host) else put(host,enabled)
         }.toString()
@@ -42,6 +52,7 @@ internal fun UserSettings.setTextSize(host: String, privateTab: Boolean, percent
 }
 
 internal fun UserSettings.forgetPrivateAppearance() {
+    privateBackgroundOnly = emptySet()
     privateDarkChoices = emptyMap()
     privateTextSizes = emptyMap()
 }

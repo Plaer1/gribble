@@ -49,6 +49,35 @@ static void write_settings_file(StringView contents)
 static URL::URL parse_settings_url(StringView input);
 
 
+TEST_CASE(theme_defaults_apply_once_and_preserve_custom_background_on_reload)
+{
+    remove_settings_file();
+    write_settings_file(R"({"appearance":{"colorTheme":"harbor","newTabBackground":{"enabled":true,"pattern":"sparkles"}}})"sv);
+    auto settings = WebView::Settings::create(settings_path());
+    EXPECT_EQ(settings.appearance().color_theme, WebView::ColorTheme::OpenClank);
+    VERIFY(settings.appearance().new_tab_background.has_value());
+    EXPECT_EQ(settings.appearance().new_tab_background->pattern, "sparkles"sv);
+
+    auto appearance = settings.appearance();
+    appearance.color_theme = WebView::ColorTheme::Midnight;
+    settings.set_appearance(appearance);
+    appearance = settings.appearance();
+    EXPECT_EQ(appearance.interface_theme, WebView::ThemePreference::Dark);
+    EXPECT_EQ(appearance.new_tab_background->pattern, "rain"sv);
+    EXPECT_EQ(appearance.new_tab_background->intensity, 0.5);
+    appearance.new_tab_background->pattern = "petals"_string;
+    settings.set_appearance(appearance);
+    auto restored = WebView::Settings::create(settings_path());
+    EXPECT_EQ(restored.appearance().color_theme, WebView::ColorTheme::Midnight);
+    EXPECT_EQ(restored.appearance().new_tab_background->pattern, "petals"sv);
+
+    appearance.color_theme = WebView::ColorTheme::Paper;
+    restored.set_appearance(appearance);
+    EXPECT_EQ(restored.appearance().interface_theme, WebView::ThemePreference::Light);
+    EXPECT_EQ(restored.appearance().new_tab_background->pattern, "dots"sv);
+    remove_settings_file();
+}
+
 TEST_CASE(open_clank_theme_and_bookmarks_bar_new_tab_preference_roundtrip)
 {
     remove_settings_file();
@@ -523,7 +552,7 @@ TEST_CASE(open_clank_reduced_emojis_default_transition_and_manual_preference)
     auto settings = WebView::Settings::create(settings_path());
     auto appearance = settings.appearance();
     // Open Clank is the default theme, so leaving it first is what makes the next change an entry.
-    appearance.color_theme = WebView::ColorTheme::Neutral;
+    appearance.color_theme = WebView::ColorTheme::Ocean;
     settings.set_appearance(appearance);
     appearance.color_theme = WebView::ColorTheme::OpenClank;
     settings.set_appearance(appearance);
@@ -545,13 +574,13 @@ TEST_CASE(open_clank_reduced_emojis_default_transition_and_manual_preference)
 
     // Leaving and later re-entering applies the one-time entry default again.
     appearance = after_unrelated_edit.appearance();
-    appearance.color_theme = WebView::ColorTheme::Neutral;
+    appearance.color_theme = WebView::ColorTheme::Ocean;
     after_unrelated_edit.set_appearance(appearance);
-    auto neutral = WebView::Settings::create(settings_path());
-    EXPECT(neutral.appearance().reduced_emojis);
-    appearance = neutral.appearance();
+    auto ocean = WebView::Settings::create(settings_path());
+    EXPECT(ocean.appearance().reduced_emojis);
+    appearance = ocean.appearance();
     appearance.color_theme = WebView::ColorTheme::OpenClank;
-    neutral.set_appearance(appearance);
+    ocean.set_appearance(appearance);
     EXPECT(!WebView::Settings::create(settings_path()).appearance().reduced_emojis);
     remove_settings_file();
 }

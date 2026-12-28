@@ -25,7 +25,6 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -457,74 +456,6 @@ fun TranslatePage(model: BrowserModel) {
                     }
                 }
                 HorizontalDivider(color = chrome.separator)
-            }
-        }
-    }
-}
-
-@Composable
-fun DevToolsPage(model: BrowserModel) {
-    val chrome = Design.chrome()
-    var script by remember { mutableStateOf("document.title") }
-    var result by remember { mutableStateOf("") }
-    var dom by remember { mutableStateOf("") }
-    PageScaffold(
-        title = stringResource(R.string.devtools_title),
-        onBack = { model.closePage() },
-        model = model,
-        actions = {
-            IconButton(onClick = { model.refreshConsole() }) {
-                Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.devtools_refresh), tint = chrome.icon)
-            }
-            IconButton(onClick = { model.clearConsole() }) {
-                Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.history_clear), tint = chrome.icon)
-            }
-        },
-    ) {
-        LaunchedEffect(Unit) { model.refreshConsole() }
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(Design.Space.md)) {
-            Text(stringResource(R.string.devtools_console), style = Design.Font.label, color = chrome.muted)
-            Spacer(Modifier.height(Design.Space.sm))
-            LazyColumn(
-                Modifier
-                    .fillMaxWidth()
-                    .height(180.dp)
-                    .background(chrome.field)
-                    .padding(Design.Space.sm),
-            ) {
-                items(model.consoleLogs) { line ->
-                    Text(line, style = Design.Font.caption, color = chrome.text, maxLines = 2)
-                }
-            }
-            Spacer(Modifier.height(Design.Space.md))
-            OutlinedTextField(
-                value = script,
-                onValueChange = { script = it },
-                singleLine = true,
-                label = { Text(stringResource(R.string.devtools_eval), style = Design.Font.caption, color = chrome.muted) },
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = chrome.accent,
-                    unfocusedBorderColor = chrome.separator,
-                    focusedTextColor = chrome.text,
-                    unfocusedTextColor = chrome.text,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(Design.Space.sm)) {
-                TextButton(onClick = {
-                    model.devToolsEval(script) { result = it }
-                }) {
-                    Text(stringResource(R.string.devtools_run), style = Design.Font.label, color = chrome.accent)
-                }
-                TextButton(onClick = {
-                    model.domSnapshot { dom = it.take(4000) }
-                }) {
-                    Text(stringResource(R.string.devtools_dom), style = Design.Font.label, color = chrome.text)
-                }
-            }
-            Text(result, style = Design.Font.caption, color = chrome.muted)
-            if (dom.isNotEmpty()) {
-                Text(dom, style = Design.Font.caption, color = chrome.text, maxLines = 12)
             }
         }
     }

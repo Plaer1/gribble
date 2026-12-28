@@ -471,6 +471,11 @@ void Tab::initialize(Optional<u64> hub_view_id)
     }
 
     m_view = new WebContentView(this, hub_view_id, AK::move(view_initial_state));
+    if (m_session_tab_id.has_value()) {
+        auto const* record = m_window->session().tab_model().tab(*m_session_tab_id);
+        if (record && record->muted)
+            m_view->restore_page_mute();
+    }
     // Eager native tabs already own a persisted session row before their Hub view is created.
     // Publish that same row association immediately; ensure_loaded() repeats this idempotently
     // for DeferredTab instances after it creates their view.
@@ -899,8 +904,19 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_window->update_tab_lifecycle_from_view(*this);
         if (previous_state.url != view().url())
             emit url_changed();
-        if (previous_state.page_mute_state != view().page_mute_state())
+        if (previous_state.page_mute_state != view().page_mute_state()) {
+            if (m_session_tab_id.has_value()) {
+                auto muted = view().page_mute_state() == Web::HTML::MuteState::Muted;
+                auto& model = m_window->session().tab_model();
+                if (auto const* record = model.tab(*m_session_tab_id); record && record->muted != muted) {
+                    if (auto result = model.set_muted(*m_session_tab_id, muted); result.is_error())
+                        dbgln("Could not save tab mute state: {}", result.error());
+                    else
+                        m_window->persist_tab_model_snapshot();
+                }
+            }
             emit audio_state_changed(tab_index());
+        }
         if (previous_state.plays_audio_indicator_active != view().is_playing_audio()
             || previous_state.audio_policy_suppressed != view().audio_policy_suppressed())
             emit audio_state_changed(tab_index());
@@ -1152,6 +1168,7 @@ WebContentView& Tab::detach_view_for_tile(QWidget* parent)
     m_page_host_before_tiling = m_view->page_host();
     m_view->setParent(parent);
     m_view->show_in_page_host_of_its_own();
+    m_view->set_system_visibility_state(Web::HTML::VisibilityState::Visible);
     m_view->show();
     return *m_view;
 }
@@ -1166,6 +1183,7 @@ void Tab::restore_view_from_tile()
     if (auto* tab_layout = qobject_cast<QBoxLayout*>(layout()))
         tab_layout->addWidget(m_view);
     m_view->show();
+    m_view->set_system_visibility_state(isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     if (isVisible() && m_view->page_host())
         m_view->page_host()->show_view(m_view);
 }

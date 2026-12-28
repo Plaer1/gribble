@@ -302,7 +302,7 @@ endpoint HubServer
     history_pages_removed(bool all_history, Vector<String> urls) =|
     closed_tabs_changed() =|
     update_settings(u64 change_id, ByteString changes_json) =|
-    set_private_force_dark_for_host(String host, Optional<bool> enabled) =|
+    set_private_force_dark_for_host(String host, Optional<bool> enabled, bool background_only) =|
     destroy_view(u64 view_id) =|
     view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) =|
     view_set_system_theme(u64 view_id, Core::AnonymousBuffer theme) =|

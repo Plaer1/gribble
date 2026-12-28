@@ -39,6 +39,7 @@ pub(crate) struct SelectionColors {
     inactive_from_palette: Color,
     inactive_light: Color,
     inactive_dark: Color,
+    selection_accent: Color,
     palette_is_dark: bool,
 }
 
@@ -61,6 +62,7 @@ impl FrameInputs {
                 inactive_from_palette: inputs.inactive_selection_background_from_palette,
                 inactive_light: inputs.inactive_selection_background_light,
                 inactive_dark: inputs.inactive_selection_background_dark,
+                selection_accent: inputs.selection_accent,
                 palette_is_dark: inputs.palette_is_dark,
             },
         }

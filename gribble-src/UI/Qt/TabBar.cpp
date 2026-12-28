@@ -4445,6 +4445,22 @@ void TabWidget::handle_current_tab_changed(int index)
             m_tab_stack_strip->set_current_tab(*tab->session_tab_id());
     }
 
+    // A docked inspector follows page focus. Wait for lazy tabs to materialize
+    // and for the tab bar's change signal to finish before modifying the split.
+    if (auto* next = as_if<Tab>(m_stacked_widget->widget(index)); next && m_tile_host && m_tile_host->tile_count() >= 2) {
+        for (auto id : visible_tile_tab_ids()) {
+            auto position = index_of(id);
+            auto* panel = position.has_value() ? tab(*position) : nullptr;
+            if (!panel || !panel->url().serialize().starts_with_bytes("about:devtools?owner="sv))
+                continue;
+            QTimer::singleShot(0, this, [this, page = QPointer<Tab>(next), tools = QPointer<Tab>(panel)] {
+                if (!tools || !page || !page->is_loaded() || m_stacked_widget->currentWidget() != page)
+                    return;
+                Application::the().open_devtools_inspector(page->view().view_id(), true);
+            });
+            break;
+        }
+    }
     if (m_tile_host && m_tile_host->tile_count() >= 2) {
         if (auto* tab = as_if<Tab>(m_stacked_widget->widget(index)); tab && m_tile_host->contains(*tab))
             m_tile_host->focus_tab(*tab);
@@ -7184,7 +7200,8 @@ void TabWidget::update_page_row()
         // visibility semantics. Its WebContentView is detached into the TileHost; this one-pixel shell has no page
         // surface and the real panes receive all rendering/input.
         m_stacked_widget->setMinimumSize(1, 1);
-        m_stacked_widget->setMaximumSize(1, 1);
+        // A one-pixel height caps the whole horizontal layout under some Qt styles.
+        m_stacked_widget->setMaximumSize(1, QWIDGETSIZE_MAX);
         m_stacked_widget->show();
         m_page_row->addWidget(m_stacked_widget, 0);
         m_page_row->addWidget(m_tile_host, 1);

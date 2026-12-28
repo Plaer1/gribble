@@ -415,6 +415,31 @@ static ErrorOr<int> exercise_window_recovery(Application& application, bool rest
         tiled->raise();
         tiled->activateWindow();
         QCoreApplication::processEvents();
+        auto& tabs = tiled->tab_widget();
+        auto* pinned = tiled->tab_at(0);
+        auto* peer = tiled->tab_at(1);
+        for (auto vertical : { true, false }) {
+            tabs.set_vertical_tabs_enabled(vertical);
+            tiled->pin_tab(*pinned);
+            for (auto orientation : { Qt::Horizontal, Qt::Vertical }) {
+                VERIFY(tabs.add_tab_to_tile_group(*peer, orientation, pinned));
+                QCoreApplication::processEvents();
+                VERIFY(tabs.focused_tile_tab_id() == peer->session_tab_id());
+                VERIFY(pinned->is_pinned() && pinned->logical_tab_id() == ids[0]);
+                VERIFY(tabs.visible_tile_tab_ids().size() == 2);
+                // A constrained native stack used to collapse the entire row to its minimum height.
+                auto const& view = pinned->view();
+                outln("Tile {}x{} focused {} pinned {}", view.width(), view.height(), tabs.focused_tile_tab_id().value(), pinned->logical_tab_id());
+                VERIFY(view.height() > tiled->height() / (orientation == Qt::Horizontal ? 2 : 5));
+                tabs.set_current_tab(pinned);
+                VERIFY(tabs.focused_tile_tab_id() == pinned->session_tab_id());
+                VERIFY(tabs.untile_tab(*peer));
+                VERIFY(tabs.visible_tile_tab_ids().is_empty());
+            }
+            tiled->unpin_tab(*pinned);
+            VERIFY(!pinned->is_pinned());
+        }
+        QCoreApplication::processEvents();
         auto& stack_strip = tiled->tab_widget().tab_strip();
         auto& strip = stack_strip.primary_strip();
         for (auto id : ids) {

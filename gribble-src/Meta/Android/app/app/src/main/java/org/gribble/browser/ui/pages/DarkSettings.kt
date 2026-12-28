@@ -3,6 +3,7 @@ package org.gribble.browser.ui.pages
 import org.gribble.browser.uiText
 import org.gribble.browser.data.appearanceHost
 import org.gribble.browser.data.setDarkChoice
+import org.gribble.browser.data.backgroundOnly
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,8 +11,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -44,7 +43,8 @@ internal fun DarkSettings(model: BrowserModel, action: String?, consume: () -> U
     val choices = if (temporary) prefs.privateDarkChoices else remember(prefs.darkOverrides) {
         overrides.keys().asSequence().associateWith { overrides.getBoolean(it) }
     }
-    val choiceKey = if (temporary) prefs.privateDarkChoices else null
+    val choiceKey = Triple(if (temporary) prefs.privateDarkChoices else null,
+        prefs.backgroundOnlyHosts, if (temporary) prefs.privateBackgroundOnly else null)
     var schemes by remember { mutableStateOf<JSONObject?>(null) }
     var revision by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
@@ -86,8 +86,8 @@ internal fun DarkSettings(model: BrowserModel, action: String?, consume: () -> U
         theme.put(key,value)
         commit()
     }
-    fun choose(name: String, enabled: Boolean?) {
-        prefs.setDarkChoice(name,temporary,enabled)
+    fun choose(name: String, enabled: Boolean?, only: Boolean = false) {
+        prefs.setDarkChoice(name,temporary,enabled,only)
         model.engine.refreshAppearance()
     }
     Section("Dark Reader") {
@@ -99,27 +99,32 @@ internal fun DarkSettings(model: BrowserModel, action: String?, consume: () -> U
             when (model.engine.siteTheme(model.activeTabId)) {
                 SiteTheme.Dark -> Note(uiText("%1 · Dark mode applied", engine))
                 SiteTheme.Light -> Note(uiText("%1 · Light mode applied", engine))
-                SiteTheme.Original -> Note(uiText("%1 · Using this site’s own dark theme", engine))
+                SiteTheme.Original -> Note(if (prefs.backgroundOnly(host,temporary)) uiText("Site colors kept") else uiText("%1 · Using this site’s own dark theme", engine))
                 null -> Unit
             }
         }
-        if (host != null) Choice(host,choices[host]?.toString() ?: "default", mapOf(
-            "default" to if (temporary) uiText("Use regular choice") else uiText("Use default"),
-            "true" to uiText("Always on"),"false" to uiText("Always off"))) {
-            choose(host,it.toBooleanStrictOrNull())
+        val modes = mapOf("true" to uiText("Always on"), "false" to uiText("Always off"),
+            "background" to uiText("Background only"))
+        fun selected(name: String) = if (name in choices && prefs.backgroundOnly(name,temporary)) "background"
+            else choices[name]?.toString() ?: "default"
+        fun applyChoice(name: String, mode: String) {
+            if (mode == "background") choose(name,false,true) else choose(name,mode.toBooleanStrictOrNull())
+        }
+        if (host != null) Choice(host,selected(host),
+            mapOf("default" to if (temporary) uiText("Use regular choice") else uiText("Use default")) + modes) {
+            applyChoice(host,it)
         }
         HostOverrides(uiText("Dark Reader"),temporary,choices,{ choose(it,null) },{
-            if (temporary) prefs.privateDarkChoices = emptyMap() else prefs.darkOverrides = "{}"
-            model.engine.refreshAppearance()
-        }) { name, enabled ->
-            SingleChoiceSegmentedButtonRow {
-                listOf(true,false).forEachIndexed { index, on ->
-                    val label = if (on) uiText("On") else uiText("Off")
-                    SegmentedButton(selected=enabled==on,onClick={ if (on!=enabled) choose(name,on) },
-                        shape=SegmentedButtonDefaults.itemShape(index,2),
-                        modifier=Modifier.semantics { contentDescription=uiText("%1 for %2", label, name) }) { Text(label) }
-                }
+            if (temporary) {
+                prefs.privateBackgroundOnly = emptySet()
+                prefs.privateDarkChoices = emptyMap()
+            } else {
+                prefs.backgroundOnlyHosts = "{}"
+                prefs.darkOverrides = "{}"
             }
+            model.engine.refreshAppearance()
+        }) { name, _ ->
+            Choice(uiText("Dark Reader"),selected(name),modes) { applyChoice(name,it) }
         }
         ThemeMode(theme,::set)
         Toggle(uiText("Keep sites’ own dark themes"),options.getBoolean("detectDarkTheme")) { commit(options.put("detectDarkTheme",it)) }
@@ -156,6 +161,11 @@ internal fun DarkSettings(model: BrowserModel, action: String?, consume: () -> U
         }
         if (evaluation == null) Note(if (failed) uiText("Could not evaluate this site.") else uiText("Checking site rules…"))
         evaluation?.let { decision ->
+            if (decision.optString("engine") == "backgroundOnly") {
+                Note(uiText("Background only") + " · " + uiText("Site colors kept"))
+                if (!JSONObject(prefs.background).optBoolean("enabled")) Note(uiText("Choose a pattern"))
+                return@let
+            }
             val themeForSite = decision.getJSONObject("theme")
             val mode = if (themeForSite.getInt("mode")==0) uiText("Light") else uiText("Dark")
             val engineName = themeEngines[themeForSite.getString("engine")] ?: themeForSite.getString("engine")

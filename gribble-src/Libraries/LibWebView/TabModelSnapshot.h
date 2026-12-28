@@ -61,6 +61,7 @@ struct WEBVIEW_API TabModelStackSnapshotTab {
     LogicalTabIdentity identity;
     Optional<StackId> parent_stack;
     bool keep_awake { false };
+    bool muted { false };
     Optional<String> display_title_override;
 };
 

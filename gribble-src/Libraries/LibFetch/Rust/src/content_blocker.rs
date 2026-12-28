@@ -2717,6 +2717,26 @@ mod tests {
     }
 
     #[test]
+    fn padded_script_rules_keep_source_destination_and_resource_constraints() {
+        let blocker = engine(
+            "://*/*/*/*.js|$script,3p,to=~net|~trusted.test,_____,from=fandom.com|example.org",
+            false,
+        );
+        let page = "https://revelationspace.fandom.com/wiki/Conjoiners";
+        let loader = "https://ruin.reliablecandle.com/a/b/c/loader.js";
+        let blocked = |url, source, kind| check(&blocker, url, source, kind, "GET").should_block != 0;
+        assert!(blocked(loader, page, "script"));
+        assert!(!blocked(loader, page, "image"));
+        assert!(!blocked(loader, "https://unrelated.test/", "script"));
+        assert!(!blocked("https://cdn.trusted.test/a/b/c/loader.js", page, "script"));
+        assert!(!blocked("https://cdn.fandom.com/a/b/c/loader.js", page, "script"));
+        for invalid in ["~_", "__=value", "_unknown"] {
+            let invalid = engine(&format!("loader.js$script,{invalid}"), false);
+            assert_eq!(check(&invalid, loader, page, "script", "GET").should_block, 0);
+        }
+    }
+
+    #[test]
     fn denyallow_uses_destination_host_while_domain_and_from_use_source_host() {
         let blocker = engine(
             "ad.js$domain=publisher.test,denyallow=trusted.test|cdn.publisher.test",

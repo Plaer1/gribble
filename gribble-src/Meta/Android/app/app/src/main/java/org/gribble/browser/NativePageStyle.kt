@@ -24,6 +24,7 @@ internal fun UserSettings.liveWebsiteStyle(privateTab: Boolean): String {
         .put("content",seed.getJSONObject("content"))
     if (privateTab) {
         style.put("temporary",JSONObject().put("forceDarkPerHost",JSONObject(privateDarkChoices))
+            .put("backgroundOnlyPerHost",JSONObject(privateBackgroundOnly.associateWith { true }))
             .put("zoomPerHost",JSONObject(privateTextSizes.mapValues { it.value/100.0 })))
     }
     return style.toString()
@@ -40,7 +41,10 @@ internal class PageStyle(snapshot: String, val host: String) {
     val theme = options.getJSONObject("theme")
     val enabled get() = overrides.optBoolean(host,content.getBoolean("enableForceDark"))
 
-    fun dark(enabled: Boolean) { overrides.put(host,enabled) }
+    fun dark(enabled: Boolean) {
+        content.optJSONObject("backgroundOnlyPerHost")?.remove(host)
+        overrides.put(host,enabled)
+    }
     fun pattern(key: String) {
         scene.put("pattern",key).put("enabled",key != "none")
         theme.put("useBrowserBackground",key != "none")

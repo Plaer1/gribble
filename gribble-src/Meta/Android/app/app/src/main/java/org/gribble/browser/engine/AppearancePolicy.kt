@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import org.gribble.browser.data.appearanceHost
 import org.gribble.browser.data.darkChoice
+import org.gribble.browser.data.backgroundOnly
 import org.gribble.browser.data.UserSettings
 import org.json.JSONObject
 import java.time.ZonedDateTime
@@ -114,7 +115,13 @@ object AppearancePolicy {
             .put("url", url).put("isTopFrame", true)
         appearanceHost(url)?.let { prefs.darkChoice(it,privateTab) }?.let { query.put("hostOverride",it) }
         if (includeThemeSource) query.put("includeThemeSource",true)
-        return request("evaluate", query).put("systemDark",query.getBoolean("systemDark"))
+        val result = request("evaluate", query).put("systemDark",query.getBoolean("systemDark"))
+        if (appearanceHost(url)?.let { prefs.backgroundOnly(it,privateTab) } == true) {
+            // Keep the resolved backdrop palette, never send a filter or custom CSS in this mode.
+            return JSONObject().put("enabled",true).put("engine","backgroundOnly")
+                .put("theme",result.getJSONObject("theme"))
+        }
+        return result
     }
 }
 

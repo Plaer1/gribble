@@ -50,6 +50,7 @@ internal class DarkImport(input: InputStream) {
 
     fun applyTo(prefs: UserSettings) {
         prefs.darkOptions = normalized
+        prefs.backgroundOnlyHosts = "{}"
         prefs.darkOverrides = choices
         enabled?.let { prefs.darkEnabled = it }
     }

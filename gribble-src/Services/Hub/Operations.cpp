@@ -997,9 +997,9 @@ void hub_update_settings(u64 change_id, Arguments::UpdateSettings& arguments)
 
 void hub_set_private_force_dark_for_host(Arguments::SetPrivateForceDarkForHost& arguments)
 {
-    auto& [host, enabled] = arguments;
+    auto& [host, enabled, background_only] = arguments;
     if (enabled.has_value())
-        Application::settings().set_force_dark_for_host(host, *enabled, WebView::IsPrivate::Yes);
+        Application::settings().set_force_dark_for_host(host, *enabled, WebView::IsPrivate::Yes, background_only);
     else
         Application::settings().reset_private_force_dark_for_host(host);
 }

@@ -301,6 +301,16 @@ void SettingsUI::register_interfaces()
 {
     m_site_permissions_observer = make<SettingsUISitePermissionsObserver>(*this);
 
+    if (host() == "settings"sv) {
+        register_interface("importBrowserData"sv, [this](auto const&) {
+            if (!has_client())
+                return;
+            auto page = client().page(page_id());
+            if (page && page->view().is_private() == IsPrivate::No && page->view().on_request_browser_import)
+                page->view().on_request_browser_import();
+        });
+    }
+
     register_interface("loadFeatures"sv, [this](auto const&) {
         load_features();
     });
@@ -626,6 +636,10 @@ void SettingsUI::load_features()
     auto& application = Application::the();
 
     JsonObject features;
+    if (host() == "settings"sv && has_client()) {
+        if (auto page = client().page(page_id()); page && page->view().is_private() == IsPrivate::No && page->view().on_request_browser_import)
+            features.set("browserImport"sv, true);
+    }
     features.set("menuBar"_string, application.supports_system_menu_bar());
     features.set("macWindowControlsByDefault"_string, Appearance::default_mac_window_controls);
     features.set("primaryPaste"_string, application.supports_clipboard_type(Application::ClipboardType::Selection));
@@ -885,6 +899,7 @@ void SettingsUI::set_content_settings(JsonValue const& content_settings)
     // Host choices change through their own controls, independently of edits to the default.
     parsed_content_settings.zoom_per_host = current_content_settings.zoom_per_host;
     parsed_content_settings.force_dark_per_host = current_content_settings.force_dark_per_host;
+    parsed_content_settings.background_only_per_host = current_content_settings.background_only_per_host;
     parsed_content_settings.force_dark_options = current_content_settings.force_dark_options;
 
     Application::settings().set_content_settings(move(parsed_content_settings));
@@ -1075,6 +1090,7 @@ void SettingsUI::apply_force_dark_import(JsonValue const& data)
             return;
         }
         content.force_dark_per_host = move(validated_overrides);
+        content.background_only_per_host.clear();
     }
     Application::settings().set_content_settings(move(content));
     response.set("ok"sv, true);

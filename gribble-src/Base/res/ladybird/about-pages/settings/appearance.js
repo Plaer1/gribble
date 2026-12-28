@@ -7,6 +7,9 @@ const showMenuBar = document.querySelector("#show-menu-bar");
 const alwaysShowScrollbars = document.querySelector("#always-show-scrollbars");
 const videoUpscaling = document.querySelector("#video-upscaling");
 const canvasUpscaling = document.querySelector("#canvas-upscaling");
+const vsync = document.querySelector("#vsync");
+const fpsCapEnabled = document.querySelector("#fps-cap-enabled");
+const fpsCap = document.querySelector("#fps-cap");
 const videoFrameGeneration = document.querySelector("#video-frame-generation");
 let upscalingMask = 1;
 
@@ -499,12 +502,17 @@ const loadSettings = settings => {
     alwaysShowScrollbars.checked = !!APPEARANCE.alwaysShowScrollbars;
     refreshUpscaling(videoUpscaling, APPEARANCE.videoUpscaling);
     refreshUpscaling(canvasUpscaling, APPEARANCE.canvasUpscaling);
+    vsync.checked = APPEARANCE.vsync !== false;
+    fpsCapEnabled.checked = APPEARANCE.fpsCap > 0;
+    fpsCap.disabled = !fpsCapEnabled.checked;
+    if (fpsCapEnabled.checked)
+        fpsCap.value = String(APPEARANCE.fpsCap);
     videoFrameGeneration.value = APPEARANCE.videoFrameGeneration ? "1" : "0";
     showBookmarksBar.value = APPEARANCE.showBookmarksBar || "never";
     bookmarksBarOnlyOnNewTab.checked = !!APPEARANCE.bookmarksBarOnlyOnNewTab;
     setSegmentedValue(interfaceTheme, APPEARANCE.interfaceTheme || "system");
     setSegmentedValue(websiteColorScheme, APPEARANCE.websiteColorScheme || "system");
-    setSegmentedValue(colorTheme, APPEARANCE.colorTheme || "neutral");
+    setSegmentedValue(colorTheme, APPEARANCE.colorTheme || "open-clank");
     syncReducedEmojisControl();
     if (Object.hasOwn(settings, "availableBrowserFontFamilies")) {
         const families = settings.availableBrowserFontFamilies;
@@ -613,6 +621,25 @@ windowDecorations.addEventListener("change", () => {
     });
 });
 
+vsync.addEventListener("change", () => {
+    APPEARANCE.vsync = vsync.checked;
+    saveAppearance();
+});
+
+function saveFrameLimit() {
+    const limit = Number(fpsCap.value);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+        fpsCap.value = String(APPEARANCE.fpsCap || 60);
+        return;
+    }
+    fpsCap.disabled = !fpsCapEnabled.checked;
+    APPEARANCE.fpsCap = fpsCapEnabled.checked ? limit : 0;
+    saveAppearance();
+}
+
+fpsCapEnabled.addEventListener("change", saveFrameLimit);
+fpsCap.addEventListener("change", saveFrameLimit);
+
 videoFrameGeneration.addEventListener("change", () => {
     APPEARANCE.videoFrameGeneration = videoFrameGeneration.value === "1";
     saveAppearance();
@@ -651,7 +678,7 @@ interfaceTheme.addEventListener("change", () => {
 });
 
 colorTheme.addEventListener("change", () => {
-    const previousTheme = APPEARANCE.colorTheme || "neutral";
+    const previousTheme = APPEARANCE.colorTheme || "open-clank";
     APPEARANCE.colorTheme = segmentedValue(colorTheme);
     if (previousTheme !== "open-clank" && APPEARANCE.colorTheme === "open-clank")
         APPEARANCE.reducedEmojis = false;

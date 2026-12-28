@@ -230,6 +230,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     list_style_sheets(Web::PageId page_id) => async (Vector<Web::CSS::StyleSheetIdentifier> style_sheets)
     request_style_sheet_source(Web::PageId page_id, Web::CSS::StyleSheetIdentifier identifier) => async (Utf16String source)
+    edit_style_sheet(Web::PageId page_id, JsonValue edit) => async (JsonValue result)
     list_devtools_sources(Web::PageId page_id) => async (Vector<Web::HTML::ScriptRegistryDescription> sources)
     request_devtools_source(Web::PageId page_id, Web::HTML::ScriptRegistryIdentifier source_id) => async (Optional<Web::HTML::ScriptRegistryContent> source)
     attach_debugger(Web::PageId page_id) =|

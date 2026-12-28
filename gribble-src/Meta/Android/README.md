@@ -1,6 +1,6 @@
 # Gribble Android preview
 
-The Compose browser hosts Android System WebView for HTTPS pages. Rust LibFetch handles the network checks in filter.cpp. The APK includes 15 optional starter rules, desktop list catalogs, local filter imports, opt-in subscription updates, dynamic rules and Gribble cosmetic CSS. It does not execute scriptlets. Android navigation and storage remain separate from desktop LibWebView. The older GribbleNative and jni_bridge sources are dormant experiments. No renderer stub is linked.
+The Compose browser hosts Android System WebView for HTTPS pages. Rust LibFetch handles the network checks in filter.cpp. The APK includes starter rules, desktop list catalogs, local filter imports, automatic subscription updates, dynamic rules, packaged redirect resources, CSS, procedural filters and reviewed scriptlets. Android navigation and storage remain separate from desktop LibWebView. The older GribbleNative and jni_bridge sources are dormant experiments. No renderer stub is linked.
 
 ## Integrated browser
 
@@ -33,7 +33,9 @@ The browser background runs in a separate offline WebView. Website appearance us
 
 ## Android filtering
 
-The build exports HTTPS sources from the desktop Brave and uBO catalogs and normalizes the vendored public suffix list. Selecting a subscription downloads a text copy. The automatic check runs on launch when enabled. Reload open pages after network rule changes. WebView reports a subset of resource types and cannot expose WebSockets or inline scripts through its request callback. Cosmetic rules run on a bounded snapshot after each top-level HTTPS page load with JavaScript enabled. No-history requests stay out of the log and count.
+The Android build exports the desktop Brave and uBO catalogs, public suffix data, procedural evaluator and reviewed resource packs. New starter profiles and profiles with the previous enabled EasyList and EasyPrivacy pair fetch recommended HTTPS lists. Custom selections and explicit removals are preserved. Automatic fetching requires content blocking, automatic connections and filter updates. While browsing, Gribble checks on resume and every 15 minutes for enabled lists older than 24 hours or missing files. Failed downloads keep the last copy and retry after an hour. Local imports stay local.
+
+WebView exposes only some resource types. Its request callback misses WebSockets and inline scripts. Cosmetic rules and packaged scriptlets run in top-level HTTPS pages with JavaScript enabled. They can miss early inline code. Reload a page to reapply network filtering or clear existing scriptlet effects. Private requests stay out of the log and count.
 
 ## Renderer work
 

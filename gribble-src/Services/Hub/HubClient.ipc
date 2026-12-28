@@ -722,4 +722,5 @@ endpoint HubClient
     view_crash_report_saved(u64 view_id) =|
     view_performance_stats(u64 view_id, WebView::TabPerformanceStats stats) =|
     view_compositor_layers_change(u64 view_id, Compositing::CompositorLayersDescription layers) =|
+    view_request_browser_import(u64 view_id) =|
 }

@@ -271,10 +271,10 @@ void WindowBackdrop::rebuild_scene()
     if (!preference.has_value() || !preference->enabled || preference->pattern != "clanker-emoji-drift"sv || m_scene_size.isEmpty())
         return;
 
-    // Empty baseColor means "auto": the default Open Clank page fill, not QPalette::Base.
+    // Empty baseColor means "auto": the active browser palette.
     auto base = QColor(qstring_from_ak_string(preference->base_color));
     if (!base.isValid()) {
-        m_base = Theme::is_dark() ? QColor(0x19, 0x1a, 0x1e) : QColor(0xf3, 0xee, 0xdb);
+        m_base = Theme::panel().page;
     } else {
         m_base = base;
     }

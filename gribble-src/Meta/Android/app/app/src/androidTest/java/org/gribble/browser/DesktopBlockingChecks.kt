@@ -11,6 +11,20 @@ import org.json.JSONArray
 
 internal fun desktopBlockingChecks(prefs: UserSettings, fixture: Subscription) = with(prefs) {
     FilterLists.persist(this, listOf(fixture.copy(enabled = true)))
+    val savedRules = filterRules
+    val enabled = useMyFilters
+    try {
+        useMyFilters = true
+        filterRules = "fixture.invalid##+js(set-constant, probeValue, true)\nfixture.invalid##div.fixture:has-text(Sponsored)"
+        GribbleFilter.configure(this)
+        GribbleFilter.ready()
+        val resources = checkNotNull(GribbleFilter.pageResources("https://fixture.invalid/".toByteArray()))
+        check("probeValue" in resources[0].decodeToString())
+        check("Sponsored" in resources[1].decodeToString())
+    } finally {
+        filterRules = savedRules
+        useMyFilters = enabled
+    }
     blockFacebook = true
     val state = desktopBlocking().put("enabled", true).put("enableMyFilters", true)
         .put("blockCspReports",true).put("disablePrefetching",true)

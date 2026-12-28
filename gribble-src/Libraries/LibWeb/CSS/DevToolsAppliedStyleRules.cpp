@@ -31,6 +31,8 @@
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
+#include <LibWeb/CSS/DevToolsStyleSheet.h>
+#include <LibWeb/CSS/CSSGroupingRule.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Parser/SyntaxParsing.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
@@ -231,7 +233,7 @@ static Optional<size_t> source_offset_for_line_and_column(StringView source, Sou
     return {};
 }
 
-static Optional<String> extract_css_declaration_block_from_source(CSSRule const& rule)
+static Optional<String> extract_css_declaration_block_from_source(CSSRule const& rule, JsonObject& metadata)
 {
     if (rule.type() != CSSRule::Type::Style)
         return {};
@@ -307,12 +309,88 @@ static Optional<String> extract_css_declaration_block_from_source(CSSRule const&
         if (ch == '}' && block_start.has_value()) {
             VERIFY(block_depth > 0);
             --block_depth;
-            if (block_depth == 0)
+            if (block_depth == 0) {
+                auto start = Utf16String::from_utf8(source_view.substring_view(0, *maybe_offset)).length_in_code_units();
+                auto block = Utf16String::from_utf8(source_view.substring_view(*maybe_offset, *block_start - *maybe_offset)).length_in_code_units();
+                metadata.set("selectorStart"sv, static_cast<u64>(start));
+                metadata.set("blockStart"sv, static_cast<u64>(start + block));
+                metadata.set("line"sv, source_location->line + 1);
+                metadata.set("ruleToken"sv, MUST(String::formatted("{}", rule.native_rule().identity())));
                 return MUST(String::from_utf8(source_view.substring_view(*block_start, offset - *block_start)));
+            }
         }
     }
 
     return {};
+}
+
+// Address sheets by the active document's owner node, not by URL. Multiple
+// link elements can load the same resource and still have distinct CSSOMs.
+JsonObject devtools_edit_style_sheet(DOM::Document& document, JsonObject const& edit)
+{
+    JsonObject result;
+    result.set("requestId"sv, edit.get_u64("requestId"sv).value_or(0));
+    auto fail = [&](StringView message) {
+        result.set("error"sv, message);
+        return move(result);
+    };
+    auto owner = edit.get_i64("domElementUniqueId"sv);
+    if (!owner.has_value())
+        return fail("This sheet has no editable owner."sv);
+    RefPtr<StyleSheetState> sheet;
+    document.style_scope().for_each_css_style_sheet([&](StyleSheetState& candidate) {
+        if (auto* node = candidate.owner_node(); node && node->unique_id().value() == *owner)
+            sheet = &candidate;
+    });
+    if (!sheet || sheet->is_injected() || sheet->constructed() || !sheet->is_origin_clean() || sheet->disallow_modification())
+        return fail("No editable author sheet for this document."sv);
+    auto original = sheet->source_text();
+    if (!original.has_value() || !sheet->import_rules().is_empty())
+        return fail("Generated sheets and sheets with imports are read-only."sv);
+    auto token = MUST(String::formatted("{}:{}", document.unique_id().value(), sheet->native_sheet().identity()));
+    auto expected = edit.get_string("expected"sv);
+    auto replacement = edit.get_string("source"sv);
+    auto disabled = edit.get_bool("disabled"sv);
+    if (auto rule = edit.get_string("ruleToken"sv); rule.has_value()) {
+        auto identity = rule->to_number<u64>();
+        if (!identity.has_value() || sheet->native_rules().path_to_rule(*identity).is_empty())
+            return fail("The selected rule has changed. Refresh and try again."sv);
+    }
+    if (replacement.has_value() || disabled.has_value()) {
+        auto previous_token = edit.get_string("token"sv);
+        if (!previous_token.has_value() || token != *previous_token || !expected.has_value() || *expected != original->to_utf8()
+            || edit.get_bool("wasDisabled"sv) != sheet->disabled())
+            return fail("Sheet changed. Refresh before editing."sv);
+        if (replacement.has_value()) {
+            // CSSOM changes need not update the cached authored text. Compare
+            // parsed rules too before replacing them, so page edits survive.
+            auto baseline = Parser::Parser { Parser::ParsingParams(document) }.parse_as_stylesheet_contents(*original);
+            auto fresh = CSSRuleList::create(baseline, &document);
+            auto const& current = sheet->rules();
+            if (fresh->length() != current.length())
+                return fail("The page changed its CSS rules. Reload before editing."sv);
+            for (size_t i = 0; i < fresh->length(); ++i) {
+                if (fresh->item(i)->serialized() != current.item(i)->serialized())
+                    return fail("The page changed its CSS rules. Reload before editing."sv);
+            }
+            auto text = Utf16String::from_utf8(*replacement);
+            bool clean = false;
+            auto parsed = Parser::Parser { Parser::ParsingParams(document) }.parse_as_stylesheet_contents(text, &clean);
+            auto count = parsed.size();
+            parsed.remove_imports();
+            if (count != parsed.size())
+                return fail("Cannot apply an @import using the live editor."sv);
+            if (!clean)
+                return fail("The CSS parser rejected a rule or declaration. Check the draft."sv);
+            sheet->replace_rules(text);
+        }
+        if (disabled.has_value())
+            sheet->set_disabled(*disabled);
+    }
+    result.set("token"sv, move(token));
+    result.set("disabled"sv, sheet->disabled());
+    result.set("source"sv, sheet->source_text().value_or(Utf16String {}).to_utf8());
+    return result;
 }
 
 static bool has_inherited_declaration(DOM::Document const& document, ReadonlySpan<StyleProperty> properties, OrderedHashMap<Utf16FlyString, StyleProperty> const& custom_properties)
@@ -343,10 +421,11 @@ static JsonObject serialize_devtools_style_sheet_identifier(StyleSheetIdentifier
 // What DevTools shows for one rule the engine says decides for this element. Which of the rule's
 // selectors matched is asked with a selector query, because the engine reports the rule rather than
 // the entry, and a panel can afford to match each selector again.
-static JsonObject serialize_devtools_applied_rule(DOM::Document& document, CSSRule const& rule, DOM::AbstractElement const& element)
+static JsonObject serialize_devtools_applied_rule(DOM::Document& document, StyleSheetState const& source_sheet, CSSRule const& rule, DOM::AbstractElement const& element)
 {
     auto declaration = declaration_of_rule(rule);
-    auto authored_text = extract_css_declaration_block_from_source(rule);
+    JsonObject serialized_rule;
+    auto authored_text = extract_css_declaration_block_from_source(rule, serialized_rule);
     SelectorList selectors;
     if (auto const* style_rule = as_if<CSSStyleRule>(rule))
         selectors = style_rule->absolutized_selectors();
@@ -367,7 +446,6 @@ static JsonObject serialize_devtools_applied_rule(DOM::Document& document, CSSRu
             matched_selector_indexes.must_append(index);
     }
 
-    JsonObject serialized_rule;
     serialized_rule.set("type"sv, to_underlying(rule.type()));
     serialized_rule.set("className"sv, rule.type() == CSSRule::Type::Style ? "CSSStyleRule"sv : "CSSNestedDeclarations"sv);
     serialized_rule.set("selectors"sv, move(serialized_selectors));
@@ -381,8 +459,44 @@ static JsonObject serialize_devtools_applied_rule(DOM::Document& document, CSSRu
         serialized_rule.set("authoredText"sv, declaration.serialized().to_utf8());
         serialized_rule.set("declarations"sv, serialize_devtools_style_declarations(document, declaration));
     }
-    if (auto* sheet = rule.parent_style_sheet()) {
-        if (auto identifier = style_sheet_identifier_for(*sheet); identifier.has_value())
+    // Shared compiled rules have separate identities. Only map them back
+    // when one author sheet matches both the source and the nested rule path.
+    auto const* owner = &source_sheet;
+    if (!owner->owner_node() && !owner->owner_import()) {
+        auto path = source_sheet.native_rules().path_to_rule(rule.native_rule().identity());
+        auto text = source_sheet.source_text();
+        if (path.is_empty() || !text.has_value())
+            return serialized_rule;
+        owner = nullptr;
+        bool ambiguous = false;
+        document.style_scope().for_each_css_style_sheet([&](StyleSheetState& candidate) {
+            if (!candidate.owner_node() || candidate.source_text() != text)
+                return;
+            auto const* rules = &candidate.rules();
+            for (size_t index = 0; index < path.size(); ++index) {
+                auto* current = rules->item(path[index]);
+                if (!current)
+                    return;
+                if (index + 1 < path.size()) {
+                    auto* group = as_if<CSSGroupingRule>(*current);
+                    if (!group)
+                        return;
+                    rules = &group->css_rules();
+                    continue;
+                }
+                if (current->serialized() != rule.serialized())
+                    return;
+                if (owner)
+                    ambiguous = true;
+                owner = &candidate;
+                serialized_rule.set("ruleToken"sv, MUST(String::formatted("{}", current->native_rule().identity())));
+            }
+        });
+        if (ambiguous)
+            owner = nullptr;
+    }
+    if (owner) {
+        if (auto identifier = style_sheet_identifier_for(*owner); identifier.has_value())
             serialized_rule.set("ruleId"sv, serialize_devtools_style_sheet_identifier(*identifier));
     }
     return serialized_rule;
@@ -478,7 +592,7 @@ JsonArray StyleComputer::collect_devtools_applied_style_rules(Layout::BegunRead 
             auto* rule = target->source_style_sheet->rules().rule_for_identity(target->rule_identity);
             if (!rule)
                 continue;
-            append_devtools_applied_style_entry(entries, serialize_devtools_applied_rule(m_document, *rule, current_element), inherited_node_id);
+            append_devtools_applied_style_entry(entries, serialize_devtools_applied_rule(m_document, *target->source_style_sheet, *rule, current_element), inherited_node_id);
         }
     };
 

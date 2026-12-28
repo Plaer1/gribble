@@ -32,6 +32,7 @@ internal class TabAudio(
     private val probes = mutableMapOf<Int, Probe>()
 
     fun audible(id: Int) = speakers[id] == true
+    fun hasPlayback(id: Int) = id in playing
 
     // A page can request a recheck, never declare itself audible. Coalesce
     // media events and periodically recheck only tabs with ongoing playback.
@@ -97,8 +98,8 @@ internal class TabAudio(
 
     fun muted(id: Int) = manual[id] == true
 
-    fun toggle(id: Int) {
-        if (muted(id)) manual.remove(id) else manual[id] = true
+    fun setMuted(id: Int, value: Boolean) {
+        if (value) manual[id] = true else manual.remove(id)
         refresh()
     }
 

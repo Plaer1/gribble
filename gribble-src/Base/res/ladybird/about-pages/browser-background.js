@@ -120,7 +120,7 @@ async function reconcile() {
     if (configuration.baseColor)
         root.style.setProperty("--dashboard-base-color", configuration.baseColor);
     else
-        root.style.setProperty("--dashboard-base-color", defaultOpenClankPageColor());
+        root.style.setProperty("--dashboard-base-color", `var(--page, ${defaultOpenClankPageColor()})`);
 
     if (!isActive) {
         clearHost();

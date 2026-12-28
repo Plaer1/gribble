@@ -338,6 +338,7 @@ void FormAssociatedTextControlElement::scroll_cursor_into_view()
 
 void FormAssociatedTextControlElement::selection_was_changed(SelectionSource source)
 {
+    text_control_to_html_element().document().page().selection_extent_changed(selection_start() == selection_end());
     auto& element = text_control_to_html_element();
     if (auto* input_element = as_if<HTMLInputElement>(element)) {
         schedule_a_selectionchange_event(*input_element, element.document());

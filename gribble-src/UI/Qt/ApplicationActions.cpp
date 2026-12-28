@@ -596,8 +596,8 @@ void Application::create_application_actions(PageOptions const& options)
 
     m_view_source_action = add_menu_action(*m_inspect_menu, "View Page Source"sv, on_active_view([](auto& view) { view.view_source(); }));
 
-    m_toggle_devtools_action = add_menu_action(*m_inspect_menu, "Enable DevTools"sv, []() {
-        HubConnection::the().async_toggle_devtools_enabled();
+    m_toggle_devtools_action = add_menu_action(*m_inspect_menu, "Enable DevTools"sv, [this]() {
+        open_devtools_inspector();
     });
     update_devtools_action(options.devtools_enabled);
 
@@ -894,7 +894,7 @@ void Application::update_actions_for_active_view() const
 
 void Application::update_devtools_action(bool enabled)
 {
-    m_toggle_devtools_action->setText(enabled ? QObject::tr("Disable DevTools") : QObject::tr("Enable DevTools"));
+    m_toggle_devtools_action->setText(enabled ? QObject::tr("Toggle tab inspector") : QObject::tr("Enable DevTools"));
 }
 
 void Application::update_website_color_scheme_actions()

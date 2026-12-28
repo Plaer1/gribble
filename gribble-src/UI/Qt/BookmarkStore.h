@@ -88,6 +88,7 @@ public:
     void add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id = {}, bool favicon_is_site_fallback = false);
     String add_folder(Optional<String> title, Optional<String const&> target_folder_id = {});
     ErrorOr<String> add_folder_with_bookmarks(Optional<String> title, Vector<BookmarkItem::Bookmark> bookmarks, Optional<String const&> target_folder_id = {});
+    ErrorOr<String> add_imported_folder(String title, Vector<BookmarkItem> children);
 
     void edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback = false);
     void edit_folder(StringView id, Optional<String> title);
@@ -114,6 +115,7 @@ private:
     BookmarkStore(ByteString bookmarks_path, WebView::FaviconStore&);
 
     ErrorOr<String> add_folder_with_bookmarks_impl(Optional<String> title, Vector<BookmarkItem::Bookmark> bookmarks, Optional<String const&> target_folder_id, Function<ErrorOr<void>()> before_replace);
+    ErrorOr<String> commit_folder(Optional<String> title, Vector<BookmarkItem> children, Optional<String const&> target_folder_id, Function<ErrorOr<void>()> before_replace);
 
     Optional<BookmarkItem&> find_mutable_item_by_id(StringView id);
 

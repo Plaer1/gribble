@@ -1557,13 +1557,31 @@ void ViewImplementation::reset_zoom()
     Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level, m_is_private);
 }
 
+static double page_frame_rate(double refresh_rate)
+{
+    auto const& appearance = Application::settings().appearance();
+    if (!appearance.vsync)
+        return appearance.timer_rate();
+    return appearance.fps_cap ? min(refresh_rate, static_cast<double>(appearance.fps_cap)) : refresh_rate;
+}
+
+void ViewImplementation::update_frame_pacing()
+{
+    if (!has_traversable())
+        return;
+    traversable().for_each_hosting_page([&](WebContentPage& page) {
+        page.async_set_maximum_frames_per_second(page_frame_rate(m_maximum_frames_per_second));
+        update_compositor_display_metadata(page);
+    });
+}
+
 void ViewImplementation::set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
 {
     m_display_id = display_id;
     m_maximum_frames_per_second = maximum_frames_per_second;
     m_high_dynamic_range_headroom = high_dynamic_range_headroom;
     traversable().for_each_hosting_page([&](WebContentPage& page) {
-        page.async_set_maximum_frames_per_second(m_maximum_frames_per_second);
+        page.async_set_maximum_frames_per_second(page_frame_rate(m_maximum_frames_per_second));
         page.async_set_screen_shows_high_dynamic_range(m_high_dynamic_range_headroom.has_value());
         update_compositor_display_metadata(page);
     });
@@ -2546,6 +2564,10 @@ static void send_force_dark(WebContentPage const& page)
     for (auto const& [host, enabled] : Application::settings().force_dark_per_host(page.client().is_private()))
         host_overrides.set(host, enabled);
     options.set("hostOverrides"sv, move(host_overrides));
+    JsonObject background_only;
+    for (auto const& site : Application::settings().background_only_hosts(page.client().is_private()))
+        background_only.set(site, true);
+    options.set("backgroundOnlyPerHost"sv, move(background_only));
     options.set("systemDark"sv, Application::the().system_prefers_dark());
     options.set("localMinutes"sv, static_cast<i64>(local_day_seconds / 60));
     options.set("utcMillis"sv, now.milliseconds_since_epoch());
@@ -2878,6 +2900,7 @@ void ViewImplementation::start_node_picker(DevTools::DevToolsDelegate::OnNodePic
     m_node_picker_hovered_node_id.clear();
     ++m_node_picker_generation;
     m_on_node_picker_event = move(on_node_picker_event);
+    did_change_state();
 }
 
 void ViewImplementation::stop_node_picker()
@@ -2889,6 +2912,7 @@ void ViewImplementation::stop_node_picker()
     m_node_picker_active = false;
     ++m_node_picker_generation;
     m_on_node_picker_event = nullptr;
+    did_change_state();
 }
 
 void ViewImplementation::clear_node_picker()
@@ -3615,7 +3639,37 @@ void ViewImplementation::clear_grid_highlight(Web::UniqueNodeID node_id)
 
 void ViewImplementation::set_listen_for_dom_mutations(bool listen_for_dom_mutations)
 {
-    page().async_set_listen_for_dom_mutations(listen_for_dom_mutations);
+    // The remote protocol and built-in inspectors can observe the same tab.
+    page().async_set_listen_for_dom_mutations(listen_for_dom_mutations || !m_dom_invalidation_listeners.is_empty());
+}
+
+u64 ViewImplementation::add_dom_invalidation_listener(Function<void()> callback)
+{
+    auto id = m_next_dom_invalidation_listener_id++;
+    m_dom_invalidation_listeners.set(id, move(callback));
+    if (m_dom_invalidation_listeners.size() == 1 && !on_dom_mutation_received)
+        set_listen_for_dom_mutations(true);
+    return id;
+}
+
+void ViewImplementation::remove_dom_invalidation_listener(u64 id)
+{
+    if (m_dom_invalidation_listeners.remove(id) && m_dom_invalidation_listeners.is_empty() && !on_dom_mutation_received && !m_close_listeners_notified)
+        set_listen_for_dom_mutations(false);
+}
+
+void ViewImplementation::notify_dom_invalidation()
+{
+    // One-shot. WebContent serializes the entire mutated subtree for the
+    // remote protocol. Built-in panels only need the first change between
+    // snapshots, and re-arm when they are ready to read again.
+    if (m_dom_invalidation_listeners.is_empty())
+        return;
+    auto listeners = exchange(m_dom_invalidation_listeners, {});
+    if (!on_dom_mutation_received)
+        set_listen_for_dom_mutations(false);
+    for (auto const& [id, callback] : listeners)
+        callback();
 }
 
 void ViewImplementation::did_connect_devtools_client()
@@ -5052,7 +5106,7 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
         page.async_set_window_position(m_window_position->to_type<Web::DevicePixels>());
     if (m_window_size.has_value())
         page.async_set_window_size(m_window_size->to_type<Web::DevicePixels>());
-    page.async_set_maximum_frames_per_second(m_maximum_frames_per_second);
+    page.async_set_maximum_frames_per_second(page_frame_rate(m_maximum_frames_per_second));
     if (m_high_dynamic_range_headroom.has_value())
         page.async_set_screen_shows_high_dynamic_range(true);
     if (m_frame_rate_capped)
@@ -5147,6 +5201,8 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
         m_backing_stores->keep_front_as_backup();
         if (previous_page->is_open()) {
             Application::the().update_compositor_context_visibility(previous_page->compositor_context_id(), Web::HTML::VisibilityState::Hidden);
+            if (!m_dom_invalidation_listeners.is_empty() || on_dom_mutation_received)
+                previous_page->async_set_listen_for_dom_mutations(false);
             previous_page->async_set_has_devtools_client(false);
         }
     }
@@ -5175,6 +5231,8 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
     // DevTools inspects the page that displays the tab, and no other. A client that took the console's messages or
     // errors takes those of this page too.
     page.async_set_has_devtools_client(m_devtools_connected);
+    if (!m_dom_invalidation_listeners.is_empty() || on_dom_mutation_received)
+        page.async_set_listen_for_dom_mutations(true);
     if (m_devtools_takes_console_messages || m_devtools_takes_console_errors)
         page.async_start_sending_console_output(m_devtools_takes_console_messages, m_devtools_takes_console_errors);
     handle_resize();

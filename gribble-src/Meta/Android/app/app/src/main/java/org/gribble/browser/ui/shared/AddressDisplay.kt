@@ -2,7 +2,10 @@ package org.gribble.browser.ui.shared
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
+import androidx.compose.runtime.*
+import kotlin.random.Random
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -28,4 +31,18 @@ internal fun AddressDisplay(model: BrowserModel, hint: String, style: TextStyle,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
+}
+
+@Composable
+internal fun AddressSelection(model: BrowserModel, field: @Composable () -> Unit) {
+    val themed = model.settings.colorTheme == "open-clank"
+    val colors = Design.Brand.accents
+    var index by remember { mutableIntStateOf(Random.nextInt(colors.size)) }
+    val selected = themed && !model.addressValue.selection.collapsed
+    LaunchedEffect(selected) {
+        if (selected) index = (index + Random.nextInt(1, colors.size)) % colors.size
+    }
+    val palette = if (themed) TextSelectionColors(colors[index],colors[index].copy(alpha=.42f))
+        else LocalTextSelectionColors.current
+    CompositionLocalProvider(LocalTextSelectionColors provides palette,content=field)
 }

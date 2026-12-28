@@ -6,6 +6,10 @@ import android.view.MotionEvent
 import android.webkit.WebView
 import androidx.compose.ui.geometry.Offset
 import org.gribble.browser.ui.shared.PressTarget
+import org.gribble.browser.ui.shared.WebPress
+import org.gribble.browser.ui.shared.webCenter
+import org.gribble.browser.ui.shared.webPull
+import org.gribble.browser.ui.shared.webOffsets
 import org.gribble.browser.ui.shared.probePress
 import androidx.lifecycle.ViewModelProvider
 import org.gribble.browser.model.BrowserModel
@@ -105,6 +109,31 @@ internal fun Instrumentation.selectionChecks(activity: MainActivity, ui: (() -> 
 
 // Exercise the real WebView hit test without an activity, network or touch injection.
 internal fun pressTargetChecks(app: android.app.Application, ui: (() -> Unit) -> Unit) {
+    for ((width,height) in listOf(320f to 470f,360f to 640f,412f to 700f,740f to 300f)) {
+        for (origin in listOf(Offset.Zero, Offset(width,0f), Offset(0f,height),
+                Offset(width,height), Offset(width/2,height/2), Offset(width-4,height/2))) {
+            val center = webCenter(origin,width,height)
+            check(kotlin.math.abs(center.x-origin.x) <= 24 && kotlin.math.abs(center.y-origin.y) <= 24)
+            for (count in 1..16) {
+                val offsets = checkNotNull(webOffsets(count,width,height,264f,false,center))
+                check(offsets.size == count + 1 && offsets.last() == Offset.Zero)
+                offsets.forEachIndexed { i, point ->
+                    val pos = center + point
+                    check(pos.x in 24f..width-24f && pos.y in 24f..height-24f)
+                    check((0 until i).all { (point - offsets[it]).getDistance() >= 48f })
+                }
+            }
+        }
+    }
+    val drag = WebPress(Offset.Zero)
+    drag.update(Offset(32f,0f))
+    check(webPull(checkNotNull(drag.pointer)).x in 1f..32f)
+    check(webPull(Offset(120f,0f)) == Offset.Zero)
+    drag.finish(Offset(64f,0f))
+    check(drag.release == Offset(64f,0f) && drag.pointer == null)
+    drag.cancel()
+    drag.finish(Offset(64f,0f))
+    check(drag.release == null)
     lateinit var web: WebView
     val loaded = CountDownLatch(1)
     try {
@@ -117,9 +146,38 @@ internal fun pressTargetChecks(app: android.app.Application, ui: (() -> Unit) ->
             }
             web.loadDataWithBaseURL(null, """<!doctype html><meta name="viewport" content="width=device-width">
                 <style>body{margin:0;font:24px/50px monospace}img,input{display:block;width:60px;height:50px}</style>
-                <span id="word">Gribble</span><img alt="test"><input>""", "text/html", "utf-8", null)
+                <span id="word">Gribble</span><div data-copal-context-object="file"><img alt="test"><input></div>""", "text/html", "utf-8", null)
         }
         check(loaded.await(8,TimeUnit.SECONDS))
+        val accent = org.gribble.browser.engine.SceneAssets.read(app,"selection-accent.js")
+        val tested = CountDownLatch(1)
+        var passed = false
+        ui {
+            web.evaluateJavascript("""
+                (() => {
+                    const install = ($accent);
+                    const word = document.getElementById("word"), range = getSelection();
+                    function color() {
+                        document.dispatchEvent(new Event("selectionchange"));
+                        return getComputedStyle(word, "::selection").backgroundColor;
+                    }
+                    const initial = color();
+                    install(true);
+                    range.selectAllChildren(word);
+                    const first = color();
+                    range.extend(word.firstChild, 3);
+                    const drag = color();
+                    range.removeAllRanges();
+                    color();
+                    range.selectAllChildren(word);
+                    const second = color();
+                    range.removeAllRanges();
+                    install(false);
+                    return first !== initial && first === drag && first !== second && color() === initial;
+                })()
+            """.trimIndent()) { passed = it == "true"; tested.countDown() }
+        }
+        check(tested.await(5,TimeUnit.SECONDS) && passed)
         fun probe(x: Int, y: Int, expected: PressTarget, select: Boolean = false) {
             var actual: PressTarget? = null
             val done = CountDownLatch(1)
@@ -137,6 +195,12 @@ internal fun pressTargetChecks(app: android.app.Application, ui: (() -> Unit) ->
         probe(150,25,PressTarget.PAGE)
         probe(15,75,PressTarget.PAGE)
         probe(15,125,PressTarget.FIELD)
+        ui { web.evaluateJavascript("document.documentElement.setAttribute('data-openclank-custom-context-menu','')",null) }
+        probe(15,75,PressTarget.SITE_MENU)
+        probe(15,125,PressTarget.FIELD)
+        probe(150,25,PressTarget.PAGE)
+        ui { web.evaluateJavascript("document.querySelector('img').setAttribute('data-openclank-native-context-menu','')",null) }
+        probe(15,75,PressTarget.PAGE)
     } finally {
         ui { web.destroy() }
     }

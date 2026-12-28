@@ -69,6 +69,18 @@ internal fun siteAppearanceChecks(app: Application, ui: (() -> Unit) -> Unit) {
         engineIs(2,"")
         engineIs(1,"cssFilter")
         engineIs(3,"cssFilter")
+        ui {
+            prefs.setDarkChoice(host,true,false,backgroundOnly=true)
+            box.refreshAppearance()
+        }
+        engineIs(2,"backgroundOnly")
+        engineIs(1,"cssFilter")
+        check(!UserSettings(app).backgroundOnly(host,true))
+        ui {
+            prefs.setDarkChoice(host,true,false)
+            box.refreshAppearance()
+        }
+        engineIs(2,"")
         val restored = UserSettings(app)
         check(restored.textSize(host,true)==130 && restored.darkChoice(host,true)==true)
         check(!AppearancePolicy.evaluate(app,prefs,url,true).getBoolean("enabled"))

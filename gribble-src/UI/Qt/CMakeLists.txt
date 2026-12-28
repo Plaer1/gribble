@@ -36,6 +36,8 @@ add_library(ladybird_impl STATIC
     DownloadsPage.cpp
     BrowserWindow.cpp
     BrowserCommandDispatcher.cpp
+    BrowserImport.cpp
+    BrowserImportDialog.cpp
     BuddyWidget.cpp
     CardDialog.cpp
     ChromeStyle.cpp
@@ -431,3 +433,23 @@ add_executable(gribble-mcp GribbleMcp.cpp)
 target_link_libraries(gribble-mcp PRIVATE Qt6::Core Qt6::Network)
 install(TARGETS gribble-mcp RUNTIME DESTINATION bin)
 add_dependencies(ladybird gribble-mcp)
+
+# Elaris readers run as an independent executable. Keep their license and source together.
+set(import_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../Meta/BrowserImport")
+set(import_target "${CMAKE_BINARY_DIR}/import-target")
+set(import_output "${import_target}")
+if (pairing_target_args)
+    set(import_output "${import_target}/${pairing_arch}-apple-darwin")
+endif()
+set(import_helper "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/gribble-import${CMAKE_EXECUTABLE_SUFFIX}")
+file(GLOB_RECURSE import_sources CONFIGURE_DEPENDS "${import_dir}/src/*.rs")
+add_custom_command(OUTPUT "${import_helper}"
+    COMMAND cargo build --locked --release ${pairing_target_args} --manifest-path "${import_dir}/Cargo.toml" --target-dir "${import_target}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${import_output}/release/gribble-import${CMAKE_EXECUTABLE_SUFFIX}" "${import_helper}"
+    DEPENDS "${import_dir}/Cargo.toml" "${import_dir}/Cargo.lock" ${import_sources}
+    VERBATIM)
+add_custom_target(build_gribble_import DEPENDS "${import_helper}")
+add_dependencies(ladybird build_gribble_import)
+install(PROGRAMS "${import_helper}" DESTINATION bin COMPONENT ladybird_Runtime)
+install(DIRECTORY "${import_dir}/" DESTINATION share/doc/gribble-import COMPONENT ladybird_Runtime
+    PATTERN "target" EXCLUDE)

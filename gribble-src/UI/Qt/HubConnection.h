@@ -178,6 +178,7 @@ private:
     virtual void view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id, Optional<Gfx::IntRect> bounds) override;
     virtual void view_pairing_page_ready(u64 view_id, u64 request_id, String response_json) override;
     virtual void view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) override;
+    virtual void view_request_browser_import(u64 view_id) override;
     virtual void view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) override;
     virtual void view_did_make_link_to_highlight(u64 view_id, Optional<URL::URL> url) override;
     virtual void view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) override;

@@ -54,8 +54,9 @@ internal fun patternLinks(patterns: List<org.json.JSONObject>) = buildMap {
 
 internal fun searchableSections(patterns: List<org.json.JSONObject>, currentSite: Boolean) = buildList {
     fun addGroup(panel: Panel, title: String, terms: String = "") = add(SectionLink(panel,title,terms))
+    addGroup(Panel.Appearance,"Display and video","refresh rate fps vsync gpu video tools upscaling sharpen frame generation blend interpolation")
     addGroup(Panel.Appearance,"Page scrollbars","always show fading scrollbars webview scroll indicators")
-    addGroup(Panel.Appearance,"Browser theme","system light dark website appearance prefers color scheme browser colors harbor glacier lagoon moss saffron copper cherry blossom lavender open clank reduced emojis sleeping tabs brand band loading progress phone home page toolbar bookmarks bar find tabs tab search")
+    addGroup(Panel.Appearance,"Browser theme","system light dark website appearance prefers color scheme browser colors original midnight paper cyberpunk retrowave forest ocean ume copper terminal giblets lavender gpt claude cute open clank reduced emojis sleeping tabs brand band loading progress phone home page toolbar bookmarks bar find tabs tab search")
     addGroup(Panel.Appearance,"Website size","site text size page zoom default website font scale host exceptions overrides filter sites reset all private no history reset")
     addGroup(Panel.Appearance,"Browser interface","font family system comic clank ${org.gribble.browser.data.desktopFonts.values.joinToString(" ")} text size compact density regular specify edge hardness chrome roundness reset corners")
     addGroup(Panel.Appearance,"Dashboard widgets","clock date notes blocking summary resources memory open stacks weather city temperature order half full width new tab")

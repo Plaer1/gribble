@@ -16,10 +16,13 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Autocomplete.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/OpenClankAccents.h>
+#include <QRandomGenerator>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/LocationEdit.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
+#include <UI/Qt/CopyWithoutTracking.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/SystemAppearance.h>
@@ -439,6 +442,16 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
     , m_autocomplete(new Autocomplete(this))
 {
     setObjectName("LadybirdLocationEdit");
+    connect(this, &QLineEdit::selectionChanged, this, [this] {
+        bool selected = hasSelectedText();
+        if (exchange(m_selection_active, selected) || !selected || m_settings.appearance().color_theme != WebView::ColorTheme::OpenClank)
+            return;
+        constexpr int count = static_cast<int>(open_clank_accents.size());
+        auto& random = *QRandomGenerator::global();
+        m_selection_accent = m_selection_accent < 0 ? random.bounded(count)
+                                                    : (m_selection_accent + 1 + random.bounded(count - 1)) % count;
+        update_chrome_style();
+    });
     setMinimumHeight(28);
     update_chrome_style();
 
@@ -1049,6 +1062,18 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
     }
 
     auto* paste_action = menu->findChild<QAction*>(QStringLiteral("edit-paste"), Qt::FindDirectChildrenOnly);
+    // Never clean just a prefix. A signature can follow the selected part.
+    if (!hasSelectedText() || selectedText() == text()) {
+        auto shown = url_shown_for_editing();
+        auto address = shown.has_value() ? qstring_from_ak_string(shown->serialize()) : text();
+        if (is_web_address_for_copy(address)) {
+            auto* clean = new QAction(translated_ui_text("Copy without tracking"sv), menu);
+            connect(clean, &QAction::triggered, menu, [address] {
+                QGuiApplication::clipboard()->setText(url_without_tracking(address));
+            });
+            menu->insertAction(paste_action, clean);
+        }
+    }
 
     auto qt_clipboard_text = QGuiApplication::clipboard()->text();
     auto clipboard_text = ak_string_from_qstring(qt_clipboard_text);
@@ -1620,6 +1645,10 @@ void LocationEdit::update_chrome_style()
     m_is_updating_chrome_style = true;
     // Match the popup's palette without feeding our styled background into the next style update.
     auto style_sheet = ChromeStyle::location_edit_style_sheet(Theme::chrome_palette(*this));
+    if (m_selection_accent >= 0 && m_settings.appearance().color_theme == WebView::ColorTheme::OpenClank) {
+        auto color = QColor::fromRgb(open_clank_accents[m_selection_accent]);
+        style_sheet += QStringLiteral("QLineEdit#LadybirdLocationEdit:active { selection-background-color: %1; selection-color: #16181d; }").arg(color.name());
+    }
     if (styleSheet() != style_sheet)
         setStyleSheet(style_sheet);
     m_is_updating_chrome_style = false;

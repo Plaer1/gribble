@@ -454,6 +454,12 @@ fn parse_filter_options<'a>(
     let mut result = vec![];
 
     for raw_option in raw_options.split(',') {
+        // uBlock Origin uses underscore-only padding between modifiers in long rules.
+        // Check the raw token so negated, valued and unknown options still fail closed.
+        if !raw_option.is_empty() && raw_option.bytes().all(|b| b == b'_') {
+            continue;
+        }
+
         // Check for negation: ~option
         let negation = raw_option.starts_with('~');
         let maybe_negated_option = raw_option.trim_start_matches('~');

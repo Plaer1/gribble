@@ -155,6 +155,7 @@ val webBuild by tasks.registering(Exec::class) {
     workingDir(webTools)
     inputs.files(fileTree(webTools) { exclude("node_modules/**") },
         desktop.resolve("UI/Qt/Theme.cpp"),
+        desktop.resolve("Libraries/LibWebCommon/WebView/ColorTheme.h"),
         desktop.resolve("Libraries/LibWeb/ContentBlocking/CosmeticScripts.cpp"), desktop.resolve("Libraries/LibWebView/Settings.cpp"),
         desktop.resolve("Base/res/ladybird/about-pages"), desktop.resolve("Base/res/ladybird/dark-appearance"), desktop.resolve("Base/res/ladybird/content-blocking"),
         desktop.resolve("Libraries/LibFetch/Rust/vendor/adblock-0.14.0/src/url_parser/public_suffix_list.dat"))

@@ -305,6 +305,9 @@ public:
     void handle_gamepad_disconnected(Gamepad::GamepadHandle);
 
     Gfx::Palette palette() const;
+    void set_open_clank_selection(bool);
+    void selection_extent_changed(bool collapsed);
+    Color selection_accent() const { return m_clank_selection ? m_selection_accent : Color::Transparent; }
     CSSPixelRect web_exposed_screen_area() const;
     CSSPixelRect web_exposed_available_screen_area() const;
     CSS::PreferredColorScheme preferred_color_scheme() const;
@@ -929,6 +932,9 @@ private:
     Optional<HTML::CrossProcessId> m_window_backdrop_document_id;
     Optional<JsonObject> m_website_background_preferences;
     GC::Ptr<WebsiteBackground> m_website_background;
+    bool m_clank_selection { false };
+    bool m_selection_extended { false };
+    Color m_selection_accent { Color::Transparent };
     bool m_website_background_low_motion { false };
 
     // The chain of containers above a document leaves this process at a hosted root, and the process holding the

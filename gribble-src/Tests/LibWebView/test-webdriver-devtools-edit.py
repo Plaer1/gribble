@@ -69,12 +69,34 @@ def run_test(binary, directory):
             edit(text, 'Changed');
         """)
         wait_for("document.getElementById('dom-tree').textContent.includes('Changed')")
+        script('''window.panel = id=>document.querySelector('[data-panel='+id+']').click()
+        panel('console')
+        document.querySelector('#console-input').value='const fixture = 40;\\nfixture + 2'
+        document.querySelector('#console-run').click()''')
+        wait_for("document.querySelector('.eval-result')?.textContent.includes('42')")
+        script("panel('sources')")
+        wait_for("document.querySelector('#sources-tree button')")
+        script("document.querySelector('#sources-tree button').click()")
+        wait_for("!document.querySelector('#source-actions').hidden")
+        script("document.querySelector('#source-edit').click()")
+        wait_for("document.querySelector('#source-draft')")
+        script("document.querySelector('#source-draft').value='window.unexpected = 1'")
+        command("window", {"handle": original})
+        assert script("return !window.unexpected")
+        command("window", {"handle": inspector})
+        script("panel('inspector');document.querySelector('#rail-toggle').click()")
+        assert script("return !document.querySelector('.side-pane').getClientRects().length")
+        script("document.querySelector('#rail-toggle').click()")
         command("window", {"handle": original})
         result = script("""
             const p = document.getElementById('sample');
             return [p.title, p.textContent, getComputedStyle(p).color, p.style.paddingTop, p.style.opacity];
         """)
         assert result == ["edited", "Changed", "rgb(0, 0, 255)", "9px", ""], result
+        command("url", {"url": "data:text/html,<p>replacement</p>"})
+        command("window", {"handle": inspector})
+        wait_for("document.querySelector('#dom-tree').textContent.includes('replacement')")
+        assert script("return !document.querySelector('#source-draft,.eval-result') && !row()")
     finally:
         if session:
             helpers["request"](port, "DELETE", f"/session/{session}")

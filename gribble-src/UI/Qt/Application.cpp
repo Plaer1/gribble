@@ -1230,9 +1230,9 @@ void Application::initialize_platform_actions(PageOptions const& options)
         if (auto* hub = HubConnection::the_if_connected())
             hub->send_settings_changes(settings);
     };
-    m_settings->on_private_force_dark_change = [](String const& host, Optional<bool> enabled) {
+    m_settings->on_private_force_dark_change = [this](String const& host, Optional<bool> enabled) {
         if (auto* hub = HubConnection::the_if_connected())
-            hub->async_set_private_force_dark_for_host(host, enabled);
+            hub->async_set_private_force_dark_for_host(host, enabled, m_settings->background_only_for_host(host, WebView::IsPrivate::Yes));
     };
 #if defined(LADYBIRD_HAS_SPARKLE)
     m_software_updater = SoftwareUpdater::create();
@@ -3913,95 +3913,112 @@ static bool is_devtools_panel_tab(Tab const& tab)
     return tab.url().serialize().starts_with_bytes("about:devtools"sv);
 }
 
-// The title rides along in the panel URL so the tab picker can show the bound tab on first paint,
-// before any bridge round-trip completes.
-static Optional<URL::URL> devtools_panel_url(u64 target_view_id, StringView title)
+// The remote service is shared. The inspector and its unsaved edits belong to a page.
+static Vector<QPointer<Tab>> s_pending_inspections;
+static bool s_check_last_panel_scheduled = false;
+
+static String inspector_owner(Tab const& tab)
 {
-    auto url = URL::Parser::basic_parse("about:devtools"sv);
-    if (!url.has_value())
-        return {};
-    if (target_view_id == 0)
-        return url;
-    if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}&title={}", target_view_id, URL::percent_encode(title)))); with_target.has_value())
-        return with_target;
-    return url;
+    if (auto identity = tab.view().logical_tab_identity(); identity.has_value())
+        return identity->incarnation;
+    return MUST(String::formatted("view-{}", tab.view().view_id()));
 }
 
-// One lifecycle for DevTools: the toggle opens the panel tab, and closing the panel tab toggles DevTools
-// off. The flag keeps the disable-driven close from toggling a second time.
-static bool s_devtools_enabled = false;
-
-// Set by open_devtools_inspector before DevTools is enabled, so the panel binds to the tab the user asked
-// for rather than whichever tab is active when the enable round-trip lands.
-static Optional<u64> s_pending_inspector_view_id;
-
-static void hook_panel_tab_for_auto_disable(Tab* panel_tab)
+static void show_inspector(BrowserWindow& window, Tab& target, bool follow)
 {
-    if (!panel_tab)
-        return;
-    QObject::connect(panel_tab, &QObject::destroyed, [] {
-        if (!s_devtools_enabled)
+    auto owner = inspector_owner(target);
+    auto prefix = MUST(String::formatted("about:devtools?owner={}&", owner));
+    auto& tabs = window.tab_widget();
+    Tab* panel = nullptr;
+    Tab* docked = nullptr;
+    window.for_each_tab([&](Tab& tab) {
+        if (!is_devtools_panel_tab(tab))
             return;
-        s_devtools_enabled = false;
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_toggle_devtools_enabled();
+        if (tab.url().serialize().starts_with_bytes(prefix))
+            panel = &tab;
+        if (tabs.is_tiled(tab))
+            docked = &tab;
     });
+
+    if (panel && tabs.is_tiled(*panel)) {
+        if (!follow)
+            window.activate_tab(window.tab_index(panel));
+        return;
+    }
+    if (!panel) {
+        auto url = URL::Parser::basic_parse(MUST(String::formatted("{}tab={}&title={}", prefix, target.view().view_id(), URL::percent_encode(ak_string_from_qstring(target.title())))));
+        if (!url.has_value())
+            return;
+        panel = window.try_new_tab_from_url(*url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+        if (!panel)
+            return;
+        QObject::connect(panel, &QObject::destroyed, qApp, [] {
+            if (s_check_last_panel_scheduled)
+                return;
+            s_check_last_panel_scheduled = true;
+            QTimer::singleShot(0, qApp, [] {
+                s_check_last_panel_scheduled = false;
+                if (!Application::the().devtools_port().has_value() || !s_pending_inspections.is_empty())
+                    return;
+                for (auto* widget : QApplication::topLevelWidgets()) {
+                    if (auto* other = as_if<BrowserWindow>(widget)) {
+                        bool has_panel = false;
+                        other->for_each_tab([&](Tab& tab) { has_panel |= is_devtools_panel_tab(tab); });
+                        if (has_panel)
+                            return;
+                    }
+                }
+                if (auto* hub = HubConnection::the_if_connected())
+                    hub->async_toggle_devtools_enabled();
+            });
+        });
+    }
+    // Swap just the tools leaf. Preserve the user's splitter tree and all other panes.
+    if (docked && tabs.is_tiled(target)) {
+        if (auto layout = tabs.tile_layout_snapshot(); layout.has_value()) {
+            for (auto& node : layout->nodes) {
+                if (node.tab == docked->session_tab_id())
+                    node.tab = panel->session_tab_id();
+            }
+            layout->focused_tab = follow ? target.logical_tab_id() : panel->logical_tab_id();
+            if (tabs.restore_tile_layout(*layout)) {
+                if (!follow)
+                    window.activate_tab(window.tab_index(panel));
+                return;
+            }
+        }
+    } else if (tabs.add_tab_to_tile_group(*panel, Qt::Horizontal, &target)) {
+        if (follow)
+            window.activate_tab(window.tab_index(&target));
+        return;
+    }
+    window.statusBar()->showMessage(QObject::tr("DevTools is open in a separate tab. Remove a pane to dock it."), 5000);
 }
 
 void Application::did_enable_devtools(u16 port)
 {
     m_devtools_port = port;
-    s_devtools_enabled = true;
     update_devtools_action(true);
     for (auto* widget : QApplication::topLevelWidgets()) {
         if (auto* window = as_if<BrowserWindow>(widget))
             window->on_devtools_enabled();
     }
-    if (!m_active_window)
-        return;
-
-    // An existing panel is reused rather than opening a second one.
-    Tab* existing_panel = nullptr;
-    m_active_window->for_each_tab([&](Tab& tab) {
-        if (!existing_panel && is_devtools_panel_tab(tab))
-            existing_panel = &tab;
-    });
-    if (existing_panel) {
-        hook_panel_tab_for_auto_disable(existing_panel);
+    auto requests = exchange(s_pending_inspections, {});
+    if (requests.is_empty()) {
+        if (active_tab() && !is_devtools_panel_tab(*active_tab()))
+            open_devtools_inspector();
         return;
     }
-
-    // The panel opens as a new tab tiled to the right of the tab it will inspect.
-    auto* previous_tab = m_active_window->current_tab();
-    u64 target_view_id = 0;
-    if (s_pending_inspector_view_id.has_value()) {
-        target_view_id = *s_pending_inspector_view_id;
-        s_pending_inspector_view_id.clear();
-    } else if (previous_tab && previous_tab->is_loaded()) {
-        target_view_id = previous_tab->view().view_id();
+    for (auto const& target : requests) {
+        if (target && target->is_loaded() && !is_devtools_panel_tab(*target))
+            open_devtools_inspector(target->view().view_id());
     }
-    String target_title;
-    m_active_window->for_each_tab([&](Tab& tab) {
-        if (target_title.is_empty() && tab.is_loaded() && tab.view().view_id() == target_view_id)
-            target_title = ak_string_from_qstring(tab.title());
-    });
-    if (target_title.is_empty() && previous_tab)
-        target_title = ak_string_from_qstring(previous_tab->title());
-
-    auto panel_url = devtools_panel_url(target_view_id, target_title);
-    if (!panel_url.has_value())
-        return;
-
-    auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
-    hook_panel_tab_for_auto_disable(panel_tab);
-    if (panel_tab && previous_tab && panel_tab != previous_tab)
-        m_active_window->tab_widget().add_tab_to_tile_group(*panel_tab, Qt::Horizontal, previous_tab);
 }
 
 void Application::did_disable_devtools()
 {
     // Cleared before closing the panel tab so the tab's destruction does not toggle DevTools back on.
-    s_devtools_enabled = false;
+    s_pending_inspections.clear();
     m_devtools_port = {};
     update_devtools_action(false);
     for (auto* widget : QApplication::topLevelWidgets()) {
@@ -4047,51 +4064,46 @@ void Application::update_cpu_painting_bars() const
     }
 }
 
-void Application::open_devtools_inspector(Optional<u64> target_view_id) const
+void Application::open_devtools_inspector(Optional<u64> target_view_id, bool follow) const
 {
-    if (!m_active_window)
-        return;
-
-    u64 target = target_view_id.value_or(0);
-    if (target == 0) {
-        if (auto* tab = m_active_window->current_tab(); tab && tab->is_loaded())
-            target = tab->view().view_id();
+    auto* window = m_active_window;
+    auto* target = window ? window->current_tab() : nullptr;
+    if (target_view_id.has_value()) {
+        target = nullptr;
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            auto* candidate = as_if<BrowserWindow>(widget);
+            if (!candidate)
+                continue;
+            candidate->for_each_tab([&](Tab& tab) {
+                if (tab.view().view_id() == *target_view_id) {
+                    target = &tab;
+                    window = candidate;
+                }
+            });
+            if (target)
+                break;
+        }
     }
-
-    if (!s_devtools_enabled) {
-        // Enable DevTools; did_enable_devtools opens the panel bound to the stashed target.
-        if (target != 0)
-            s_pending_inspector_view_id = target;
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_toggle_devtools_enabled();
+    if (!target || !target->is_loaded())
         return;
-    }
-
-    // Reuse the existing panel tab (never a second one): focus it and reload it to the Inspector landing
-    // state — the Inspector tool tab active, bound to the target tab, no node preselected.
-    String target_title;
-    Tab* panel = nullptr;
-    m_active_window->for_each_tab([&](Tab& tab) {
-        if (!panel && is_devtools_panel_tab(tab))
-            panel = &tab;
-        if (target_title.is_empty() && tab.is_loaded() && tab.view().view_id() == target)
-            target_title = ak_string_from_qstring(tab.title());
-    });
-
-    auto panel_url = devtools_panel_url(target, target_title);
-    if (!panel_url.has_value())
-        return;
-
-    if (panel) {
-        if (auto index = m_active_window->tab_index(panel); index >= 0)
-            m_active_window->activate_tab(index);
-        panel->navigate(*panel_url);
+    if (is_devtools_panel_tab(*target)) {
+        if (!follow && !target_view_id.has_value())
+            window->request_to_close_tab(window->tab_index(target));
         return;
     }
-
-    // No panel tab even though DevTools is on (unexpected with auto-close): open one.
-    auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
-    hook_panel_tab_for_auto_disable(panel_tab);
+    if (!m_devtools_port.has_value()) {
+        if (follow)
+            return;
+        if (auto* hub = HubConnection::the_if_connected()) {
+            bool first = s_pending_inspections.is_empty();
+            if (!s_pending_inspections.contains_slow(QPointer<Tab>(target)))
+                s_pending_inspections.append(QPointer<Tab>(target));
+            if (first)
+                hub->async_toggle_devtools_enabled();
+        }
+        return;
+    }
+    show_inspector(*window, *target, follow);
 }
 
 void Application::on_recently_closed_entries_changed() const

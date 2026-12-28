@@ -5707,6 +5707,19 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
         return;
     }
 
+    // A managed inspector is a second live tab, with its own drafts. Move it
+    // through the normal verified transfer path after its owner has moved.
+    QPointer<Tab> companion;
+    if (tab->is_loaded() && !tab->url().serialize().starts_with_bytes("about:devtools"sv)) {
+        if (auto identity = tab->view().logical_tab_identity(); identity.has_value()) {
+            auto prefix = MUST(String::formatted("about:devtools?owner={}&", identity->incarnation));
+            for_each_tab([&](Tab& candidate) {
+                if (candidate.url().serialize().starts_with_bytes(prefix))
+                    companion = &candidate;
+            });
+        }
+    }
+    bool redock = companion && m_tabs_container->is_tiled(*companion) && m_tabs_container->is_tiled(*tab);
     if (!source_snapshot.tiling.has_value() && m_tabs_container->tile_layout_snapshot().has_value())
         m_tabs_container->clear_tile_layout();
     if (target_tile_layout_was_cleared)
@@ -5753,6 +5766,19 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
     target_window.m_tabs_container->refresh_current_tab_bindings();
     source_signals.unblock();
     target_signals.unblock();
+    if (companion) {
+        QTimer::singleShot(0, this, [this, destination = QPointer<BrowserWindow>(&target_window), page = QPointer<Tab>(tab), companion, redock] {
+            if (!destination || !page || !companion || destination->tab_index(page) < 0 || tab_index(companion) < 0)
+                return;
+            move_tab_to_window(tab_index(companion), *destination, destination->tab_count(), Web::HTML::ActivateTab::No);
+            if (destination->tab_index(companion) < 0) {
+                statusBar()->showMessage(QObject::tr("DevTools stayed in this window. The inspected tab has moved."), 5000);
+                return;
+            }
+            if (redock && destination->current_tab() == page && page->is_loaded())
+                Application::the().open_devtools_inspector(page->view().view_id(), true);
+        });
+    }
     if (tab_count() == 0)
         close();
 }
@@ -6495,6 +6521,20 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     return true;
 }
 
+static bool pinned_for_automatic_sleep(WebView::TabModel const& model, Tab const& tab)
+{
+    auto const* record = model.tab(tab.logical_tab_id());
+    if (!record || tab.is_pinned() || record->pinned)
+        return true;
+    for (auto parent = record->parent_stack; parent.has_value();) {
+        auto const* stack = model.stack(*parent);
+        if (!stack || stack->pinned)
+            return true;
+        parent = stack->parent_stack;
+    }
+    return false;
+}
+
 // A discarded tab stands in the tab strip as one that a restored session hasn't loaded yet, which it is replaced with.
 // Closing the tab's view closes its pages, and so lets the processes that hosted them exit if they host nothing else.
 void BrowserWindow::discard_tab(Tab& tab)
@@ -6504,7 +6544,8 @@ void BrowserWindow::discard_tab(Tab& tab)
     //     reviews a report would lose the report, which only its page holds, and one with an unfinished edit of its
     //     address would lose the edit.
     auto index = tab_index(&tab);
-    if (index < 0 || &tab == m_current_tab || tab.is_pinned() || tab.is_in_report_review() || tab.location_edit_with_parked_editing()) {
+    if (index < 0 || &tab == m_current_tab || pinned_for_automatic_sleep(m_session->tab_model(), tab)
+        || tab.is_in_report_review() || tab.location_edit_with_parked_editing()) {
         tab.view().decline_discard();
         return;
     }
@@ -9858,7 +9899,7 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
     if (tab == m_current_tab || model.active_tab(m_logical_window_id) == id
         || m_tabs_container->visible_tile_tab_ids().contains_slow(id))
         return Reason::Active;
-    if (request == HibernationRequest::Automatic && record->pinned)
+    if (request == HibernationRequest::Automatic && pinned_for_automatic_sleep(model, *tab))
         return Reason::Pinned;
     if (record->keep_awake)
         return Reason::KeepAwake;
@@ -9872,7 +9913,9 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
     }
     if (Application::settings().is_hibernation_site_excluded(record->url))
         return Reason::KeepAwake;
-    if (tab->view().tab_indicator_visible(WebView::TabIndicator::PlayingAudio))
+    // The mixer reports playback before tab muting. The speaker icon can lag that signal.
+    if ((request == HibernationRequest::Automatic && tab->view().is_playing_audio())
+        || tab->view().tab_indicator_visible(WebView::TabIndicator::PlayingAudio))
         return Reason::Audible;
     if (tab->has_capture_permission_activity())
         return Reason::Capturing;
@@ -10372,7 +10415,10 @@ void BrowserWindow::run_automatic_hibernation()
     Vector<WebView::SessionTabId> live_ids;
     auto visible_tile_ids = m_tabs_container->visible_tile_tab_ids();
     for (auto const& entry : m_logical_id_by_tab) {
-        if (entry.key == m_current_tab)
+        // Protected tabs must not consume the per-tick budget ahead of eligible tabs.
+        auto const* tab = entry.key;
+        if (tab == m_current_tab || !tab->is_loaded() || pinned_for_automatic_sleep(m_session->tab_model(), *tab)
+            || tab->view().is_playing_audio())
             continue;
         live_ids.append(entry.value);
     }

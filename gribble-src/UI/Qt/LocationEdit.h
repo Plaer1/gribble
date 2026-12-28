@@ -240,6 +240,8 @@ private:
     };
     Optional<ParkedEditingSession> m_parked_editing_session;
     bool m_has_user_edited_hidden_url { false };
+    int m_selection_accent { -1 };
+    bool m_selection_active { false };
     bool m_is_updating_chrome_style { false };
     bool m_is_updating_field_hover { false };
     bool m_has_pending_chrome_style_update { false };

@@ -289,6 +289,7 @@ class UserSettings(context: Context) {
     var defaultZoom by text("defaultZoom","100")
     internal var siteTextSizes by text("siteTextSizes","{}")
     internal var privateTextSizes by mutableStateOf(emptyMap<String,Int>())
+    internal var privateBackgroundOnly by mutableStateOf(emptySet<String>())
     internal var privateDarkChoices by mutableStateOf(emptyMap<String,Boolean>())
     var customSearch by text("customSearch","")
     var imageEngine by text("imageEngine","")
@@ -309,6 +310,9 @@ class UserSettings(context: Context) {
     var backgroundLinks by flag("backgroundLinks")
     var commandOrder by text("commandOrder","")
     var hiddenCommands by text("hiddenCommands","")
+    var videoSharpen by flag("videoSharpen", true)
+    var videoBlend by flag("videoBlend")
+    var displayRate by text("displayRate", "0")
     var suspendHidden by flag("suspendHidden")
     var autoplayPolicy by text("autoplayPolicy",if (prefs.getBoolean("autoplay",false)) "allow-audio-and-video" else "block-audio")
     var images by flag("images",true)
@@ -320,10 +324,10 @@ class UserSettings(context: Context) {
     var showBand by flag("showBand",true)
     var showProgress by flag("showProgress",true)
     var radius by text("radius","264")
-    var radialLabels by flag("radialLabels",true)
+    var radialLabels by flag("radialLabels",false)
     var radialReverse by flag("radialReverse")
     val radialCommands: List<String> get() {
-        val defaults = listOf("Open","Copy","Back","Reload","Bookmark","Share","New tab","Close tab","Theme","Find")
+        val defaults = listOf("Open","Copy","Copy without tracking","Back","Reload","Bookmark","Share","New tab","Close tab","Theme","Find","Hide element","Tabs","Page tools","Library")
         return (commandOrder.split(",").filter { it in defaults } + defaults).distinct()
     }
     fun visibleCommands(available: List<String>): List<String> {
@@ -349,8 +353,12 @@ class UserSettings(context: Context) {
     var dynamicRules by text("dynamicRules","")
     var subscriptions by text("subscriptions","[]")
     var automaticConnections by flag("automaticConnections",true)
-    var autoFilters by flag("autoFilters")
-    var lastFilterCheck by text("lastFilterCheck","0")
+    // An explicitly empty list means the user removed their last subscription.
+    internal var pendingFilters by text("pendingFilters", "")
+    internal val needsDefaultFilters get() = starterFilters && (pendingFilters.isNotEmpty() && pendingFilters != "[]" || !prefs.contains("subscriptions"))
+    internal val filterResources by lazy { assets.open("filter-resources.json").use { it.readBytes() } }
+    var autoFilters by flag("autoFilters", !prefs.contains("subscriptions") || pendingFilters.isNotEmpty())
+    var filterRetryAt by text("filterRetryAt","0")
     var starterFilters by flag("starterFilters",true)
     var cosmeticFilters by flag("cosmeticFilters",true)
     var ignoreGeneric by flag("ignoreGeneric")
@@ -365,6 +373,11 @@ class UserSettings(context: Context) {
     var compact by flag("compact")
     var customEdges by flag("customEdges")
     var roundness by text("roundness","50")
+    // Retired Ladybird keys fall back without replacing a saved custom scene.
+    init {
+        if (prefs.getString("colorTheme", null) in setOf("neutral", "harbor", "glacier", "lagoon", "moss", "saffron", "cherry", "blossom"))
+            prefs.edit().putString("colorTheme", "open-clank").apply()
+    }
     var colorTheme by text("colorTheme","open-clank")
         private set
     var reducedEmojis by flag("reducedEmojis",true)
@@ -397,7 +410,44 @@ class UserSettings(context: Context) {
     var closeSide by text("closeSide","right")
     var inlineTabAddress by flag("inlineTabAddress")
     var doubleTapTab by text("doubleTapTab","rename")
-    var phoneTabs by text("phoneTabs","bottom")
+    private var savedPhoneTabs by text("phoneTabs", "")
+    var phoneTabs: String
+        get() = savedPhoneTabs.ifEmpty { "bottom" }
+        set(value) {
+            savedPhoneTabs = value
+            phoneToolbarLayout = "legacy"
+        }
+    var phoneToolbarLayout by text("phoneToolbarLayout", "legacy")
+    val effectivePhoneLayout: String
+        get() = when (phoneToolbarLayout) {
+            "bottom-dual", "top-single", "bottom-single", "split", "top-strip", "traditional" -> phoneToolbarLayout
+            else -> when (savedPhoneTabs) {
+                "top" -> "legacy-top"
+                "bottom" -> "legacy-bottom"
+                "sheet" -> "legacy-sheet"
+                else -> "bottom-dual"
+            }
+        }
+    var phoneAction1 by text("phoneAction1", "back")
+    var phoneAction2 by text("phoneAction2", "forward")
+    var phoneAction3 by text("phoneAction3", "new-tab")
+    var phoneAction4 by text("phoneAction4", "tabs")
+    var phoneAction5 by text("phoneAction5", "menu")
+    val phoneActions: List<String>
+        get() = listOf(phoneAction1, phoneAction2, phoneAction3, phoneAction4, phoneAction5)
+
+    fun setPhoneAction(index: Int, action: String) {
+        val actions = phoneActions.toMutableList()
+        val previousIndex = actions.indexOf(action)
+        if (previousIndex >= 0)
+            actions[previousIndex] = actions[index]
+        actions[index] = action
+        phoneAction1 = actions[0]
+        phoneAction2 = actions[1]
+        phoneAction3 = actions[2]
+        phoneAction4 = actions[3]
+        phoneAction5 = actions[4]
+    }
     var wideTabs by text("railSide","bottom")
     var horizontalAlignment by text("horizontalTabAlignment","left")
     var reserveTabCloseSpace by flag("reserveTabCloseSpace")
@@ -439,6 +489,7 @@ class UserSettings(context: Context) {
     var darkEnabled by flag("darkEnabled")
     var websiteScheme by text("websiteScheme","system")
     var darkOptions by text("darkOptions", org.gribble.browser.engine.AppearancePolicy.defaults)
+    var backgroundOnlyHosts by text("backgroundOnlyHosts", "{}")
     var darkOverrides by text("darkOverrides", "{}")
     var elementStyles by text("elementStyles","{}")
     var loadingWallpaper by flag("loadingWallpaper",true)

@@ -224,8 +224,20 @@ static double sanitized_display_refresh_rate(double refresh_rate)
 struct ApplicationSettingsObserver final : public SettingsObserver {
     AK_ALLOC_WITH_KMALLOC;
 
+    bool vsync { Application::settings().appearance().vsync };
+    u32 fps_cap { Application::settings().appearance().fps_cap };
+
     virtual void appearance_changed() override
     {
+        auto const& appearance = Application::settings().appearance();
+        if (vsync != appearance.vsync || fps_cap != appearance.fps_cap) {
+            vsync = appearance.vsync;
+            fps_cap = appearance.fps_cap;
+            ViewImplementation::for_each_view([](ViewImplementation& view) {
+                view.update_frame_pacing();
+                return IterationDecision::Continue;
+            });
+        }
         Application::the().appearance_changed({});
     }
 
@@ -4221,6 +4233,13 @@ void Application::update_compositor_display_metadata(Web::CompositorContextId co
         return;
     VERIFY(m_compositor_client);
 
+    // A context without a display uses the compositor's independent timer. Keep
+    // the view's real display and rate intact for monitor moves and re-enabling VSync.
+    auto const& appearance = m_settings->appearance();
+    if (!appearance.vsync) {
+        display_id.clear();
+        refresh_rate = appearance.timer_rate();
+    }
     m_compositor_client->async_set_display_metadata(context_id, display_id, sanitized_display_refresh_rate(refresh_rate), high_dynamic_range_headroom);
 }
 
@@ -6742,9 +6761,6 @@ void Application::update_website_color_scheme()
 BrowserUIPresentation Application::browser_ui_presentation() const
 {
     auto const& appearance = m_settings->appearance();
-    auto browser_ui_theme = WebView::BrowserUITheme::Default;
-    if (appearance.color_theme == WebView::ColorTheme::OpenClank)
-        browser_ui_theme = WebView::BrowserUITheme::OpenClank;
     Optional<String> browser_background_json;
     if (appearance.new_tab_background.has_value()) {
         auto const& background = *appearance.new_tab_background;
@@ -6766,7 +6782,7 @@ BrowserUIPresentation Application::browser_ui_presentation() const
         .font_size = appearance.browser_font_size,
         .density = appearance.density,
         .compact_tab_titles = appearance.compact_tab_titles,
-        .theme = browser_ui_theme,
+        .theme = appearance.color_theme,
         .browser_background_json = move(browser_background_json),
         .chrome_roundness = appearance.effective_chrome_roundness(),
         .low_motion = appearance.low_motion,

@@ -1,5 +1,6 @@
 package org.gribble.browser
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
@@ -20,25 +21,52 @@ import org.gribble.browser.engine.scheduleFields
 import org.gribble.browser.design.Design
 import org.gribble.browser.model.BrowserModel
 import org.gribble.browser.ui.AdaptiveBrowserRoot
+import java.net.URI
+import java.net.URISyntaxException
+
+// Validate external input before handing either launch path to the browser.
+// Upgrade the scheme and HTTP default port so encoded path, query, and fragment bytes survive.
+internal fun incomingWebLink(raw: String?): String? {
+    if (raw == null) return null
+    val uri = try {
+        URI(raw)
+    } catch (_: URISyntaxException) {
+        return null
+    }
+    if (uri.host.isNullOrBlank() || uri.rawUserInfo != null || uri.port !in -1..65535 || uri.port == 0)
+        return null
+    return when {
+        uri.scheme.equals("https", ignoreCase = true) -> raw
+        uri.scheme.equals("http", ignoreCase = true) -> {
+            val authority = uri.rawAuthority ?: return null
+            val hostAndPort = if (uri.port == 80) authority.substringBeforeLast(':') else authority
+            "https://$hostAndPort" + raw.removePrefix("${uri.scheme}://$authority")
+        }
+        else -> null
+    }
+}
 
 class MainActivity : ComponentActivity() {
 
     private val model by viewModels<BrowserModel>()
+    private val filePicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
+        model.engine.uploads.result(it)
+    }
     internal val pairingAlarms by lazy { PairingAlarms(this) }
-    private fun acceptLink(intent: android.content.Intent) {
-        val uri = intent.data ?: return
-        if (intent.action == android.content.Intent.ACTION_VIEW && uri.scheme == "https" && !uri.host.isNullOrBlank()) {
-            model.newTab(uri.toString())
-        }
+
+    private fun acceptLink(intent: Intent) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        model.newTab(incomingWebLink(intent.dataString) ?: return)
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         acceptLink(intent)
     }
 
     override fun onStart() {
         super.onStart()
+        model.engine.uploads.launch = { filePicker.launch(it) }
         model.engine.access.foreground = {
             model.openPage == org.gribble.browser.model.ChromePage.None &&
                 model.tabControls.cycle.isEmpty() && model.tabControls.pending == null && model.tabControls.previewing == null && !model.showTabsSheet && !model.showMenu && model.pendingDownload == null &&
@@ -84,6 +112,7 @@ class MainActivity : ComponentActivity() {
         model.newTabFocus = null
         model.tabControls.previewing=null
         model.tabControls.end()
+        model.engine.uploads.launch = null
         model.engine.access.foreground = { false }
         model.engine.access.cancel()
         model.saveSession()
@@ -110,6 +139,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             val browserModel = model
             val prefs = model.settings
+            androidx.compose.runtime.LaunchedEffect(prefs.displayRate) {
+                val rate = prefs.displayRate.toIntOrNull()?.takeIf { it in 1..240 } ?: 0
+                window.attributes = window.attributes.apply { preferredRefreshRate = rate.toFloat() }
+            }
+            androidx.compose.runtime.LaunchedEffect(prefs.autoFilters, prefs.automaticConnections, prefs.blockContent, prefs.starterFilters) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    while (true) {
+                        model.filterLists.checkForUpdates()
+                        kotlinx.coroutines.delay(15 * 60_000L)
+                    }
+                }
+            }
+            androidx.compose.runtime.LaunchedEffect(prefs.colorTheme) {
+                model.engine.refreshAppearance()
+            }
             val schedule = androidx.compose.runtime.remember(prefs.darkOptions) { org.json.JSONObject(prefs.darkOptions) }
             val intervalDays = schedule.getJSONObject("updates").getInt("intervalDays")
             androidx.compose.runtime.LaunchedEffect(prefs.allowDataChecks, prefs.automaticConnections, intervalDays) {
@@ -169,7 +213,7 @@ class MainActivity : ComponentActivity() {
                     org.gribble.browser.ui.shared.TabDialogs(model)
                     org.gribble.browser.ui.pages.SiteAccessPrompt(model)
                     model.pendingDownload?.let { (url, name) ->
-                        DownloadPrompt(url, name) { model.pendingDownload = null }
+                        DownloadPrompt(url, name, model.engine.blobs.pending, model::dismissDownload)
                     }
                 }
             }

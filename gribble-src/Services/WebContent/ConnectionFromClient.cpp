@@ -49,6 +49,7 @@
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/CSS/DevToolsStyleSheet.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/CookieStore/CookieStore.h>
@@ -2670,6 +2671,22 @@ void ConnectionFromClient::request_style_sheet_source(Web::PageId page_id, Web::
     }
 }
 
+void ConnectionFromClient::edit_style_sheet(Web::PageId page_id, JsonValue edit, IPC::Reply<JsonValue> reply)
+{
+    auto page = this->page(page_id);
+    if (page.has_value() && page->has_devtools_client() && edit.is_object()) {
+        if (auto document = page->page().local_traversable()->active_document()) {
+            reply(Web::CSS::devtools_edit_style_sheet(*document, edit.as_object()));
+            return;
+        }
+    }
+    JsonObject result;
+    if (edit.is_object())
+        result.set("requestId"sv, edit.as_object().get_u64("requestId"sv).value_or(0));
+    result.set("error"sv, "The inspected document is no longer available."sv);
+    reply(move(result));
+}
+
 void ConnectionFromClient::list_devtools_sources(Web::PageId page_id, IPC::Reply<Vector<Web::HTML::ScriptRegistryDescription>> reply)
 {
     auto page = this->page(page_id);
@@ -2936,39 +2953,57 @@ void ConnectionFromClient::get_dom_node_inner_html(Web::PageId, Web::UniqueNodeI
     reply(html.to_utf8_but_should_be_ported_to_utf16());
 }
 
-void ConnectionFromClient::get_dom_node_outer_html(Web::PageId, Web::UniqueNodeID node_id, IPC::Reply<String> reply)
+static Web::DOM::Node* connected_devtools_node(Optional<PageClient&> target, Web::UniqueNodeID id)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node)
+    auto* node = Web::DOM::Node::from_unique_id(id);
+    if (!target.has_value() || !node || !node->is_connected() || &node->document().page() != &target->page())
+        return nullptr;
+    return node;
+}
+
+void ConnectionFromClient::get_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<String> reply)
+{
+    auto* dom_node = connected_devtools_node(page(page_id), node_id);
+    if (!dom_node) {
+        reply({});
         return;
+    }
 
     Utf16String html;
 
     if (dom_node->is_element()) {
         auto const& element = static_cast<Web::DOM::Element const&>(*dom_node);
-        html = element.outer_html().release_value();
+        html = element.outer_html().value_or(Utf16String {});
     } else if (dom_node->is_text() || dom_node->is_comment()) {
         auto const& character_data = static_cast<Web::DOM::CharacterData const&>(*dom_node);
         html = character_data.data();
     } else {
+        reply({});
         return;
     }
 
     reply(html.to_utf8_but_should_be_ported_to_utf16());
 }
 
-void ConnectionFromClient::set_dom_node_outer_html(Web::PageId, Web::UniqueNodeID node_id, String html, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
+void ConnectionFromClient::set_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id, String html, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node) {
+    auto* dom_node = connected_devtools_node(page(page_id), node_id);
+    if (!dom_node || !dom_node->parent() || dom_node->parent()->is_document()) {
         reply({});
         return;
     }
 
     if (dom_node->is_element()) {
         auto& element = static_cast<Web::DOM::Element&>(*dom_node);
-        auto completed_normally = element.set_outer_html(Utf16String::from_utf8(html));
-        VERIFY(completed_normally);
+        GC::Ptr<Web::DOM::Node> parent = element.parent();
+        GC::Ptr<Web::DOM::Node> previous = element.previous_sibling();
+        if (!element.set_outer_html(Utf16String::from_utf8(html))) {
+            reply({});
+            return;
+        }
+        auto* replacement = previous ? previous->next_sibling() : parent->first_child();
+        reply(replacement ? replacement->unique_id() : parent->unique_id());
+        return;
     } else if (dom_node->is_text() || dom_node->is_comment()) {
         auto& character_data = static_cast<Web::DOM::CharacterData&>(*dom_node);
         character_data.set_data(Utf16String::from_utf8(html));
@@ -2994,16 +3029,21 @@ void ConnectionFromClient::set_dom_node_text(Web::PageId, Web::UniqueNodeID node
     reply(character_data.unique_id());
 }
 
-void ConnectionFromClient::set_dom_node_tag(Web::PageId, Web::UniqueNodeID node_id, Utf16FlyString name, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
+void ConnectionFromClient::set_dom_node_tag(Web::PageId page_id, Web::UniqueNodeID node_id, Utf16FlyString name, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node || !dom_node->is_element() || !dom_node->parent()) {
+    auto* dom_node = connected_devtools_node(page(page_id), node_id);
+    if (!dom_node || !dom_node->parent() || dom_node->parent()->is_document() || !dom_node->is_element()) {
         reply({});
         return;
     }
 
     auto& element = static_cast<Web::DOM::Element&>(*dom_node);
-    auto new_element = Web::DOM::create_element(element.document(), move(name), element.namespace_uri(), element.prefix(), element.is_value()).release_value_but_fixme_should_propagate_errors();
+    auto created = Web::DOM::create_element(element.document(), move(name), element.namespace_uri(), element.prefix(), element.is_value());
+    if (created.is_exception()) {
+        reply({});
+        return;
+    }
+    auto new_element = created.release_value();
 
     element.for_each_attribute([&](Web::DOM::Attr const& attribute) {
         new_element->set_attribute_value(attribute.local_name(), attribute.value(), attribute.prefix(), attribute.namespace_uri());
@@ -3014,7 +3054,10 @@ void ConnectionFromClient::set_dom_node_tag(Web::PageId, Web::UniqueNodeID node_
         MUST(new_element->append_child(*child_node));
     }
 
-    element.parent()->replace_child(*new_element, element).release_value_but_fixme_should_propagate_errors();
+    if (!element.parent() || element.parent()->replace_child(*new_element, element).is_exception()) {
+        reply({});
+        return;
+    }
     reply(new_element->unique_id());
 }
 
@@ -3061,10 +3104,10 @@ void ConnectionFromClient::replace_dom_node_attribute(Web::PageId, Web::UniqueNo
     reply(element.unique_id());
 }
 
-void ConnectionFromClient::create_child_element(Web::PageId, Web::UniqueNodeID node_id, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
+void ConnectionFromClient::create_child_element(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node) {
+    auto* dom_node = connected_devtools_node(page(page_id), node_id);
+    if (!dom_node || !dom_node->is_element()) {
         reply({});
         return;
     }
@@ -3075,12 +3118,12 @@ void ConnectionFromClient::create_child_element(Web::PageId, Web::UniqueNodeID n
     reply(element->unique_id());
 }
 
-void ConnectionFromClient::insert_dom_node_before(Web::PageId, Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
+void ConnectionFromClient::insert_dom_node_before(Web::PageId page_id, Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
+    auto* dom_node = connected_devtools_node(page(page_id), node_id);
     auto* parent_dom_node = Web::DOM::Node::from_unique_id(parent_node_id);
 
-    if (!dom_node || !parent_dom_node) {
+    if (!dom_node || !dom_node->parent() || dom_node->parent()->is_document() || !parent_dom_node || !parent_dom_node->is_element() || !parent_dom_node->is_connected() || &parent_dom_node->document() != &dom_node->document()) {
         reply({});
         return;
     }
@@ -3095,14 +3138,17 @@ void ConnectionFromClient::insert_dom_node_before(Web::PageId, Web::UniqueNodeID
         }
     }
 
-    parent_dom_node->insert_before(*dom_node, sibling_dom_node);
+    if (parent_dom_node->pre_insert(*dom_node, sibling_dom_node).is_exception()) {
+        reply({});
+        return;
+    }
     reply(dom_node->unique_id());
 }
 
-void ConnectionFromClient::clone_dom_node(Web::PageId, Web::UniqueNodeID node_id, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
+void ConnectionFromClient::clone_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node || !dom_node->parent_node()) {
+    auto* dom_node = connected_devtools_node(page(page_id), node_id);
+    if (!dom_node || !dom_node->parent() || dom_node->parent()->is_document()) {
         reply({});
         return;
     }
@@ -3115,18 +3161,8 @@ void ConnectionFromClient::clone_dom_node(Web::PageId, Web::UniqueNodeID node_id
 
 void ConnectionFromClient::remove_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<Optional<Web::UniqueNodeID>> reply)
 {
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto active_document = page->page().local_traversable()->active_document();
-    if (!active_document) {
-        reply({});
-        return;
-    }
-
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node) {
+    auto* dom_node = connected_devtools_node(page(page_id), node_id);
+    if (!dom_node || !dom_node->parent() || dom_node->parent()->is_document()) {
         reply({});
         return;
     }
@@ -5203,8 +5239,8 @@ void ConnectionFromClient::set_browser_ui_document_presentation(
 void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme, Optional<String> browser_background_json, u8 chrome_roundness, bool low_motion)
 {
     VERIFY(density <= to_underlying(WebView::BrowserUIDensity::Compact));
-    if (theme > to_underlying(WebView::BrowserUITheme::OpenClank))
-        theme = to_underlying(WebView::BrowserUITheme::Default);
+    if (theme > to_underlying(WebView::ColorTheme::OpenClank))
+        theme = to_underlying(WebView::ColorTheme::Neutral);
     if (font_size.has_value() && (*font_size < 10 || *font_size > 24))
         font_size.clear();
     if (font_family.has_value() && (font_family->is_empty() || font_family->bytes().size() > 128))
@@ -5219,7 +5255,7 @@ void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_fam
         .font_size = font_size,
         .density = static_cast<WebView::BrowserUIDensity>(density),
         .compact_tab_titles = compact_tab_titles,
-        .theme = static_cast<WebView::BrowserUITheme>(theme),
+        .theme = static_cast<WebView::ColorTheme>(theme),
         .browser_background_json = move(browser_background_json),
         .chrome_roundness = chrome_roundness,
         .low_motion = low_motion,

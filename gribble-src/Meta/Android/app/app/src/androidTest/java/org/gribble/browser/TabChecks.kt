@@ -1,12 +1,17 @@
 package org.gribble.browser
 
 import android.app.Application
+import org.gribble.browser.data.withoutTracking
 import org.gribble.browser.model.BrowserModel
 import org.gribble.browser.ui.pages.searchableSections
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal fun tabChecks(app: Application) {
+    check(withoutTracking("https://a.org?%75tm_x=a&x=+&x=%20#f") == "https://a.org?x=+&x=%20#f")
+    for (safe in listOf("https://a.org?utm_x=a&sig=x", "https://a.org#?gclid=y", "https://a.org?%xx&gclid=y"))
+        check(withoutTracking(safe) == safe)
+    check(searchableSections(emptyList(),false).any { it.match("fps") && it.title=="Display and video" })
     val model=BrowserModel(app)
     val controls=model.tabControls
     val settings=model.settings

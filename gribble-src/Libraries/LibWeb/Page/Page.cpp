@@ -11,7 +11,9 @@
 #include <AK/Base64.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonArray.h>
+#include <AK/Random.h>
 #include <AK/SourceLocation.h>
+#include <LibWebCommon/Appearance/OpenClankAccents.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/TemporaryChange.h>
@@ -1618,6 +1620,28 @@ void Page::set_document_uses_window_backdrop(DOM::Document& document, bool enabl
     navigable->report_hosted_state();
 }
 
+void Page::set_open_clank_selection(bool enabled)
+{
+    if (exchange(m_clank_selection, enabled) == enabled)
+        return;
+    if (enabled && m_selection_extended) {
+        m_selection_extended = false;
+        selection_extent_changed(false);
+    }
+}
+
+void Page::selection_extent_changed(bool collapsed)
+{
+    // Pick once as the selection opens, never on drag updates or repaints.
+    if (exchange(m_selection_extended, !collapsed) || collapsed || !m_clank_selection)
+        return;
+    auto const& accents = Ladybird::open_clank_accents;
+    auto index = get_random_uniform(accents.size());
+    if (Color::from_bgrx(accents[index]) == m_selection_accent)
+        index = (index + 1 + get_random_uniform(accents.size() - 1)) % accents.size();
+    m_selection_accent = Color::from_bgrx(accents[index]);
+}
+
 void Page::set_website_background_preferences(Optional<String> configuration, bool low_motion)
 {
     Optional<JsonObject> preferences;
@@ -1721,9 +1745,9 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         auto roots = local_roots();
         is_preferred_scheme_owner = !roots.is_empty() && roots[0].ptr() == &navigable;
     }
-    auto clear_document_appearance = [&] {
+    auto clear_document_appearance = [&](bool keep_background = false) {
         document->set_applied_light_skin({});
-        if (is_top_level) {
+        if (is_top_level && !keep_background) {
             clear_website_background();
             // The browser UI presenter owns trusted about: documents independently.
             if (document->url().scheme() != "about"sv)
@@ -1774,6 +1798,28 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         top_url = document->url();
     else if (auto parsed_top_url = URL::create_with_url_or_path(top_url_string.to_byte_string()); parsed_top_url.has_value())
         top_url = move(*parsed_top_url);
+    // A site can opt into the wallpaper without changing its own palette or color scheme.
+    auto wallpaper_sites = request.get_object("backgroundOnlyPerHost"sv);
+    if (top_url.has_value() && wallpaper_sites.has_value() && wallpaper_sites->get_bool(WebView::host_for_settings(*top_url)).value_or(false)) {
+        bool eligible = is_top_level && document->is_html_document() && document->url().scheme().is_one_of("http"sv, "https"sv) && !document->is_pdf_viewer();
+        clear_document_appearance(eligible);
+        if (!eligible)
+            return;
+        bool shared = has_window_emoji_backdrop();
+        set_document_uses_window_backdrop(*document, shared);
+        if (shared)
+            clear_website_background();
+        else if (!update_website_background(*document, Gfx::Color { 34, 35, 40 }))
+            return;
+        // Match WebView's top-level app shells without touching cards or images.
+        auto css = u"@media screen { :root, :root > body, :root > body > :is(#root, #app, #__next, #__nuxt, #react-root, #application, app-root, .app-shell, .app-root, [data-reactroot]):not([role]) { background-color: transparent !important; } }"_utf16;
+        if (auto result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view()); result.is_error())
+            clear_document_appearance();
+        else
+            document->set_native_appearance_user_style_sheet_text(move(css));
+        return;
+    }
+    request.remove("backgroundOnlyPerHost"sv);
     if (auto host_overrides = m_native_appearance_policy_context->get_object("hostOverrides"sv); host_overrides.has_value()) {
         JsonValue host_override;
         if (top_url.has_value()) {

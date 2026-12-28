@@ -1,6 +1,8 @@
 package org.gribble.browser.ui.pages
 
 import org.gribble.browser.uiText
+import org.gribble.browser.design.BrowserColor
+import org.json.JSONObject
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -39,7 +41,9 @@ internal fun BrowserThemePicker(prefs: UserSettings) {
                         Column(Modifier.weight(1f)
                             .then(if (selected) Modifier.background(chrome.accent.copy(alpha=.09f),shape)
                                 .border(1.dp,chrome.accent,shape) else Modifier)
-                            .selectable(selected,role = Role.RadioButton,onClick = { prefs.selectColorTheme(theme.key) })
+                            .selectable(selected,role = Role.RadioButton,onClick = {
+                                if (!selected) prefs.applyPreset(theme, chrome.isDark)
+                            })
                             .padding(vertical = 7.dp),horizontalAlignment = Alignment.CenterHorizontally) {
                             Box(Modifier.size(30.dp).background(theme.swatch,CircleShape),contentAlignment = Alignment.Center) {
                                 if (selected) Icon(Icons.Default.Check,null,Modifier.size(20.dp),
@@ -57,4 +61,23 @@ internal fun BrowserThemePicker(prefs: UserSettings) {
     Toggle(uiText("Reduced emojis"),prefs.reducedEmojis,uiText("Use zZ for sleeping tabs. Page text and emoji backgrounds stay the same.")) {
         prefs.reducedEmojis = it
     }
+}
+
+private fun UserSettings.applyPreset(theme: BrowserColor, dark: Boolean) {
+    val scene = JSONObject(background)
+    val controls = JSONObject()
+    val preset = theme.preset
+    if (theme.key == "open-clank") {
+        if (!dark) controls.put("clanker-kene-weave", JSONObject().put("snakeCount", 7))
+        scene.put("pattern", if (dark) "clanker-signal-weave" else "clanker-kene-weave")
+            .put("color", if (dark) "#62c7e8" else "#2469d8")
+            .put("size", 1.8).put("intensity", if (dark) 0.2 else 0.25)
+    } else {
+        appearance = if (preset.getBoolean("dark")) "dark" else "light"
+        scene.put("pattern", preset.getString("pattern")).put("color", preset.getString("effect"))
+            .put("size", 1.0).put("intensity", preset.getDouble("intensity"))
+    }
+    background = scene.put("enabled", scene.getString("pattern") != "none")
+        .put("baseColor", preset.optString("page", "")).put("controls", controls).toString()
+    selectColorTheme(theme.key)
 }

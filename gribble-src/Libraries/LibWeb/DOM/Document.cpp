@@ -1429,6 +1429,8 @@ void Document::note_find_in_page_dim_changed()
 
 void Document::note_selection_changed()
 {
+    if (auto selection = get_selection())
+        page().selection_extent_changed(selection->is_collapsed());
     m_selection_states_are_stale = true;
     request_frame_for_pending_repaint();
     if (editing_follows_caret())

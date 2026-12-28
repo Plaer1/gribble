@@ -30,9 +30,12 @@ data class Subscription(val source: FilterSource, val id: String, val size: Int,
 
 object FilterLists {
     private const val MIB = 1024 * 1024
-    fun catalog(context: Context): List<FilterSource> {
+    fun catalog(context: Context, recommendedOnly: Boolean = false): List<FilterSource> {
         val array = JSONArray(SceneAssets.read(context,"subscriptions.json"))
-        return List(array.length()) { FilterSource.parse(array.getJSONObject(it)) }
+        return (0 until array.length()).mapNotNull {
+            val row = array.getJSONObject(it)
+            if (!recommendedOnly || row.optBoolean("recommended")) FilterSource.parse(row) else null
+        }
     }
 
     fun saved(text: String): List<Subscription> {

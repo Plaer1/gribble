@@ -3918,6 +3918,7 @@ void WebContentPage::did_request_close_of_traversable(Web::HTML::CrossProcessId 
 void WebContentPage::did_mutate_dom(Mutation mutation)
 {
     if (displays_tab()) {
+        view().notify_dom_invalidation();
         if (view().on_dom_mutation_received)
             view().on_dom_mutation_received(move(mutation));
     }

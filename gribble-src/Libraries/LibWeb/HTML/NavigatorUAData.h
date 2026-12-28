@@ -8,7 +8,6 @@
 
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <LibWeb/Bindings/NavigatorUAData.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Identity/RuntimeIdentity.h>

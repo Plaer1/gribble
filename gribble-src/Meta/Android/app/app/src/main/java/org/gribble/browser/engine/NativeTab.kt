@@ -171,7 +171,8 @@ internal class NativeTab(val id: Int, private val settings: UserSettings, initia
     fun requestDiscard(stillIdle: () -> Boolean, done: (Boolean) -> Unit) {
         val live = surface
         fun eligible() = surface === live && !closed && !isPrivate && ready && hasDocument &&
-            !loading && !sleeping && !audible && windowTicket == 0 && pending == null &&
+            !loading && !sleeping && !audible && session?.sound?.hasPlayback != true &&
+            windowTicket == 0 && pending == null &&
             !applyingFilters && !updatingWebsitePreferences && !updatingFixes && url.startsWith("https://")
         if (live == null || discarding || !eligible()) return done(false)
         discarding = true

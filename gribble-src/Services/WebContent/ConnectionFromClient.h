@@ -242,6 +242,7 @@ private:
 
     virtual void list_style_sheets(Web::PageId page_id, IPC::Reply<Vector<Web::CSS::StyleSheetIdentifier>> reply) override;
     virtual void request_style_sheet_source(Web::PageId page_id, Web::CSS::StyleSheetIdentifier identifier, IPC::Reply<Utf16String> reply) override;
+    virtual void edit_style_sheet(Web::PageId page_id, JsonValue edit, IPC::Reply<JsonValue> reply) override;
     virtual void list_devtools_sources(Web::PageId page_id, IPC::Reply<Vector<Web::HTML::ScriptRegistryDescription>> reply) override;
     virtual void request_devtools_source(Web::PageId page_id, Web::HTML::ScriptRegistry::Identifier source_id, IPC::Reply<Optional<Web::HTML::ScriptRegistryContent>> reply) override;
     virtual void attach_debugger(Web::PageId page_id) override;

@@ -21,7 +21,30 @@ internal fun TabSettings(model: BrowserModel) {
     val prefs=model.settings
     Section("Tab strip") {
         val horizontal = linkedMapOf("top" to uiText("Top"),"bottom" to uiText("Bottom"))
-        Choice(uiText("Phone tab bar"),prefs.phoneTabs,mapOf("sheet" to uiText("Tab list only")) + horizontal) { prefs.phoneTabs=it }
+        val phoneLayouts = linkedMapOf(
+            "bottom-dual" to uiText("Bottom address and controls"),
+            "top-single" to uiText("Top single row"),
+            "bottom-single" to uiText("Bottom single row"),
+            "split" to uiText("Top address and bottom controls"),
+            "top-strip" to uiText("Top tabs and address, bottom controls"),
+            "traditional" to uiText("Traditional tab strip"),
+            "legacy-top" to uiText("Top tab bar"),
+            "legacy-bottom" to uiText("Bottom tab bar"),
+            "legacy-sheet" to uiText("Tab list only"),
+        )
+        Choice(uiText("Phone layout"), prefs.effectivePhoneLayout, phoneLayouts) {
+            if (it.startsWith("legacy-")) prefs.phoneTabs = it.removePrefix("legacy-")
+            else prefs.phoneToolbarLayout = it
+        }
+        val actions = linkedMapOf(
+            "back" to uiText("Back"), "forward" to uiText("Forward"), "new-tab" to uiText("New tab"),
+            "tabs" to uiText("Tab manager"), "menu" to uiText("Menu"), "reload" to uiText("Reload or stop"),
+            "home" to uiText("Home"),
+        )
+        prefs.phoneActions.forEachIndexed { index, action ->
+            val options = if (action == "tabs" || action == "menu") actions.filterKeys { it in prefs.phoneActions } else actions
+            Choice(uiText("Phone action slot %1", index + 1), action, options) { prefs.setPhoneAction(index, it) }
+        }
         Choice(uiText("Wide screen tab bar"),prefs.wideTabs,horizontal + mapOf("left" to uiText("Left"),"right" to uiText("Right"),
             "unified" to uiText("Unified side panel"))) { prefs.wideTabs=it }
         Note(uiText("Wide layouts start at 834 dp. The unified panel puts navigation and tabs together on the left."))
@@ -34,7 +57,7 @@ internal fun TabSettings(model: BrowserModel) {
             "two-level" -> uiText("On a top or bottom tab bar, the active stack has its own row.")
             else -> uiText("On a top or bottom tab bar, tap a stack to expand or collapse it in place.")
         })
-        if (prefs.phoneTabs in horizontal || prefs.wideTabs in horizontal) {
+        if (prefs.effectivePhoneLayout in setOf("top-strip", "traditional", "legacy-top", "legacy-bottom") || prefs.wideTabs in horizontal) {
             Choice(uiText("Horizontal tab alignment"),prefs.horizontalAlignment,
                 mapOf("left" to uiText("Left"),"center" to uiText("Center"),"right" to uiText("Right"))) { prefs.horizontalAlignment=it }
             Choice(uiText("When tabs do not fit"),prefs.tabOverflow,mapOf("shrink-then-scroll" to uiText("Shrink, then scroll"),

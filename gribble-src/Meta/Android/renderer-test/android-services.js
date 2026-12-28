@@ -8,7 +8,7 @@ document.querySelector("#update-checks-description").textContent = uiText("Check
 master.closest(".card").previousElementSibling.textContent =
     uiText("Allow dashboard weather, filter updates and Dark Reader checks. Manual updates remain available when paused.");
 document.querySelector('label[for="filter-list-updates"] .description').textContent =
-    uiText("Check enabled subscriptions when Gribble starts, at most once a day.");
+    uiText("Check each enabled list daily while browsing.");
 
 function render() {
     dark.disabled = !master.checked;

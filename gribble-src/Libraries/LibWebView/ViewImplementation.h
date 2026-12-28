@@ -420,6 +420,7 @@ public:
     Optional<float> high_dynamic_range_headroom() const { return m_high_dynamic_range_headroom; }
     // Sends the display metadata to every page hosting documents of the tab.
     void set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom);
+    void update_frame_pacing();
     void set_frame_rate_capped(bool);
 
     struct ScreenRects {
@@ -591,6 +592,9 @@ public:
     void clear_grid_highlight(Web::UniqueNodeID node_id);
 
     void set_listen_for_dom_mutations(bool);
+    u64 add_dom_invalidation_listener(Function<void()>);
+    void remove_dom_invalidation_listener(u64);
+    void notify_dom_invalidation();
     void did_connect_devtools_client();
     bool has_devtools_client() const { return m_devtools_connected; }
     void did_disconnect_devtools_client();
@@ -829,6 +833,7 @@ public:
     Function<void(bool)> on_loading_state_change;
     Function<void()> on_top_level_navigation_commit;
     Function<void()> on_browser_history_traversal_complete;
+    Function<void()> on_request_browser_import;
     Function<void(DictionaryLookup const&, Gfx::IntPoint)> on_request_dictionary_lookup;
     Function<void(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url)> on_favicon_change;
     Function<void(Gfx::Cursor const&)> on_cursor_change;
@@ -1652,6 +1657,8 @@ protected:
     bool m_counts_as_owned_view { false };
     WeakPtr<CanonicalDocument const> m_owner_document;
 
+    HashMap<u64, Function<void()>> m_dom_invalidation_listeners;
+    u64 m_next_dom_invalidation_listener_id { 1 };
     HashMap<u64, NavigationListener> m_navigation_listeners;
     HashMap<u64, Function<void()>> m_close_listeners;
     u64 m_next_close_listener_id { 1 };

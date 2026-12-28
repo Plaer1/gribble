@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWebCommon/WebView/ColorTheme.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonObjectSerializer.h>
@@ -3447,6 +3448,7 @@ void PageClient::set_browser_ui_presentation(
 {
     m_browser_ui_presentation = move(presentation);
     page().set_website_background_preferences(m_browser_ui_presentation.browser_background_json, m_browser_ui_presentation.low_motion);
+    page().set_open_clank_selection(m_browser_ui_presentation.theme == WebView::ColorTheme::OpenClank);
     update_page_default_scrollbar_style();
     if (!m_is_browser_ui_document || !m_browser_ui_document_id.has_value())
         return;
@@ -3472,7 +3474,7 @@ void PageClient::update_page_default_scrollbar_style()
         m_page_user_style_with_open_clank_scrollbars.clear();
     }
 
-    if (m_browser_ui_presentation.theme != WebView::BrowserUITheme::OpenClank) {
+    if (m_browser_ui_presentation.theme != WebView::ColorTheme::OpenClank) {
         if (!m_page_user_style_with_open_clank_scrollbars.has_value()) {
             m_page_user_style_before_open_clank_scrollbars.clear();
             return;
@@ -3560,12 +3562,8 @@ void PageClient::update_browser_ui_document_presentation(
 
     StringBuilder css;
     css.append(":root {"sv);
-    switch (m_browser_ui_presentation.theme) {
-    case WebView::BrowserUITheme::Default:
-        break;
-    case WebView::BrowserUITheme::OpenClank:
+    if (m_browser_ui_presentation.theme == WebView::ColorTheme::OpenClank) {
         css.append("color-scheme: light dark; --page: #F3EEDB; --surface: #FFF9E7; --surface-raised: #F8F1DC; --text: #17202A; --text-color: #17202A; --body: #34404A; --secondary-text-color: #34404A; --muted: #59626C; --border-color: #9C927D; --separator: #D7CBAE; --separator-color: #E8DEC5; --control: rgba(23, 32, 42, 0.06); --control-hover: rgba(23, 32, 42, 0.10); --control-pressed: rgba(23, 32, 42, 0.14); --segment: #FFF9E7; --link: #805800; --accent: #F4B827; --focus-edge: #805800; --focus-ring: rgba(128, 88, 0, 0.24); --brand: #EC635C; --accent-cyan: #23AFC4; --accent-lime: #8BBB41; --accent-coral: #EC635C; --accent-pink: #D85B9E; --switch-off: #A6A096; --card-background-color: #FFF9E7; --item-hover-color: rgba(23, 32, 42, 0.06); --menu-background-color: #FFF9E7; --primary: #805800; --primary-hover: #704D00; --primary-pressed: #603F00; --primary-text: #FFFFFF; --secondary-button-color: rgba(23, 32, 42, 0.06); --secondary-button-hover: rgba(23, 32, 42, 0.10); --secondary-button-active: rgba(23, 32, 42, 0.14);"sv);
-        break;
     }
     if (m_browser_ui_presentation.font_family.has_value()) {
         css.append("--browser-ui-font-family: "sv);
@@ -3581,10 +3579,17 @@ void PageClient::update_browser_ui_document_presentation(
     css.appendff("--browser-ui-card-radius: {:.2f}px; --browser-ui-control-radius: {:.2f}px; --card-radius: {:.2f}px; --radius: {:.2f}px;", card_radius, control_radius, card_radius, card_radius);
     css.append("--browser-ui-card-surface: color-mix(in srgb, var(--surface, Canvas) 90%, transparent); --browser-ui-card-border: color-mix(in srgb, var(--border-color, currentColor) 82%, transparent); --browser-ui-opaque-surface: var(--surface-raised, var(--page, Canvas));"sv);
     css.append("}"sv);
-    if (m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank) {
+    if (auto preset = WebView::theme_preset(m_browser_ui_presentation.theme); preset.has_value()) {
+        // Keep the opposite scheme usable when explicitly chosen after the preset.
+        css.appendff("@media (prefers-color-scheme: {}) {{ :root {{", preset->dark ? "dark"sv : "light"sv);
+        css.appendff("--page: #{:06x}; --surface: #{:06x}; --separator: #{:06x}; --text: #{:06x}; --accent: #{:06x}; --link: #{:06x};",
+            preset->page, preset->panel, preset->border, preset->ink, preset->accent, preset->link);
+        css.append("--text-color: var(--text); --body: var(--text); --secondary-text-color: var(--text); --muted: color-mix(in srgb, var(--text) 92%, var(--page)); --segment: var(--surface); --tile: var(--surface); --surface-raised: var(--surface); --border-color: var(--separator); --separator-color: var(--separator); --brand: var(--accent); --focus-edge: var(--link); --focus-ring: color-mix(in srgb, var(--accent) 30%, transparent); --primary: var(--link); --primary-hover: var(--link); --primary-pressed: var(--link); --primary-text: var(--page); } }"sv);
+    }
+    if (m_browser_ui_presentation.theme == WebView::ColorTheme::OpenClank) {
         css.append(":root, :root * { color-scheme: light dark; } @media (prefers-color-scheme: dark) { :root { --page: #191A1E; --surface: #25272C; --surface-raised: #30333A; --text: #FFF4D6; --text-color: #FFF4D6; --body: #D8D3C5; --secondary-text-color: #D8D3C5; --muted: #C1C5CB; --border-color: #686D75; --separator: #555A62; --separator-color: #3A3D43; --control: rgba(255, 255, 255, 0.08); --control-hover: rgba(255, 255, 255, 0.12); --control-pressed: rgba(255, 255, 255, 0.16); --segment: #25272C; --link: #F6BE48; --accent: #F6BE48; --focus-edge: #FFD97A; --focus-ring: rgba(246, 190, 72, 0.28); --brand: #F6BE48; --accent-cyan: #50C6D3; --accent-lime: #A8D65B; --accent-coral: #FF8176; --accent-pink: #F07DB6; --switch-off: #959BA4; --card-background-color: #25272C; --item-hover-color: rgba(255, 255, 255, 0.08); --menu-background-color: #25272C; --primary: #F6BE48; --primary-hover: #FFD166; --primary-pressed: #E9AC2D; --primary-text: #191A1E; --secondary-button-color: rgba(255, 255, 255, 0.08); --secondary-button-hover: rgba(255, 255, 255, 0.12); --secondary-button-active: rgba(255, 255, 255, 0.16); } }"sv);
     }
-    if (m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank)
+    if (m_browser_ui_presentation.theme == WebView::ColorTheme::OpenClank)
         css.append("button.primary-button { color: var(--primary-text, #FFFFFF) !important; } .primary { color: var(--primary-text, #FFFFFF) !important; background: var(--primary); border-color: var(--primary); } .primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); } .primary:active:not(:disabled) { background: var(--primary-pressed); border-color: var(--primary-pressed); } #tab-appearance .new-tab-background-control { border-inline-start: 3px solid var(--accent-cyan); padding-inline-start: 0.65rem; } #tab-appearance .new-tab-background-control[data-accent=\"lime\"] { border-inline-start-color: var(--accent-lime); } #tab-appearance .new-tab-background-control[data-accent=\"coral\"] { border-inline-start-color: var(--accent-coral); } #tab-appearance .new-tab-background-control[data-accent=\"pink\"] { border-inline-start-color: var(--accent-pink); } #tab-appearance .new-tab-background-control[data-accent=\"gold\"] { border-inline-start-color: var(--accent); }"sv);
     css.append("#ladybird-browser-background-host { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background-color: var(--dashboard-base-color, var(--page, Canvas)); } #ladybird-browser-background-host canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; } :root:is([data-ladybird-background-active], [data-ladybird-window-emoji-backdrop]), :root:is([data-ladybird-background-active], [data-ladybird-window-emoji-backdrop]) body { background-color: transparent !important; background-image: none !important; } body .card, body .widget, body .favorite-card, body .favorites-customize-panel, body .search-workbench, body .search-engine-choice, body .search-engine-row, body .search-engine-detail-pane { border-radius: var(--browser-ui-card-radius) !important; } button.primary-button, button.secondary-button, body button:not(.color-swatch):not(.system-swatch):not(.icon-button):not(.unread-indicator-style-preview):not(.favorite-quick-add), body select, body textarea, body input[type=\"text\"], body input[type=\"url\"], body input[type=\"number\"], body input[type=\"search\"], body input[type=\"email\"], body input[type=\"password\"] { border-radius: var(--browser-ui-control-radius) !important; }"sv);
     css.append(":root[data-ladybird-low-motion=\"true\"] *, :root[data-ladybird-low-motion=\"true\"] *::before, :root[data-ladybird-low-motion=\"true\"] *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }"sv);
@@ -3606,7 +3611,7 @@ void PageClient::update_browser_ui_document_presentation(
         root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-background"sv), Utf16String::from_utf8(*m_browser_ui_presentation.browser_background_json));
     else
         root->remove_attribute(Utf16FlyString::from_utf8("data-ladybird-browser-background"sv));
-    root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-theme"sv), m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank ? "open-clank"_utf16 : "default"_utf16);
+    root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-theme"sv), m_browser_ui_presentation.theme == WebView::ColorTheme::OpenClank ? "open-clank"_utf16 : "default"_utf16);
     root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-low-motion"sv), m_browser_ui_presentation.low_motion ? "true"_utf16 : "false"_utf16);
 
     auto background_module = document.get_element_by_id(module_id_utf16.utf16_view());

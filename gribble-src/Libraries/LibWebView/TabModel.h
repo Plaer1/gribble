@@ -53,6 +53,7 @@ struct TabModelRecord {
     URL::URL url {};
     bool pinned { false };
     bool keep_awake { false };
+    bool muted { false };
     TabLifecycle lifecycle { TabLifecycle::Dormant };
     u64 generation { 0 };
     UnixDateTime last_active {};
@@ -119,6 +120,7 @@ public:
     ErrorOr<void> create_stack_with_dragged_tab(TabModelStack, SessionTabId target_tab_id, Vector<SessionTabId> dragged_tab_ids);
     ErrorOr<void> set_tab_metadata(SessionTabId, String title, URL::URL);
     ErrorOr<void> set_display_title_override(SessionTabId, Optional<String>);
+    ErrorOr<void> set_muted(SessionTabId, bool);
     ErrorOr<void> set_pinned(SessionTabId, bool);
     ErrorOr<void> set_item_pinned(ModelItemId, bool, Optional<size_t> position = {});
     bool is_pinned(ModelItemId) const;

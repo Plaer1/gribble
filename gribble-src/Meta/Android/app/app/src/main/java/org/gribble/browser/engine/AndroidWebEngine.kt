@@ -80,6 +80,7 @@ class AndroidWebEngine : AutoCloseable {
     private val privateTabs = ConcurrentHashMap<Int, Boolean>()
     private var nextTabId = 1
     private var nextStackId = 1
+    internal val uploads = FileUploads()
     internal val access = SiteAccess()
     internal val sessions = SessionStorage()
     private var selectedTabId = -1
@@ -91,6 +92,7 @@ class AndroidWebEngine : AutoCloseable {
     private val failed = mutableSetOf<Int>()
     @Volatile private var contentBlocking = true
     private val paintScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+    internal val blobs = BlobDownloads(paintScope)
     private val painting = mutableMapOf<Int, kotlinx.coroutines.Job>()
     private class DetectorSignal {
         val message = "gribble-theme-" + java.util.UUID.randomUUID()
@@ -185,7 +187,7 @@ class AndroidWebEngine : AutoCloseable {
         if (finished && tab.url.startsWith("https://")) onLoadFinished?.invoke(tab.id,0)
     }
 
-    fun newTab(url: String? = null, isPrivate: Boolean = false, deferred: Boolean = false, gribble: Boolean = false): Boolean {
+    fun newTab(url: String? = null, isPrivate: Boolean = false, deferred: Boolean = false, gribble: Boolean = false, muted: Boolean = false): Boolean {
         ensureMain()
         if (closed) return false
         if (gribble && (siteSettings == null ||
@@ -203,6 +205,7 @@ class AndroidWebEngine : AutoCloseable {
         loading[id] = false
         stackOf[id] = 0
         if (selectedTabId == -1) selectedTabId = id
+        if (muted) audio.setMuted(id, true)
         if (!deferred) wake(id)
         emitTabs()
         return true
@@ -226,13 +229,14 @@ class AndroidWebEngine : AutoCloseable {
         val view = webViews[id] ?: return
         if (id == selectedTabId || loading[id] == true || privateTabs[id] == true ||
             view.parent != null || !view.settings.javaScriptEnabled || !urls[id].orEmpty().startsWith("https://")) return
+        if (audio.hasPlayback(id)) return
         val ticket = Any()
         discardChecks[view] = ticket
         val url = view.url
         view.evaluateJavascript(CAN_UNLOAD) { result ->
             if (discardChecks[view] !== ticket) return@evaluateJavascript
             discardChecks.remove(view)
-            if (result == "true" && !closed && webViews[id] === view && view.url == url && stillIdle())
+            if (result == "true" && !closed && webViews[id] === view && view.url == url && !audio.hasPlayback(id) && stillIdle())
                 discard(id)
         }
     }
@@ -269,6 +273,7 @@ class AndroidWebEngine : AutoCloseable {
     fun closeTab(id: Int): Boolean {
         ensureMain()
         if (!urls.containsKey(id)) return false
+        clearConsole(id)
         pages.remove(id)?.close()
         audio.forget(id)
         pageBlocks.remove(id)
@@ -312,7 +317,11 @@ class AndroidWebEngine : AutoCloseable {
     fun selectTab(id: Int): Boolean {
         if (!urls.containsKey(id)) return false
         wake(id)
-        if (selectedTabId != id) access.cancel()
+        if (selectedTabId != id) {
+            blobs.cancel()
+            uploads.cancel()
+            access.cancel()
+        }
         selectedTabId = id
         audio.refresh()
         emitTabs()
@@ -324,6 +333,7 @@ class AndroidWebEngine : AutoCloseable {
         if (!url.startsWith("https://", ignoreCase = true)) return false
         val view = webViews[tabId] ?: return false
         ensureMain()
+        uploads.cancel(view)
         painting.remove(tabId)?.cancel()
         siteThemes.remove(tabId)
         loadingSince[tabId] = android.os.SystemClock.elapsedRealtime()
@@ -342,6 +352,7 @@ class AndroidWebEngine : AutoCloseable {
     fun loadHtml(html: String, tabId: Int, baseUrl: String = "about:blank", localDocument: Boolean = false): Boolean {
         val view = webViews[tabId] ?: return false
         ensureMain()
+        uploads.cancel(view)
         loading[tabId] = true
         painting.remove(tabId)?.cancel()
         siteThemes.remove(tabId)
@@ -363,6 +374,7 @@ class AndroidWebEngine : AutoCloseable {
         pages[tabId]?.let { if (it.ready) it.surface?.reload() else return it.load(it.url); return true }
         val view = webViews[tabId] ?: return false
         ensureMain()
+        uploads.cancel(view)
         applyMedia(view,view.url)
         finishedRequests.remove(view)
         view.reload()
@@ -386,6 +398,7 @@ class AndroidWebEngine : AutoCloseable {
         val view = webViews[tabId] ?: return false
         if (!view.canGoBack()) return false
         ensureMain()
+        uploads.cancel(view)
         applyMedia(view,view.copyBackForwardList().let { it.getItemAtIndex(it.currentIndex-1)?.url })
         finishedRequests.remove(view)
         view.goBack()
@@ -397,6 +410,7 @@ class AndroidWebEngine : AutoCloseable {
         val view = webViews[tabId] ?: return false
         if (!view.canGoForward()) return false
         ensureMain()
+        uploads.cancel(view)
         applyMedia(view,view.copyBackForwardList().let { it.getItemAtIndex(it.currentIndex+1)?.url })
         finishedRequests.remove(view)
         view.goForward()
@@ -473,7 +487,7 @@ class AndroidWebEngine : AutoCloseable {
         if (!js || id in failed || !url.startsWith("https://")) return
         val enabled = contentBlocking && prefs.cosmeticFilters &&
             !GribbleFilter.exempt(android.net.Uri.parse(url).host?.lowercase().orEmpty()) &&
-            (prefs.subscriptions != "[]" || prefs.useMyFilters && prefs.filterRules.isNotBlank())
+            (prefs.starterFilters || prefs.subscriptions != "[]" || prefs.useMyFilters && prefs.filterRules.isNotBlank())
         if (!enabled) {
             CosmeticSession.clear(view,url)
             return
@@ -504,6 +518,8 @@ class AndroidWebEngine : AutoCloseable {
         val prefs = siteSettings ?: return
         val local = id in localDocuments && url == "about:blank"
         if (!js || id in failed || (!local && !url.startsWith("https://")) || url.length > 8192) return
+        val selection = SceneAssets.read(view.context, "selection-accent.js")
+        view.evaluateJavascript("($selection)(${prefs.colorTheme == "open-clank"})", null)
         // This placeholder goes only to the desktop evaluator. WebView never sees a file URL.
         val policyUrl = if (local) "file:///document.html" else url
         val privateTab = privateTabs[id]==true
@@ -515,10 +531,11 @@ class AndroidWebEngine : AutoCloseable {
                     val policy = AppearancePolicy.evaluate(view.context, prefs, policyUrl, privateTab)
                     val theme = policy.getJSONObject("theme")
                     val enabled = policy.getBoolean("enabled")
-                    val dark = theme.getInt("mode") == 1
+                    val only = policy.optString("engine") == "backgroundOnly"
+                    val dark = only || theme.getInt("mode") == 1
                     val backdrop = if (enabled) {
                         websiteScene(prefs.background)?.takeIf {
-                            theme.optBoolean("useBrowserBackground") || it.optString("pattern") == "clanker-emoji-drift"
+                            only || theme.optBoolean("useBrowserBackground") || it.optString("pattern") == "clanker-emoji-drift"
                         }?.let { scene ->
                             if (scene.optString("baseColor").isBlank())
                                 scene.put("baseColor",theme.getString(if (dark) "darkSchemeBackgroundColor" else "lightSchemeBackgroundColor"))
@@ -526,7 +543,7 @@ class AndroidWebEngine : AutoCloseable {
                         }
                     } else null
                     val runtime = if (enabled) SceneAssets.read(view.context, "paint.js") else ""
-                    val font = if (enabled && theme.optBoolean("useFont") && theme.optString("fontFamily") == "Comic Clank")
+                    val font = if (enabled && !only && theme.optBoolean("useFont") && theme.optString("fontFamily") == "Comic Clank")
                         comicFont else ""
                     """(() => {
                         if(location.href !== ${JSONObject.quote(url)} || !document.documentElement) return;
@@ -535,6 +552,7 @@ class AndroidWebEngine : AutoCloseable {
                         $font
                         globalThis.gribblePaint?.($policy,${backdrop != null});
                         if (!$enabled) return;
+                        if ($only) return "background";
                         if (globalThis.gribblePaint?.detectedDark) return "native";
                         if (!document.documentElement.dataset.gribbleEngine) return;
                         return (globalThis.gribblePaint.retryHint ? "pending-" : "") + ($dark ? "dark" : "light");
@@ -543,7 +561,7 @@ class AndroidWebEngine : AutoCloseable {
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                appendConsole(2, error.message ?: uiText("Appearance error"))
+                appendConsole(id, 2, error.message ?: uiText("Appearance error"))
                 return@launch
             }
             if (js && webViews[id] === view && urls[id] == url && (!local || id in localDocuments)) {
@@ -557,14 +575,14 @@ class AndroidWebEngine : AutoCloseable {
                 val applied = evaluate(script.first)
                 if (!current()) return@launch
                 val result = when (applied) {
-                    "\"native\"" -> SiteTheme.Original
+                    "\"native\"", "\"background\"" -> SiteTheme.Original
                     "\"dark\"", "\"pending-dark\"" -> SiteTheme.Dark
                     "\"light\"", "\"pending-light\"" -> SiteTheme.Light
                     else -> null
                 }
                 if (result != null) siteThemes[id] = result
                 val pending = applied == "\"pending-dark\"" || applied == "\"pending-light\""
-                setBackdrop(id,view,script.second.takeIf { result == SiteTheme.Dark || result == SiteTheme.Light })
+                setBackdrop(id,view,script.second.takeIf { result == SiteTheme.Dark || result == SiteTheme.Light || applied == "\"background\"" })
                 if (!pending) return@launch
 
                 // Only the current top-level document can confirm a theme change.
@@ -661,36 +679,37 @@ class AndroidWebEngine : AutoCloseable {
 
     // ---- DevTools (desktop Inspect / Debug console) ----
 
-    data class ConsoleEntry(val level: Int, val message: String)
+    data class ConsoleEntry(val tabId: Int, val level: Int, val message: String)
 
     private val consoleLogs = mutableListOf<ConsoleEntry>()
 
-    fun consoleSnapshot(): List<ConsoleEntry> = consoleLogs.toList()
+    fun consoleSnapshot(tabId: Int?): List<ConsoleEntry> = consoleLogs.filter { it.tabId == (tabId ?: selectedTabId) }
 
-    fun clearConsole() {
-        consoleLogs.clear()
+    fun clearConsole(id: Int) {
+        consoleLogs.removeAll { it.tabId == id }
     }
 
-    fun appendConsole(level: Int, message: String) {
-        if (consoleLogs.size > 500) consoleLogs.removeAt(0)
-        consoleLogs.add(ConsoleEntry(level, message))
+    private fun appendConsole(id: Int, level: Int, message: String) {
+        if (consoleLogs.size >= 500) consoleLogs.removeAt(0)
+        consoleLogs.add(ConsoleEntry(id, level, message))
     }
 
-    /**
-     * Desktop DevTools console: evaluate arbitrary JS in the page and return
-     * the stringified result.
-     */
     fun devToolsEval(tabId: Int, script: String, callback: (String) -> Unit): Boolean {
-        val view = webViews[tabId] ?: return false
         ensureMain()
+        val view = webViews[tabId] ?: return false
+        if (!view.settings.javaScriptEnabled) return false
+        val document = requests[view]?.current ?: return false
         view.evaluateJavascript(script) { result ->
-            callback(result ?: "null")
+            // Even reloading the same URL replaces the original document.
+            if (webViews[tabId] === view && requests[view]?.current === document)
+                callback(result ?: "null")
         }
         return true
     }
 
     fun domSnapshot(tabId: Int, callback: (String) -> Unit): Boolean {
-        return devToolsEval(tabId, "document.documentElement.outerHTML", callback)
+        // Bound transfer into the browser process. One extra code unit signals truncation.
+        return devToolsEval(tabId, "document.documentElement?.outerHTML.slice(0, ${SNAPSHOT_LIMIT + 1})", callback)
     }
 
     /** Desktop user-script library: JS injected into every finished page. */
@@ -947,8 +966,7 @@ class AndroidWebEngine : AutoCloseable {
         applyViewPreferences(view)
         view.setDownloadListener { url, _, disposition, mime, _ ->
             if (url.startsWith("https://")) {
-                val name = android.webkit.URLUtil.guessFileName(url, disposition, mime)
-                    .substringAfterLast('/').substringAfterLast('\\').trim('.').take(150).ifBlank { "download" }
+                val name = downloadName(android.webkit.URLUtil.guessFileName(url, disposition, mime))
                 onDownload?.invoke(url, name)
             }
         }
@@ -957,6 +975,9 @@ class AndroidWebEngine : AutoCloseable {
         var finishedDocument = false
         val tracker = PageRequests()
         requests[view] = tracker
+        blobs.install(view, tracker, { access.foreground() && access.pending == null }) {
+            webViews[tabId] === view && selectedTabId == tabId && !closed
+        }
         view.webViewClient = object : WebViewClient() {
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
@@ -981,6 +1002,8 @@ class AndroidWebEngine : AutoCloseable {
                 if (webViews[tabId] !== view) return
                 finishedRequests.remove(view)
                 pageTools[view]?.invalidate()
+                blobs.cancel(view)
+                uploads.cancel(view)
                 val document = tracker.started(url) ?: return
                 pageBlocks[tabId] = document.blocks
                 if (url != "about:blank") localDocuments.remove(tabId)
@@ -1080,6 +1103,10 @@ class AndroidWebEngine : AutoCloseable {
         }
         audio.install(view)
         view.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(view: WebView, callback: android.webkit.ValueCallback<Array<android.net.Uri>>, params: FileChooserParams): Boolean =
+                selectedTabId == tabId && webViews[tabId] === view && access.foreground() && uploads.show(view, callback, params)
+
+
             override fun onPermissionRequest(request: PermissionRequest) {
                 val resources = request.resources
                 val sensors = resources.map {
@@ -1126,12 +1153,16 @@ class AndroidWebEngine : AutoCloseable {
 
             override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
                 val msg = consoleMessage?.message() ?: return super.onConsoleMessage(consoleMessage)
-                if (webViews[tabId] === view) {
-                    if (audio.receive(tabId,msg)) return true
-                    detectorSignals[tabId]?.takeIf { it.message == msg }?.let { it.wake.complete(Unit); return true }
-                    if (cosmetics[tabId]?.receive(msg) == true) return true
+                if (webViews[tabId] !== view) return true
+                if (audio.receive(tabId,msg)) return true
+                detectorSignals[tabId]?.takeIf { it.message == msg }?.let { it.wake.complete(Unit); return true }
+                if (cosmetics[tabId]?.receive(msg) == true) return true
+                val level = when (consoleMessage.messageLevel()) {
+                    android.webkit.ConsoleMessage.MessageLevel.ERROR -> 2
+                    android.webkit.ConsoleMessage.MessageLevel.WARNING -> 1
+                    else -> 0
                 }
-                appendConsole(1, msg)
+                appendConsole(tabId, level, msg)
                 onPageMessage?.invoke(tabId, 1, msg)
                 return true
             }
@@ -1178,6 +1209,8 @@ class AndroidWebEngine : AutoCloseable {
     }
 
     private fun destroyWebView(view: WebView) {
+        blobs.cancel(view)
+        uploads.cancel(view)
         view.setFindListener(null)
         requests.remove(view)
         finishedRequests.remove(view)
@@ -1249,6 +1282,7 @@ class AndroidWebEngine : AutoCloseable {
 
     override fun close() {
         ensureMain()
+        consoleLogs.clear()
         cosmetics.clear()
         paintScope.cancel()
         backdrops.clear()
@@ -1266,6 +1300,7 @@ class AndroidWebEngine : AutoCloseable {
     }
 
     companion object {
+        const val SNAPSHOT_LIMIT = 64 * 1024
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 

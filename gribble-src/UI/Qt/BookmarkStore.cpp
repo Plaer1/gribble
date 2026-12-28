@@ -437,6 +437,17 @@ ErrorOr<String> BookmarkStore::add_folder_with_bookmarks_impl(Optional<String> t
         });
     }
 
+    return commit_folder(move(title), move(children), target_folder_id, move(before_replace));
+}
+
+ErrorOr<String> BookmarkStore::add_imported_folder(String title, Vector<BookmarkItem> children)
+{
+    return commit_folder(move(title), move(children), {}, {});
+}
+
+ErrorOr<String> BookmarkStore::commit_folder(Optional<String> title, Vector<BookmarkItem> children, Optional<String const&> target_folder_id, Function<ErrorOr<void>()> before_replace)
+{
+    auto now = UnixDateTime::now();
     BookmarkItem folder {
         .id = generate_random_uuid(),
         .date_added = now,

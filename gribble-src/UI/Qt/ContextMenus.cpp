@@ -20,6 +20,7 @@
 #include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/CopyWithoutTracking.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
@@ -77,6 +78,16 @@ static void add_copy_url_action(QMenu& menu, StringView text, URL::URL const& ur
 {
     add_menu_action(menu, text, ActionID::CopyURL, [url]() {
         copy_text(WebView::url_text_to_copy(url));
+    });
+}
+
+static void add_clean_copy_action(QMenu& menu, URL::URL const& url, StringView label = "Copy without tracking"sv)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv))
+        return;
+    add_menu_action(menu, label, [url] {
+        auto address = qstring_from_ak_string(url.serialize());
+        Application::the().set_clipboard_text(ak_string_from_qstring(url_without_tracking(address)));
     });
 }
 
@@ -339,6 +350,7 @@ static void add_link_actions(QMenu& menu, RemoteView& view, ContextMenuRequest c
         add_menu_action(menu, "Open Link in Private Window"sv, ActionID::OpenInNewPrivateWindow, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::OpenInPrivateWindow));
     menu.addSeparator();
     add_copy_url_action(menu, copy_url_text, url);
+    add_clean_copy_action(menu, url);
     add_menu_action(menu, "Download Linked File"sv, ActionID::DownloadLinkedFile, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::Download));
     add_menu_action(menu, "Save Link As…"sv, ActionID::DownloadLinkedFileAs, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::SaveAs));
     add_menu_action(menu, "Queue Link in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view.view_id(), [url](RemoteView& source_view) {
@@ -826,6 +838,7 @@ QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& reque
     add_menu_action(menu, "Copy Page URL"sv, ActionID::CopyPageURL, [page_url = view.url()] {
         copy_text(WebView::url_text_to_copy(page_url));
     });
+    add_clean_copy_action(menu, view.url(), request.link_url.has_value() ? "Copy page without tracking"sv : "Copy without tracking"sv);
     return menu;
 }
 

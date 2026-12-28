@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWebCommon/WebView/ColorTheme.h>
 #include <AK/ByteString.h>
 #include <AK/CharacterTypes.h>
 #include <cmath>
@@ -329,6 +330,7 @@ static constexpr auto WINDOW_MAXIMIZED_KEY = "maximized"sv;
 
 static constexpr auto CONTENT_SETTINGS_KEY = "content"sv;
 static constexpr auto DEFAULT_ZOOM_LEVEL_FACTOR_KEY = "defaultZoomLevelFactor"sv;
+static constexpr auto BACKGROUND_ONLY_PER_HOST_KEY = "backgroundOnlyPerHost"sv;
 static constexpr auto FORCE_DARK_PER_HOST_KEY = "forceDarkPerHost"sv;
 static constexpr auto ZOOM_PER_HOST_KEY = "zoomPerHost"sv;
 static constexpr auto ENABLE_FORCE_DARK_KEY = "enableForceDark"sv;
@@ -1273,7 +1275,7 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 static bool is_known_appearance_key(StringView key)
 {
     return key.is_one_of(SHOW_ALL_TABS_BUTTON_KEY, SHOW_SIDEBAR_BUTTON_KEY, SHOW_HOME_BUTTON_KEY, ALWAYS_SHOW_SCROLLBARS_KEY,
-        "videoFrameGeneration"sv, VIDEO_UPSCALING_KEY, CANVAS_UPSCALING_KEY, SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
+        "vsync"sv, "fpsCap"sv, "videoFrameGeneration"sv, VIDEO_UPSCALING_KEY, CANVAS_UPSCALING_KEY, SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
         COLOR_THEME_KEY, REDUCED_EMOJIS_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, SPECIFY_EDGE_HARDNESS_KEY, MAC_WINDOW_CONTROL_STYLE_KEY, MAC_WINDOW_CONTROLS_ON_LEFT_KEY, LOW_MOTION_KEY, BRAND_BAND_BELOW_TABS_KEY, SHOW_STATUS_BAR_KEY, NEW_TAB_BACKGROUND_KEY);
 }
 
@@ -2341,6 +2343,8 @@ JsonValue Settings::serialize_json() const
     appearance.set(SHOW_HOME_BUTTON_KEY, m_appearance.show_home_button);
     appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
     appearance.set(ALWAYS_SHOW_SCROLLBARS_KEY, m_appearance.always_show_scrollbars);
+    appearance.set("vsync"sv, m_appearance.vsync);
+    appearance.set("fpsCap"sv, m_appearance.fps_cap);
     appearance.set("videoFrameGeneration"sv, m_appearance.video_frame_generation);
     appearance.set(VIDEO_UPSCALING_KEY, to_underlying(m_appearance.video_upscaling));
     appearance.set(CANVAS_UPSCALING_KEY, to_underlying(m_appearance.canvas_upscaling));
@@ -2394,6 +2398,10 @@ JsonValue Settings::serialize_json() const
     for (auto const& [host, enabled] : m_content_settings.force_dark_per_host)
         force_dark_per_host.set(host, enabled);
     content_settings.set(FORCE_DARK_PER_HOST_KEY, move(force_dark_per_host));
+    JsonObject background_only;
+    for (auto const& host : m_content_settings.background_only_per_host)
+        background_only.set(host, true);
+    content_settings.set(BACKGROUND_ONLY_PER_HOST_KEY, move(background_only));
     auto serialize_selector_map = [](auto const& map) {
         JsonObject out;
         for (auto const& [host, selectors] : map) {
@@ -2939,6 +2947,10 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
             return UpscalingAlgorithm::Off;
         return static_cast<UpscalingAlgorithm>(value);
     };
+    appearance.vsync = settings.as_object().get_bool("vsync"sv).value_or(true);
+    auto cap = settings.as_object().get_u32("fpsCap"sv).value_or(0);
+    if (cap <= Appearance::timer_fps)
+        appearance.fps_cap = cap;
     appearance.video_frame_generation = settings.as_object().get_bool("videoFrameGeneration"sv).value_or(false);
     appearance.video_upscaling = parse_upscaling(VIDEO_UPSCALING_KEY, FSR_VIDEO_UPSCALING_KEY, true);
     appearance.canvas_upscaling = parse_upscaling(CANVAS_UPSCALING_KEY, FSR_CANVAS_UPSCALING_KEY, false);
@@ -2958,7 +2970,7 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
             appearance.website_color_scheme = *parsed;
     }
     if (auto color_theme = settings.as_object().get_string(COLOR_THEME_KEY); color_theme.has_value()) {
-        if (auto parsed = color_theme_from_string(*color_theme); parsed.has_value())
+        if (auto parsed = color_theme_from_string(*color_theme); parsed.has_value() && *parsed != ColorTheme::Neutral)
             appearance.color_theme = *parsed;
     }
     if (auto reduced_emojis = settings.as_object().get_bool(REDUCED_EMOJIS_KEY); reduced_emojis.has_value())
@@ -3029,8 +3041,34 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
 
 void Settings::set_appearance(Appearance appearance)
 {
-    if (m_appearance.color_theme != ColorTheme::OpenClank && appearance.color_theme == ColorTheme::OpenClank)
-        appearance.reduced_emojis = false;
+    // Only an explicit preset change installs defaults. Loading a saved profile
+    // or changing another preference must leave custom scenes alone.
+    if (m_appearance.color_theme != appearance.color_theme) {
+        if (auto preset = theme_preset(appearance.color_theme); preset.has_value()) {
+            appearance.interface_theme = preset->dark ? ThemePreference::Dark : ThemePreference::Light;
+            NewTabBackground background;
+            background.enabled = preset->pattern != "none"sv;
+            background.pattern = MUST(String::from_utf8(preset->pattern));
+            background.color = MUST(String::formatted("#{:06x}", preset->effect));
+            background.intensity = preset->intensity;
+            background.size = 1;
+            appearance.new_tab_background = move(background);
+        } else if (appearance.color_theme == ColorTheme::OpenClank) {
+            appearance.reduced_emojis = false;
+            NewTabBackground background;
+            background.enabled = true;
+            bool light = appearance.interface_theme == ThemePreference::Light;
+            background.pattern = light ? "clanker-kene-weave"_string : "clanker-signal-weave"_string;
+            background.color = light ? "#2469d8"_string : "#62c7e8"_string;
+            background.intensity = light ? 0.25 : 0.2;
+            if (light) {
+                JsonObject weave;
+                weave.set("snakeCount"sv, 7);
+                background.controls.set("clanker-kene-weave"sv, move(weave));
+            }
+            appearance.new_tab_background = move(background);
+        }
+    }
     if (appearance.new_tab_background.has_value())
         appearance.new_tab_background->controls = normalize_background_controls(appearance.new_tab_background->controls);
     m_appearance = appearance;
@@ -3072,6 +3110,12 @@ ContentSettings Settings::parse_content_settings(JsonValue const& settings)
         });
     }
 
+    if (auto per_host = settings.as_object().get_object(BACKGROUND_ONLY_PER_HOST_KEY); per_host.has_value()) {
+        per_host->for_each_member([&](auto const& host, JsonValue const& value) {
+            if (value.is_bool() && value.as_bool() && content_settings.force_dark_per_host.get(host) == false)
+                content_settings.background_only_per_host.set(host);
+        });
+    }
     auto parse_selector_map = [&](StringView key, auto& map) {
         if (auto obj = settings.as_object().get_object(key); obj.has_value()) {
             obj->for_each_member([&](auto const& host, JsonValue const& value) {
@@ -3131,12 +3175,26 @@ bool Settings::force_dark_for_host(StringView host) const
 
 void Settings::set_force_dark_for_host(String const& host, bool enabled)
 {
-    if (host.is_empty() || m_content_settings.force_dark_per_host.get(host) == enabled)
-        return;
-    m_content_settings.force_dark_per_host.set(host, enabled);
-    persist_settings();
-    for (auto& observer : m_observers)
-        observer.content_settings_changed();
+    set_force_dark_for_host(host, enabled, IsPrivate::No);
+}
+
+bool Settings::background_only_for_host(StringView host, IsPrivate is_private) const
+{
+    if (is_private == IsPrivate::Yes && m_private_force_dark_per_host.contains(host))
+        return m_private_background_only_per_host.contains(host);
+    return m_content_settings.background_only_per_host.contains(host);
+}
+
+HashTable<String> Settings::background_only_hosts(IsPrivate is_private) const
+{
+    auto hosts = m_content_settings.background_only_per_host;
+    if (is_private == IsPrivate::Yes) {
+        for (auto const& entry : m_private_force_dark_per_host)
+            hosts.remove(entry.key);
+        for (auto const& host : m_private_background_only_per_host)
+            hosts.set(host);
+    }
+    return hosts;
 }
 
 bool Settings::force_dark_for_host(StringView host, IsPrivate is_private) const
@@ -3148,16 +3206,22 @@ bool Settings::force_dark_for_host(StringView host, IsPrivate is_private) const
     return force_dark_for_host(host);
 }
 
-void Settings::set_force_dark_for_host(String const& host, bool enabled, IsPrivate is_private)
+void Settings::set_force_dark_for_host(String const& host, bool enabled, IsPrivate is_private, bool background_only)
 {
-    if (is_private == IsPrivate::No) {
-        set_force_dark_for_host(host, enabled);
+    auto& overrides = is_private == IsPrivate::Yes ? m_private_force_dark_per_host : m_content_settings.force_dark_per_host;
+    auto& backgrounds = is_private == IsPrivate::Yes ? m_private_background_only_per_host : m_content_settings.background_only_per_host;
+    if (background_only)
+        enabled = false;
+    if (host.is_empty() || (overrides.get(host) == enabled && backgrounds.contains(host) == background_only))
         return;
-    }
-    if (host.is_empty() || m_private_force_dark_per_host.get(host) == enabled)
-        return;
-    m_private_force_dark_per_host.set(host, enabled);
-    if (on_private_force_dark_change)
+    overrides.set(host, enabled);
+    if (background_only)
+        backgrounds.set(host);
+    else
+        backgrounds.remove(host);
+    if (is_private == IsPrivate::No)
+        persist_settings();
+    else if (on_private_force_dark_change)
         on_private_force_dark_change(host, enabled);
     for (auto& observer : m_observers)
         observer.content_settings_changed();
@@ -3202,6 +3266,7 @@ HashMap<String, bool> Settings::force_dark_per_host(IsPrivate is_private) const
 
 void Settings::reset_private_force_dark_for_host(StringView host)
 {
+    m_private_background_only_per_host.remove(host);
     if (!m_private_force_dark_per_host.remove(host))
         return;
     if (on_private_force_dark_change)
@@ -3235,6 +3300,7 @@ void Settings::set_zoom_for_host(String const& host, double zoom_level, IsPrivat
 void Settings::forget_private_host_settings()
 {
     m_private_force_dark_per_host.clear();
+    m_private_background_only_per_host.clear();
     m_private_zoom_per_host.clear();
     if (on_private_host_settings_forgotten)
         on_private_host_settings_forgotten();
@@ -3306,6 +3372,7 @@ void Settings::reset_host_setting(HostSetting setting, Optional<StringView> host
         case HostSetting::Zoom:
             return reset(m_content_settings.zoom_per_host);
         case HostSetting::ForceDark:
+            reset(m_content_settings.background_only_per_host);
             return reset(m_content_settings.force_dark_per_host);
         }
         VERIFY_NOT_REACHED();

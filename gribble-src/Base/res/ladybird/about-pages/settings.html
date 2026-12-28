@@ -1763,10 +1763,10 @@
                                 <label><input type="radio" name="interface-theme" value="dark" />Dark</label>
                             </div>
                         </div>
-                        <div class="card-group inline-container">
+                        <div class="card-group" style="grid-column: 1 / -1">
                             <span id="color-theme-title">
                                 Color theme
-                                <p class="description">The colors of tabs, toolbars, menus and highlights.</p>
+                                <p class="description">Choosing a theme also sets its light or dark mode and background. You can customize both afterwards.</p>
                             </span>
                             <div
                                 id="color-theme"
@@ -1774,39 +1774,73 @@
                                 role="radiogroup"
                                 aria-labelledby="color-theme-title"
                             >
-                                <label class="color-swatch system-swatch" title="System" style="--swatch: #8e8e93">
-                                    <input type="radio" name="color-theme" value="neutral" aria-label="System" />
-                                </label>
-                                <label class="color-swatch" title="Harbor" style="--swatch: #2f6fd6">
-                                    <input type="radio" name="color-theme" value="harbor" aria-label="Harbor" />
-                                </label>
-                                <label class="color-swatch" title="Glacier" style="--swatch: #1798b8">
-                                    <input type="radio" name="color-theme" value="glacier" aria-label="Glacier" />
-                                </label>
-                                <label class="color-swatch" title="Lagoon" style="--swatch: #12957f">
-                                    <input type="radio" name="color-theme" value="lagoon" aria-label="Lagoon" />
-                                </label>
-                                <label class="color-swatch" title="Moss" style="--swatch: #3b8f3e">
-                                    <input type="radio" name="color-theme" value="moss" aria-label="Moss" />
-                                </label>
-                                <label class="color-swatch" title="Saffron" style="--swatch: #c99500">
-                                    <input type="radio" name="color-theme" value="saffron" aria-label="Saffron" />
-                                </label>
-                                <label class="color-swatch" title="Copper" style="--swatch: #d0631c">
-                                    <input type="radio" name="color-theme" value="copper" aria-label="Copper" />
-                                </label>
-                                <label class="color-swatch" title="Cherry" style="--swatch: #d1344b">
-                                    <input type="radio" name="color-theme" value="cherry" aria-label="Cherry" />
-                                </label>
-                                <label class="color-swatch" title="Blossom" style="--swatch: #d2459a">
-                                    <input type="radio" name="color-theme" value="blossom" aria-label="Blossom" />
-                                </label>
-                                <label class="color-swatch" title="Lavender" style="--swatch: #7563d4">
-                                    <input type="radio" name="color-theme" value="lavender" aria-label="Lavender" />
-                                </label>
-                                <label class="color-swatch open-clank-swatch" title="Open Clank" style="--swatch: #c99500; position: relative; background: #191A1E">
+                                <label class="color-swatch" title="Open Clank" style="--swatch: #f6be48; --preview: #191a1e url(resource://ladybird/icons/clanker-eye-gold.svg) center / 70% no-repeat">
                                     <input type="radio" name="color-theme" value="open-clank" aria-label="Open Clank" />
-                                    <img src="resource://ladybird/icons/clanker-eye-gold.svg" alt="" aria-hidden="true" style="position: absolute; left: 15%; top: 15%; width: 70%; height: 70%; object-fit: contain" />
+                                    <span>Open Clank</span>
+                                </label>
+                                <label class="color-swatch" title="Original" style="--swatch: #e06c75; --preview: #282c34">
+                                    <input type="radio" name="color-theme" value="dark" aria-label="Original" />
+                                    <span>Original</span>
+                                </label>
+                                <label class="color-swatch" title="Light" style="--swatch: #c47d5a; --preview: #f0ebe3">
+                                    <input type="radio" name="color-theme" value="light" aria-label="Light" />
+                                    <span>Light</span>
+                                </label>
+                                <label class="color-swatch" title="Midnight" style="--swatch: #f85149; --preview: #0d1117">
+                                    <input type="radio" name="color-theme" value="midnight" aria-label="Midnight" />
+                                    <span>Midnight</span>
+                                </label>
+                                <label class="color-swatch" title="Paper" style="--swatch: #c5ac4a; --preview: #faf8f5">
+                                    <input type="radio" name="color-theme" value="paper" aria-label="Paper" />
+                                    <span>Paper</span>
+                                </label>
+                                <label class="color-swatch" title="Cyberpunk" style="--swatch: #e040fb; --preview: #0a0a0f">
+                                    <input type="radio" name="color-theme" value="cyberpunk" aria-label="Cyberpunk" />
+                                    <span>Cyberpunk</span>
+                                </label>
+                                <label class="color-swatch" title="Retrowave" style="--swatch: #e94560; --preview: #1a1a2e">
+                                    <input type="radio" name="color-theme" value="retrowave" aria-label="Retrowave" />
+                                    <span>Retrowave</span>
+                                </label>
+                                <label class="color-swatch" title="Forest" style="--swatch: #7cb871; --preview: #1b2a1b">
+                                    <input type="radio" name="color-theme" value="forest" aria-label="Forest" />
+                                    <span>Forest</span>
+                                </label>
+                                <label class="color-swatch" title="Ocean" style="--swatch: #4facfe; --preview: #0b1a2c">
+                                    <input type="radio" name="color-theme" value="ocean" aria-label="Ocean" />
+                                    <span>Ocean</span>
+                                </label>
+                                <label class="color-swatch" title="Ume" style="--swatch: #f5a0c0; --preview: #2b1b2e">
+                                    <input type="radio" name="color-theme" value="ume" aria-label="Ume" />
+                                    <span>Ume</span>
+                                </label>
+                                <label class="color-swatch" title="Copper" style="--swatch: #d4764e; --preview: #1c1410">
+                                    <input type="radio" name="color-theme" value="copper" aria-label="Copper" />
+                                    <span>Copper</span>
+                                </label>
+                                <label class="color-swatch" title="Terminal" style="--swatch: #00ff41; --preview: #000000">
+                                    <input type="radio" name="color-theme" value="terminal" aria-label="Terminal" />
+                                    <span>Terminal</span>
+                                </label>
+                                <label class="color-swatch" title="Giblets" style="--swatch: #c83240; --preview: #0a0406">
+                                    <input type="radio" name="color-theme" value="organs" aria-label="Giblets" />
+                                    <span>Giblets</span>
+                                </label>
+                                <label class="color-swatch" title="Lavender" style="--swatch: #9b6dcc; --preview: #f3eef8">
+                                    <input type="radio" name="color-theme" value="lavender" aria-label="Lavender" />
+                                    <span>Lavender</span>
+                                </label>
+                                <label class="color-swatch" title="GPT" style="--swatch: #949494; --preview: #212121">
+                                    <input type="radio" name="color-theme" value="gpt" aria-label="GPT" />
+                                    <span>GPT</span>
+                                </label>
+                                <label class="color-swatch" title="Claude" style="--swatch: #c6613f; --preview: #262624">
+                                    <input type="radio" name="color-theme" value="claude" aria-label="Claude" />
+                                    <span>Claude</span>
+                                </label>
+                                <label class="color-swatch" title="Cute" style="--swatch: #ff6b9d; --preview: #fff0f5">
+                                    <input type="radio" name="color-theme" value="cute" aria-label="Cute" />
+                                    <span>Cute</span>
                                 </label>
                             </div>
                         </div>
@@ -1935,6 +1969,18 @@
                         <div class="card-group inline-container control-row">
                             <label for="always-show-scrollbars">Always show scrollbars</label>
                             <input id="always-show-scrollbars" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="vsync">VSync<p class="description">Sync page rendering to your display when supported.</p></label>
+                            <input id="vsync" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="fps-cap-enabled">Limit page FPS<p class="description">VSync may lower the frame rate to fit the display’s refresh cycle.</p></label>
+                            <input id="fps-cap-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="fps-cap">Maximum FPS</label>
+                            <input id="fps-cap" type="number" min="1" max="1000" step="1" value="60" disabled />
                         </div>
                         <div class="card-group inline-container control-row">
                             <label for="video-upscaling">Video upscaling<p class="description">Eligible GPU surfaces use the selected algorithm. Other surfaces use standard scaling.</p></label>
@@ -2569,6 +2615,9 @@
                 <h3 class="card-title">Startup</h3>
                 <div class="card">
                     <div class="card-body">
+                        <div class="card-group hidden" id="browser-import-row">
+                            <button type="button" class="secondary-button" id="browser-import">Import browser data…</button>
+                        </div>
                         <div class="card-group inline-container">
                             <label for="startup-mode">When Gribble starts</label>
                             <select id="startup-mode"><option value="last-session">Restore the previous session</option><option value="homepage">Open the homepage</option><option value="start-page">Open the start page</option><option value="specific-pages">Open these pages</option></select>

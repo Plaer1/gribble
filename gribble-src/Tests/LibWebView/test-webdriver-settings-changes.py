@@ -158,6 +158,14 @@ def run_test(webdriver_binary):
                 assert saved_preset == preset
                 assert json.loads((config / "Settings.json").read_text())["tabs"]["horizontalTabSize"] == preset
 
+            assert script("return document.querySelector('#vsync').checked && document.querySelector('#fps-cap').disabled")
+            changes = change("setAppearance", {"fpsCap": 30, "vsync": False})
+            assert changes["appearance"]["fpsCap"] == 30 and not changes["appearance"]["vsync"]
+            assert script("return document.querySelector('#fps-cap').value === '30' && !document.querySelector('#fps-cap').disabled")
+            assert json.loads((config / "Settings.json").read_text())["appearance"]["fpsCap"] == 30
+            assert change("setAppearance", {"fpsCap": 1001})["appearance"]["fpsCap"] == 0
+            change("setAppearance", {"fpsCap": 0, "vsync": True})
+
             # Software painting must not offer hardware modes, even after
             # restoring preferences from another computer.
             assert script("""

@@ -13,7 +13,7 @@ import androidx.core.graphics.ColorUtils
 import org.gribble.browser.engine.SceneAssets
 import org.json.JSONObject
 
-internal data class BrowserColor(val key: String, val label: String, val swatch: Color, val darkSaturation: Float)
+internal data class BrowserColor(val key: String, val label: String, val swatch: Color, val preset: JSONObject)
 
 internal fun contrast(a: Color,b: Color): Float {
     val x = a.luminance()
@@ -37,13 +37,12 @@ private fun readable(base: Color, dark: Boolean, surfaces: List<Color>): Color {
 
 internal class BrowserColors(context: Context, private val dark: Boolean) {
     private val data = JSONObject(SceneAssets.read(context,"chrome.json"))
-    private val system = Color(context.getColor(if (dark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600))
     val themes = data.getJSONArray("themes").let { rows ->
         List(rows.length()) { index ->
             val row = rows.getJSONObject(index)
             BrowserColor(row.getString("key"),uiText(row.getString("label")),
-                if (row.isNull("color")) system else Color(android.graphics.Color.parseColor(row.getString("color"))),
-                row.getDouble("dark").toFloat())
+                Color(android.graphics.Color.parseColor(row.getString("color"))),
+                row)
         }
     }
 
@@ -52,13 +51,17 @@ internal class BrowserColors(context: Context, private val dark: Boolean) {
         val clank = theme.key == "open-clank"
         val mode = if (dark) "dark" else "light"
         val colors = data.getJSONObject("bases").getJSONObject(if (clank) "open_clank_$mode" else mode)
-        val surface = if (dark) theme.darkSaturation else data.getDouble("saturation").toFloat()
-        val ink = data.getDouble("ink").toFloat()
-        val hue = theme.swatch.hsl()[0]
-        fun role(name: String, saturation: Float = surface): Color {
-            val original = Color(android.graphics.Color.parseColor(colors.getString(name)))
-            if (theme.key == "neutral" || clank || original.alpha < 1f) return original
-            return Color.hsl(hue,saturation,original.hsl()[2])
+        val preset = theme.preset
+        val usePreset = !clank && preset.getBoolean("dark") == dark
+        fun role(name: String): Color {
+            val key = if (!usePreset) null else when (name) {
+                "toolbar", "surface" -> "panel"
+                "page", "strip", "sidebar", "field", "field_focused" -> "page"
+                "icon", "text", "muted" -> "ink"
+                "separator", "divider" -> "border"
+                else -> null
+            }
+            return Color(android.graphics.Color.parseColor(if (key == null) colors.getString(name) else preset.getString(key)))
         }
         val toolbar = role("toolbar")
         val sheet = role("surface")
@@ -67,8 +70,8 @@ internal class BrowserColors(context: Context, private val dark: Boolean) {
         val sidebar = role("sidebar")
         val field = role("field").compositeOver(toolbar)
         return Design.ChromePalette(strip,toolbar,sidebar,field,role("field_focused"),
-            role("text",ink),readable(role("muted",ink),dark,listOf(toolbar,sheet,page,strip,field)),
-            role("icon",ink),role("disabled",ink),role("separator"),role("divider"),page,
+            role("text"),readable(role("muted"),dark,listOf(toolbar,sheet,page,strip,field)),
+            role("icon"),role("disabled"),role("separator"),role("divider"),page,
             role("hover"),readable(theme.swatch,dark,listOf(toolbar,sheet,page,strip,sidebar,field)),sheet,page,dark)
     }
 }

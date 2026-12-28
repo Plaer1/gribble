@@ -12,7 +12,7 @@
             <select id="tab-picker" title="Tab to inspect"></select>
             <button id="refresh-dom" class="tool-button" title="Reload the DOM tree and page data">Refresh</button>
             <button id="pick-node" class="tool-button" title="Pick an element in the page">Pick element</button>
-            <span id="status" class="devtools-status"></span>
+            <span id="status" role="status" class="devtools-status"></span>
         </header>
 
         <nav class="tool-tabs" role="tablist">
@@ -21,17 +21,18 @@
             <button class="tool-tab" data-panel="sources" role="tab">Sources</button>
             <button class="tool-tab" data-panel="application" role="tab">Application</button>
             <button class="tool-tab" data-panel="styles" role="tab">Styles</button>
+            <button id="rail-toggle" class="rail-toggle" aria-pressed="false">Hide sidebar</button>
         </nav>
 
         <!-- Inspector ------------------------------------------------------- -->
         <section id="panel-inspector" class="tool-panel active">
             <div class="inspector-main">
                 <section class="tree-pane">
-                    <h2 class="pane-title">DOM Tree</h2>
-                    <input id="tree-filter" class="pane-filter" type="search" placeholder="Filter nodes" />
+                    <h2 class="pane-title">DOM Tree <output id="tree-results" aria-live="polite"></output></h2>
+                    <input id="tree-filter" class="pane-filter" type="search" placeholder="Filter nodes" aria-label="Filter nodes" title="Text, #id or .class · Enter for next, Shift+Enter for previous" />
                     <div id="dom-tree" class="dom-tree" role="tree"></div>
                 </section>
-                <div id="inspector-divider" class="inspector-divider" title="Drag to resize the styles pane"></div>
+                <div id="inspector-divider" tabindex="0" role="separator" aria-label="Styles pane width" aria-orientation="vertical" class="inspector-divider" title="Drag to resize the styles pane"></div>
                 <section class="side-pane">
                     <nav class="side-tabs">
                         <button class="side-tab active" data-side="styles">Styles</button>
@@ -78,8 +79,13 @@
             <div id="console-output" class="console-output"></div>
             <div class="console-input-row">
                 <span class="console-prompt">&gt;</span>
-                <input id="console-input" type="text" spellcheck="false"
-                    placeholder="JavaScript expression; Enter evaluates it in the inspected tab" />
+                <div class="console-entry">
+                    <div id="console-options" role="listbox" hidden></div>
+                    <textarea id="console-input" rows="1" spellcheck="false" aria-label="JavaScript expression"
+                        aria-controls="console-options" aria-autocomplete="list"
+                        placeholder="Enter to run · Shift+Enter for a new line · Tab to complete"></textarea>
+                </div>
+                <button id="console-run" class="tool-button">Run</button>
             </div>
         </section>
 
@@ -97,12 +103,33 @@
                 <section class="sources-tree-pane">
                     <h2 class="pane-title">Page</h2>
                     <input id="source-filter" class="pane-filter" type="search" placeholder="Filter sources" />
+                    <input id="source-search" class="pane-filter" type="search" placeholder="Search all scripts ↵" aria-label="Search all scripts" />
+                    <div id="source-results" hidden>
+                        <div id="source-count" role="status"></div>
+                        <div id="source-matches"></div>
+                    </div>
                     <div id="sources-tree" class="sources-tree"></div>
                 </section>
                 <section class="editor-pane">
                     <div id="editor-title" class="editor-title">Select a source to view it.</div>
+                    <div id="source-actions" hidden>
+                        <div class="source-actions">
+                            <input id="source-find" class="pane-filter" type="search" placeholder="Find in file" aria-label="Find in file" />
+                            <button class="tool-button" id="source-prev" title="Previous match" aria-label="Previous match">↑</button>
+                            <button class="tool-button" id="source-next" title="Next match" aria-label="Next match">↓</button>
+                            <input id="source-line" class="pane-filter" type="text" placeholder="Line:col" aria-label="Go to line or line and column" />
+                            <button class="tool-button" id="source-go">Go</button>
+                            <button class="tool-button" id="source-copy">Copy location</button>
+                            <button class="tool-button" id="source-format" aria-pressed="false" title="Show visual breaks without changing source offsets">Format view</button>
+                            <button class="tool-button" id="source-wrap" aria-pressed="false">Wrap</button>
+                            <button class="tool-button" id="source-edit">Edit copy</button>
+                            <button class="tool-button" id="source-export">Export</button>
+                        </div>
+                        <select hidden id="source-original" aria-label="Embedded source map"></select>
+                        <div id="source-note" role="status"></div>
+                    </div>
                     <div id="editor-body" class="editor-body">
-                        <div class="empty-note big">Workspace folder sync is not yet supported.<br />Pick a page source on the left to read it here.</div>
+                        <div class="empty-note big">Choose a script to inspect or edit a local copy.</div>
                     </div>
                 </section>
                 <aside class="debugger-sidebar">
@@ -187,7 +214,7 @@
                 <section class="sheet-source-pane">
                     <div id="sheet-source-title" class="editor-title">Select a style sheet to view its source.</div>
                     <div id="sheet-source-body" class="editor-body">
-                        <div class="empty-note big">Editing and saving style sheets is not yet supported.<br />This pane is read-only.</div>
+                        <div class="empty-note big">Select an author sheet to edit its CSS.</div>
                     </div>
                 </section>
                 <aside class="at-rules-pane">

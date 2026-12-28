@@ -94,7 +94,11 @@ TEST_CASE(force_dark_override_saves_explicit_choices_and_observes_changes)
     EXPECT_EQ(override.currentData().toInt(), -1);
     override.setCurrentIndex(override.findData(1));
     EXPECT(settings.force_dark_for_host("example.com"sv));
+    override.setCurrentIndex(override.findData(2));
+    EXPECT(settings.background_only_for_host("example.com"sv, WebView::IsPrivate::No));
+    EXPECT(!settings.force_dark_for_host("example.com"sv));
     override.setCurrentIndex(override.findData(0));
+    EXPECT(!settings.background_only_for_host("example.com"sv, WebView::IsPrivate::No));
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), false);
     settings.set_force_dark_for_host("example.com"_string, true);
     EXPECT_EQ(override.currentData().toInt(), 1);

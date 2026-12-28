@@ -6,6 +6,7 @@
 
 #include <AK/Array.h>
 #include <AK/Math.h>
+#include <LibWebCommon/WebView/ColorTheme.h>
 #include <LibWebView/Settings.h>
 #include <UI/Qt/Theme.h>
 
@@ -340,83 +341,10 @@ static PanelColors const open_clank_dark_panel {
     .information = rgba(246, 190, 72, 0.18),
 };
 
-// How saturated the surfaces are in the tint's hue, and the text and icons on them, which take on only a trace of it.
-static constexpr float SURFACE_TINT_SATURATION = 0.22f;
-static constexpr float INK_TINT_SATURATION = 0.12f;
-
-// A color theme is made from one or two base colors. Its chrome and panel colors are derived from those of the neutral
-// theme, by giving each surface the tint's hue while keeping its lightness, so contrast stays as it is.
-// NB: Dark violet surfaces mark private windows, so no theme should tint with a deep violet hue. Lavender is bluer and
-//     lighter than the private windows' violet, and its dark surfaces are less saturated to stay clear of them.
 struct ColorThemeDefinition {
-    // The hue the surfaces take on, or none to keep them neutral.
-    Optional<QColor> tint;
-    // The color of focus rings, selection and selected rows, or none to follow the system's accent color.
     Optional<QColor> accent;
-    // How saturated the surfaces of the dark appearance are in the tint's hue.
-    float dark_surface_saturation { SURFACE_TINT_SATURATION };
     bool is_open_clank { false };
 };
-
-// Each tinted theme is made from a single base color, which is both its tint and its accent.
-static ColorThemeDefinition color_theme_definition(WebView::ColorTheme theme)
-{
-    auto from_base_color = [](QRgb base_color) {
-        return ColorThemeDefinition { .tint = rgb(base_color), .accent = rgb(base_color) };
-    };
-
-    switch (theme) {
-    case WebView::ColorTheme::Neutral:
-        return {};
-    case WebView::ColorTheme::Harbor:
-        return from_base_color(0x2f6fd6);
-    case WebView::ColorTheme::Glacier:
-        return from_base_color(0x1798b8);
-    case WebView::ColorTheme::Lagoon:
-        return from_base_color(0x12957f);
-    case WebView::ColorTheme::Moss:
-        return from_base_color(0x3b8f3e);
-    case WebView::ColorTheme::Saffron:
-        return from_base_color(0xc99500);
-    case WebView::ColorTheme::Copper:
-        return from_base_color(0xd0631c);
-    case WebView::ColorTheme::Cherry:
-        return from_base_color(0xd1344b);
-    case WebView::ColorTheme::Blossom:
-        return from_base_color(0xd2459a);
-    case WebView::ColorTheme::Lavender: {
-        auto definition = from_base_color(0x7563d4);
-        definition.dark_surface_saturation = 0.14f;
-        return definition;
-    }
-    case WebView::ColorTheme::OpenClank: {
-        auto definition = from_base_color(0xf6be48);
-        definition.is_open_clank = true;
-        return definition;
-    }
-    }
-    VERIFY_NOT_REACHED();
-}
-
-// NB: Translucent fills, such as hovers and the address field, stay neutral, and take on the tint of the surface below.
-static void tint(QColor& color, QColor const& tint, float saturation)
-{
-    if (color.alpha() != 255)
-        return;
-    color = QColor::fromHslF(tint.hslHueF(), saturation, color.lightnessF());
-}
-
-static ChromeColors derive_chrome(ChromeColors const& neutral, Optional<QColor> const& tint_color, float surface_saturation)
-{
-    auto colors = neutral;
-    if (!tint_color.has_value())
-        return colors;
-    for (auto* surface : { &colors.strip, &colors.toolbar, &colors.sidebar, &colors.field_focused, &colors.separator, &colors.divider })
-        tint(*surface, *tint_color, surface_saturation);
-    for (auto* ink : { &colors.text, &colors.muted, &colors.icon, &colors.disabled })
-        tint(*ink, *tint_color, INK_TINT_SATURATION);
-    return colors;
-}
 
 // https://www.w3.org/TR/WCAG21/#dfn-relative-luminance
 static float relative_luminance(QColor const& color)
@@ -451,20 +379,6 @@ static QColor with_contrast(QColor color, QColor const& background, float minimu
     return color;
 }
 
-static PanelColors derive_panel(PanelColors const& neutral, Optional<QColor> const& tint_color, float surface_saturation)
-{
-    auto colors = neutral;
-    if (!tint_color.has_value())
-        return colors;
-    for (auto* surface : { &colors.surface, &colors.separator, &colors.separator_soft, &colors.page })
-        tint(*surface, *tint_color, surface_saturation);
-    for (auto* ink : { &colors.text, &colors.body, &colors.muted, &colors.shortcut })
-        tint(*ink, *tint_color, INK_TINT_SATURATION);
-    // NB: The tint can take the shortcuts, which are as small as other text, below what text needs on the panel.
-    colors.shortcut = with_contrast(colors.shortcut, colors.surface, 4.5f, colors.surface.lightnessF() < 0.5f ? Adjustment::Lighten : Adjustment::Darken);
-    return colors;
-}
-
 static ColorThemeDefinition s_color_theme;
 static ChromeColors s_light_chrome = light_chrome;
 static ChromeColors s_dark_chrome = dark_chrome;
@@ -473,11 +387,29 @@ static PanelColors s_dark_panel = dark_panel;
 
 void set_color_theme(WebView::ColorTheme theme)
 {
-    s_color_theme = color_theme_definition(theme);
-    s_light_chrome = derive_chrome(light_chrome, s_color_theme.tint, SURFACE_TINT_SATURATION);
-    s_dark_chrome = derive_chrome(dark_chrome, s_color_theme.tint, s_color_theme.dark_surface_saturation);
-    s_light_panel = derive_panel(light_panel, s_color_theme.tint, SURFACE_TINT_SATURATION);
-    s_dark_panel = derive_panel(dark_panel, s_color_theme.tint, s_color_theme.dark_surface_saturation);
+    s_light_chrome = light_chrome;
+    s_dark_chrome = dark_chrome;
+    s_light_panel = light_panel;
+    s_dark_panel = dark_panel;
+    s_color_theme = {};
+    if (theme == WebView::ColorTheme::OpenClank) {
+        s_color_theme.is_open_clank = true;
+        s_color_theme.accent = rgb(0xf6be48);
+        return;
+    }
+    auto preset = WebView::theme_preset(theme);
+    if (!preset.has_value())
+        return;
+    s_color_theme.accent = rgb(preset->accent);
+    auto& chrome = preset->dark ? s_dark_chrome : s_light_chrome;
+    auto& panel = preset->dark ? s_dark_panel : s_light_panel;
+    chrome.strip = chrome.sidebar = panel.page = rgb(preset->page);
+    chrome.toolbar = panel.surface = rgb(preset->panel);
+    chrome.field = chrome.field_focused = rgb(preset->page);
+    chrome.separator = chrome.divider = panel.separator = panel.separator_soft = rgb(preset->border);
+    chrome.text = chrome.icon = panel.text = panel.body = rgb(preset->ink);
+    chrome.muted = panel.muted = panel.shortcut = rgb(preset->ink);
+    panel.link = rgb(preset->link);
 }
 
 // NB: With increased contrast, the chrome stays neutral whatever the color theme.

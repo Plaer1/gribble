@@ -406,6 +406,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
+    if (is_tab && is_private() == WebView::IsPrivate::No) {
+        on_request_browser_import = [this] {
+            if (auto* ui = ConnectionFromUI::the())
+                ui->send<Messages::HubClient::ViewRequestBrowserImport>(view_id());
+        };
+    }
+
 #if defined(AK_OS_MACOS)
     on_request_dictionary_lookup = [this](WebView::DictionaryLookup const& lookup, Gfx::IntPoint position) {
         if (auto* ui = ConnectionFromUI::the())

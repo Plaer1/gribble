@@ -48,8 +48,11 @@ for (const entry of ['scene','paint','weather']) {
 
 // Use the same selector heuristics and declarations as the desktop pickers.
 // The Android UI owns the gesture, review and commit. No JS bridge is exposed.
-const runtime = fs.readFileSync('../../../Libraries/LibWeb/ContentBlocking/CosmeticScripts.cpp','utf8')
-    .split('StringView const element_picker_source =')[1];
+const cosmeticSources = fs.readFileSync('../../../Libraries/LibWeb/ContentBlocking/CosmeticScripts.cpp','utf8');
+const evaluator = cosmeticSources.match(/procedural_filter_evaluator_source = R"~~~\(([\s\S]*?)\)~~~"sv;/);
+if (!evaluator) throw Error('Check desktop procedural filter source');
+fs.writeFileSync(output+'/procedural-filters.js',evaluator[1]);
+const runtime = cosmeticSources.split('StringView const element_picker_source =')[1];
 const extract = (from,to) => {
     const start = runtime.indexOf(from);
     const end = runtime.indexOf(to,start);

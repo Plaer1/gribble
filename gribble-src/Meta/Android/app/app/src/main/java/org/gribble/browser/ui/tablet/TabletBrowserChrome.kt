@@ -249,25 +249,27 @@ private fun TabletTopBar(model: BrowserModel, unified: Boolean = false) {
                     modifier = Modifier.size(Design.Size.icon),
                 )
             }
-            BasicTextField(
-                value = model.addressValue,
-                onValueChange = model::editAddress,
-                modifier = Modifier
-                    .weight(1f)
-                    .addressFocus(model, focusRequester)
-                    .addressKeys(model,focus)
-                    .semantics { contentDescription = addressLabel },
-                textStyle = Design.Font.body.copy(color = chrome.text),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Go,
-                ),
-                keyboardActions = KeyboardActions(onGo = { model.submitAddress(); focus.clearFocus() }),
-                singleLine = true,
-                decorationBox = { inner ->
-                    org.gribble.browser.ui.shared.AddressDisplay(model, addressHintText, Design.Font.body, inner)
-                },
-            )
+            org.gribble.browser.ui.shared.AddressSelection(model) {
+                BasicTextField(
+                    value = model.addressValue,
+                    onValueChange = model::editAddress,
+                    modifier = Modifier
+                        .weight(1f)
+                        .addressFocus(model, focusRequester)
+                        .addressKeys(model,focus)
+                        .semantics { contentDescription = addressLabel },
+                    textStyle = Design.Font.body.copy(color = chrome.text),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go,
+                    ),
+                    keyboardActions = KeyboardActions(onGo = { model.submitAddress(); focus.clearFocus() }),
+                    singleLine = true,
+                    decorationBox = { inner ->
+                        org.gribble.browser.ui.shared.AddressDisplay(model, addressHintText, Design.Font.body, inner)
+                    },
+                )
+            }
         }
 
     }

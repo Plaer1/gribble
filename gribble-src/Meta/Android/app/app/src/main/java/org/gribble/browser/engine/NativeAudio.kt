@@ -36,7 +36,9 @@ internal class NativeAudio(context: Context, private val activity: (Boolean) -> 
         private set
     private var track: AudioTrack? = null
     private var active = false
-    private var lastSound = 0L
+    @Volatile private var lastSound = 0L
+    val hasPlayback: Boolean
+        get() = lastSound > 0 && SystemClock.elapsedRealtime() - lastSound <= 600
     private var retryAt = 0L
 
     fun prepare(home: File) {
@@ -129,14 +131,16 @@ internal class NativeAudio(context: Context, private val activity: (Boolean) -> 
             if (muted || !foreground || now-lastSound > 600) {
                 if (track != null || request != null) releaseOutput()
             }
-            if (count <= 0 || muted || !foreground) continue
+            if (count <= 0) continue
             var signal = false
             for (i in 0 until count/4) {
                 val sample = samples.get(i)
                 if (!sample.isFinite()) samples.put(i,0f)
                 else if (abs(sample) > 0.0001f) signal = true
             }
+            // Discard needs the input signal even when the output device is muted or released.
             if (signal) lastSound = now
+            if (muted || !foreground) continue
             if (!signal && track == null) continue
             if (!acquire(now)) {
                 playing(false)

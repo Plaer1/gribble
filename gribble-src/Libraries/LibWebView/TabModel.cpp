@@ -644,6 +644,20 @@ ErrorOr<void> TabModel::set_display_title_override(SessionTabId id, Optional<Str
     return {};
 }
 
+ErrorOr<void> TabModel::set_muted(SessionTabId id, bool muted)
+{
+    auto it = m_tabs.find(id);
+    if (it == m_tabs.end())
+        return invalid_input();
+    if (it->value.muted == muted)
+        return {};
+    it->value.muted = muted;
+    TabModelDelta delta;
+    delta.updated.append(ModelItemId::tab(id));
+    notify_change(move(delta));
+    return {};
+}
+
 ErrorOr<void> TabModel::set_pinned(SessionTabId id, bool pinned)
 {
     auto it = m_tabs.find(id);

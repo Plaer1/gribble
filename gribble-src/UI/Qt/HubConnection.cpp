@@ -10,12 +10,14 @@
 #include <LibCore/Process.h>
 #include <LibGamepad/SDLGamepadSource.h>
 #include <LibIPC/ReplyScope.h>
+#include <LibURL/InternalURLs.h>
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/NotificationBackend.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
+#include <UI/Qt/BrowserImportDialog.h>
 #include <UI/Qt/ExtensionInstall.h>
 #include <UI/Qt/ExtensionPopover.h>
 #include <UI/Qt/ExtensionSidePanel.h>
@@ -1057,6 +1059,19 @@ void HubConnection::view_dom_node_screenshot_ready(u64 view_id, u64 generation, 
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_dom_node_screenshot_ready)
         view->on_dom_node_screenshot_ready(generation, move(path), move(error));
+}
+
+void HubConnection::view_request_browser_import(u64 view_id)
+{
+    // The user can switch tabs or navigate away before the Hub request arrives.
+    auto* window = Application::the().active_window_if_any();
+    if (!window || !window->isActiveWindow() || window->is_private() != WebView::IsPrivate::No)
+        return;
+    auto* tab = window->current_tab();
+    if (!tab || !tab->is_loaded() || tab->view().view_id() != view_id
+        || !tab->view().url().equals(URL::about_settings(), URL::ExcludeFragment::Yes))
+        return;
+    show_browser_import(*window);
 }
 
 void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request)

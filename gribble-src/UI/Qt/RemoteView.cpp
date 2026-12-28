@@ -112,6 +112,8 @@ void RemoteView::retry_opening_view()
         return;
     m_initial_state_to_open_view_with.clear();
     s_views.set(m_view_id, this);
+    if (exchange(m_restore_mute_on_open, false))
+        restore_page_mute();
     did_open_view();
     if (m_pinned)
         HubConnection::the().async_view_set_pinned(view_id(), true);
@@ -491,6 +493,16 @@ void RemoteView::release_backing_store_to_page(u64 page_id, i32 bitmap_id)
 {
     if (auto* hub = HubConnection::the_if_connected())
         hub->async_release_backing_store(page_id, bitmap_id);
+}
+
+void RemoteView::restore_page_mute()
+{
+    if (!view_id()) {
+        m_restore_mute_on_open = true;
+        return;
+    }
+    if (page_mute_state() == Web::HTML::MuteState::Unmuted)
+        toggle_page_mute_state();
 }
 
 void RemoteView::set_pinned(bool pinned)
