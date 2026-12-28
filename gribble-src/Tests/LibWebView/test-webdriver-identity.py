@@ -1603,6 +1603,7 @@ def run_test(webdriver_binary, form_factors_only=False, ua_promise_only=False):
             # This checks native hostname boundaries, canonical exact-URL export, ignore-case regex resolution,
             # and stale-revision rejection without mutating the existing persona import flow.
             selector_source = json.dumps({
+                "OtherSettings": {"spoof_override": True},
                 "PermanentSpoofs": [
                     {"domain": "selector.example.test", "user_agent": {"title": "Host selector persona", "ua_string": "HostSelector/1"}},
                     {"domain": f"http://user:secret@127.0.0.1:{server_port}/Exact/Case?Query=Yes#ignored", "user_agent": {"title": "Exact selector persona", "ua_string": "ExactSelector/1"}},
@@ -1979,7 +1980,7 @@ def run_managed_identity_smoke(webdriver_binary):
 
             assert policy_path.read_bytes() == original_policy_bytes, "managed identity policy file was modified by the browser"
 
-            browser_binary = Path(webdriver_binary).resolve().with_name("Ladybird")
+            browser_binary = Path(webdriver_binary).resolve().with_name("ladybird")
             if not browser_binary.exists():
                 browser_binary = browser_binary.with_suffix(".exe")
             assert browser_binary.is_file(), f"Could not locate native browser beside WebDriver: {browser_binary}"
