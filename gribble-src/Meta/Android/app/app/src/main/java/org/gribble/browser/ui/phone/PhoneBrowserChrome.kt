@@ -150,6 +150,7 @@ private fun PhoneAddressBar(model: BrowserModel, focusRequester: FocusRequester,
 
 @Composable
 private fun PhoneAction(model: BrowserModel, action: String) {
+    if (action == "downloads") return org.gribble.browser.ui.pages.DownloadsButton(model)
     val chrome = Design.chrome()
     val icon = when (action) {
         "back" -> Icons.AutoMirrored.Filled.ArrowBack

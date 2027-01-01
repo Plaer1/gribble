@@ -130,8 +130,10 @@ pub(crate) mod system {
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_READWRITE: u32 = 0x04;
+    #[cfg(target_arch = "x86_64")]
     const PAGE_GUARD: u32 = 0x100;
 
+    #[cfg(target_arch = "x86_64")]
     #[repr(C)]
     struct MemoryBasicInformation {
         base_address: *mut c_void,
@@ -148,6 +150,7 @@ pub(crate) mod system {
     unsafe extern "system" {
         fn VirtualAlloc(address: *mut c_void, size: usize, allocation_type: u32, protect: u32) -> *mut c_void;
         fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+        #[cfg(target_arch = "x86_64")]
         fn VirtualQuery(address: *const c_void, information: *mut MemoryBasicInformation, length: usize) -> usize;
     }
 
@@ -176,10 +179,12 @@ pub(crate) mod system {
         unsafe { !VirtualAlloc(address.as_ptr().cast(), size, MEM_COMMIT, PAGE_READWRITE).is_null() }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub unsafe fn try_commit_guard(address: NonNull<u8>, size: usize) -> bool {
         unsafe { !VirtualAlloc(address.as_ptr().cast(), size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null() }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub unsafe fn start_of_memory_up_to(low: NonNull<u8>, high: usize) -> usize {
         let mut address = low.addr().get();
         while address < high {

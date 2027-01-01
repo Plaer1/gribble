@@ -27,12 +27,14 @@
 #include <UI/Qt/Theme.h>
 
 #include <QMenu>
+#include <QPointer>
+#include <QTimer>
 
 namespace Ladybird {
 
 static HashMap<u64, RemoteView*> s_views;
 
-RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::InitialState initial_state)
+RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::InitialState initial_state, bool deferred)
     : BookmarkStoreObserver(Application::bookmark_store())
     , m_widget(widget)
     , m_is_private(initial_state.is_private)
@@ -48,7 +50,16 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
             identity_binding_failed = !bound;
         }
         m_state = HubConnection::the().view_description(*view_id);
-    } else if (!open_view(initial_state)) {
+    } else if (!open_view(initial_state, deferred)) {
+        if (deferred) {
+            m_state.url = URL::about_blank();
+            m_state.displayed_url = URL::about_blank();
+            m_state.permission_origin = URL::Origin::create_opaque();
+            m_state.zoom_level = 1.0;
+            m_state.logical_tab_identity = initial_state.logical_tab_identity;
+            m_state.logical_window_id = initial_state.logical_window_id;
+            m_state.tab_restore_disposition = initial_state.tab_restore_disposition;
+        }
         m_initial_state_to_open_view_with = move(initial_state);
     }
 
@@ -81,9 +92,9 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
         s_views.set(m_view_id, this);
 }
 
-bool RemoteView::open_view(Hub::View::InitialState initial_state)
+bool RemoteView::open_view(Hub::View::InitialState initial_state, bool deferred)
 {
-    auto view = HubConnection::the().create_view({
+    Hub::NewViewRequest request {
         .is_private = initial_state.is_private,
         .device_pixel_ratio = initial_state.device_pixel_ratio,
         .maximum_frames_per_second = initial_state.maximum_frames_per_second,
@@ -98,7 +109,44 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
         .logical_tab_identity = initial_state.logical_tab_identity,
         .logical_window_id = initial_state.logical_window_id,
         .requires_logical_tab_identity_binding = initial_state.requires_logical_tab_identity_binding,
-    });
+    };
+    auto& hub = HubConnection::the();
+    if (deferred) {
+        // The tab can queue navigation and history while it has no view. Keep the
+        // reply alive past the UI deadline so late Hub objects can be released.
+        using Response = Messages::HubServer::CreateViewResponse;
+        auto buffer = MUST(Messages::HubServer::CreateView::static_encode(request));
+        auto generation = ++m_open_generation;
+        m_open_pending = true;
+        QTimer::singleShot(15000, &m_action_owner, [this, generation] {
+            if (generation == m_open_generation && m_open_pending) {
+                dbgln("Timed out opening deferred tab (attempt {})", generation);
+                opening_failed();
+            }
+        });
+        hub.send_request(buffer, Response::static_message_id(), [this, guard = QPointer<QObject>(&m_action_owner), connection = &hub, generation](IPC::ReplyOr<NonnullOwnPtr<IPC::Message>> reply) {
+            auto* response = reply.is_error() ? nullptr : &static_cast<Response&>(*reply.value());
+            if (!guard || generation != m_open_generation || !m_open_pending) {
+                if (response && response->view_id() && HubConnection::the_if_connected() == connection)
+                    connection->async_destroy_view(response->view_id());
+                return;
+            }
+            if (!response || !response->view_id()) {
+                opening_failed();
+                return;
+            }
+            m_open_pending = false;
+            m_view_id = response->view_id();
+            m_state = response->take_state();
+            auto const& target = *m_initial_state_to_open_view_with;
+            if (target.logical_window_id.has_value() && target.logical_tab_identity.has_value()
+                && m_state.logical_window_id.has_value() && target.logical_window_id != m_state.logical_window_id)
+                update_logical_tab_window(*target.logical_tab_identity, *m_state.logical_window_id, *target.logical_window_id);
+            finish_opening_view();
+        });
+        return false;
+    }
+    auto view = hub.create_view(move(request));
     m_view_id = view.view_id();
     m_state = view.take_state();
     return m_view_id != 0;
@@ -106,10 +154,27 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
 
 void RemoteView::retry_opening_view()
 {
-    VERIFY(m_initial_state_to_open_view_with.has_value());
-    if (!open_view(*m_initial_state_to_open_view_with))
-        return;
+    if (!m_open_pending && m_initial_state_to_open_view_with.has_value())
+        open_view(*m_initial_state_to_open_view_with, true);
+}
+
+void RemoteView::opening_failed()
+{
+    m_open_pending = false;
+    m_state.crash_overlay_active = true;
+    if (on_crash_overlay_state_change)
+        on_crash_overlay_state_change(true);
+}
+
+void RemoteView::finish_opening_view()
+{
     m_initial_state_to_open_view_with.clear();
+    // The Hub owns candidate wake. Never replay an ordinary navigation over
+    // recovered history or navigate a tab whose identity was rejected.
+    if (tab_restore_disposition() != WebView::TabRestoreDisposition::NativeSessionRestore) {
+        m_session_history_snapshot_once_opened.clear();
+        release_navigation_once_opened();
+    }
     s_views.set(m_view_id, this);
     if (exchange(m_restore_mute_on_open, false))
         restore_page_mute();
@@ -166,6 +231,7 @@ void RemoteView::load_url(Optional<URL::URL> const& url, Web::Bindings::Navigati
 {
     if (m_view_id == 0) {
         release_navigation_once_opened();
+        m_state.deferred_first_load = url;
         m_navigation_once_opened = DeferredLoad { url, navigation_history_behavior };
         return;
     }
@@ -176,6 +242,7 @@ void RemoteView::load(TabNavigation request)
 {
     if (m_view_id == 0) {
         release_navigation_once_opened();
+        m_state.deferred_first_load = request.descriptor.url;
         m_navigation_once_opened = move(request);
         return;
     }
@@ -221,6 +288,11 @@ bool RemoteView::update_logical_tab_window(WebView::LogicalTabIdentity const& id
         || !m_state.logical_window_id.has_value() || *m_state.logical_window_id != expected_window_id) {
         fail_closed_identity_binding("This tab's saved window ownership could not be verified."_string);
         return false;
+    }
+    if (!m_view_id && m_initial_state_to_open_view_with.has_value()) {
+        m_initial_state_to_open_view_with->logical_window_id = new_window_id;
+        m_state.logical_window_id = new_window_id;
+        return true;
     }
     auto updated = HubConnection::the().view_update_logical_tab_window(m_view_id, identity, expected_window_id, new_window_id);
     if (!updated) {

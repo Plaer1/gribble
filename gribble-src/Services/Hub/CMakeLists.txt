@@ -23,6 +23,8 @@ set(SOURCES
     ConnectionFromUI.cpp
     DownloadCandidateCollector.cpp
     DownloadCenter.cpp
+    DownloadCenterTorrents.cpp
+    DownloadPreferences.cpp
     HibernationCoordinator.cpp
     HibernationJournal.cpp
     SiteHotlist.cpp
@@ -32,11 +34,12 @@ set(SOURCES
     main.cpp
 )
 
+add_subdirectory(${LADYBIRD_SOURCE_DIR}/Libraries/LibTorrent ${CMAKE_CURRENT_BINARY_DIR}/LibTorrent)
 add_executable(Hub ${SOURCES})
 add_dependencies(Hub hubipc)
 target_include_directories(Hub PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
 target_include_directories(Hub PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
-target_link_libraries(Hub PRIVATE hub_service hubipc LibCore LibGfx LibHTTP LibIPC LibMain LibRequests LibURL LibWebView LibFileSystem LibWebCommon LibThreading session_history_snapshot_storage)
+target_link_libraries(Hub PRIVATE GribbleTorrent hub_service hubipc LibCore LibGfx LibHTTP LibIPC LibMain LibRequests LibURL LibWebView LibFileSystem LibWebCommon LibThreading session_history_snapshot_storage)
 
 if (WIN32)
     ladybird_windows_bin(Hub CONSOLE)

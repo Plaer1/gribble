@@ -14,6 +14,7 @@
 
 namespace Ladybird {
 
+class BrowserWindow;
 class DownloadsPage final
     : public WebUIPage
     , public RemoteDownloadsObserver {
@@ -28,6 +29,7 @@ private:
     virtual void download_updated(RemoteDownloads::Download const&) override;
     virtual void download_removed(u64, WebView::IsPrivate) override;
 
+    BrowserWindow* owner_window() const;
     void schedule_snapshot();
     bool load_downloads();
     void queue_action(StringView action, JsonArray ids);
@@ -37,6 +39,8 @@ private:
     Optional<u64> m_owner_view_id;
     QTimer m_snapshot_timer;
     u64 m_observer_id { 0 };
+    bool m_torrent_enabled { false };
+    bool m_show_url { true };
     JsonArray m_jobs;
     HashMap<u64, String> m_manager_ids;
 };

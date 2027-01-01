@@ -80,7 +80,9 @@ internal fun UserSettings.desktopTabs(): JSONObject {
         .put("automaticHibernationTimeoutMinutes", if (minutes == 0) 240 else minutes)
     return tabs.put("showTabCloseButton", closeButtons != "never")
         .put("tabCloseButtonPolicy", if (closeButtons == "always") "always" else "selected-or-hover")
-        .put("cyclerPresentation", if (cyclePreview) "thumbnails" else "list")
+        .put("cyclerPresentation", cycleStyle)
+        .put("tabLoadPolicy",tabLoadPolicy)
+        .put("tabLoadThreshold",effectiveTabThreshold)
 }
 
 internal fun prepareTabChanges(tabs: JSONObject): UserSettings.() -> Unit {
@@ -99,7 +101,11 @@ internal fun prepareTabChanges(tabs: JSONObject): UserSettings.() -> Unit {
     require(interval in 1..10080)
     val automatic = tabs.getBoolean("automaticHibernationEnabled")
     val presentation = tabs.getString("cyclerPresentation")
-    require(presentation == "thumbnails" || presentation == "list")
+    require(presentation in setOf("thumbnails","list","album-cover"))
+    val loadPolicy = tabs.optString("tabLoadPolicy","on-open")
+    require(loadPolicy in setOf("on-open","on-focus","after-threshold"))
+    val threshold = if (tabs.has("tabLoadThreshold")) tabs.getInt("tabLoadThreshold") else 10
+    require(threshold in 1..65535)
     return {
         wideTabs = wide
         flags.forEach { (pref, value) -> pref.set(this,value) }
@@ -108,5 +114,8 @@ internal fun prepareTabChanges(tabs: JSONObject): UserSettings.() -> Unit {
         discardMinutes = if (automatic) interval.toString() else "0"
         closeButtons = close
         cyclePreview = presentation == "thumbnails"
+        albumCover = presentation == "album-cover"
+        tabLoadPolicy = loadPolicy
+        tabLoadThreshold = threshold.toString()
     }
 }

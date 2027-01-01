@@ -6,10 +6,11 @@
 
 #pragma once
 
-#include <AK/Types.h>
-#include <AK/JsonValue.h>
+#include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/StringView.h>
+#include <AK/Types.h>
 #include <AK/Vector.h>
 #include <LibWebView/Settings.h>
 #include <UI/Qt/RemoteDownloads.h>
@@ -20,6 +21,7 @@
 
 class QComboBox;
 class QLabel;
+class QPlainTextEdit;
 class QLineEdit;
 class QMenu;
 class QTableView;
@@ -27,16 +29,24 @@ class QTimer;
 
 namespace Ladybird {
 
+class BrowserWindow;
 class DownloadCenterTableModel;
 class DownloadCenterFilterModel;
 
 // Native, session-scoped view of the Hub-owned queue. This widget contains no download transport or path policy.
-class DownloadCenterWindow final : public QDialog, private WebView::SettingsObserver, private RemoteDownloadsObserver {
+class DownloadCenterWindow final : public QDialog
+    , private WebView::SettingsObserver
+    , private RemoteDownloadsObserver {
     Q_OBJECT
 
 public:
     static void show_for(QWidget* parent, u64 view_id, WebView::IsPrivate);
     static void initialize_completion_notifications();
+    static QString transfer_preferences(BrowserWindow&, u64 view_id, WebView::IsPrivate, bool import_file);
+    static QString run_dialog(BrowserWindow&, u64 view_id, WebView::IsPrivate, StringView command, StringView format, JsonArray const& ids);
+    static bool can_act(JsonObject const&, StringView action);
+    static void open_settings(BrowserWindow&);
+    static QString torrent_details(JsonObject const&);
 
     ~DownloadCenterWindow() override;
 
@@ -47,11 +57,9 @@ private:
     bool rebind_request_view();
     void open_picker();
     void open_quick_picker();
-    void import_metadata(StringView format);
-    void export_metadata(StringView format);
-    void import_preferences_file();
-    void export_preferences_file();
-    void queue_imported_metadata(JsonArray const& records, JsonArray const& warnings);
+    void run_dialog(StringView command, StringView format = {});
+    bool selection_supports(StringView) const;
+    void update_selection();
     void refresh_snapshot();
     void schedule_refresh();
     void perform_action(StringView action, bool selected_only = true, bool confirm_file_deletion = false);
@@ -65,13 +73,6 @@ private:
     void reset_table_layout();
     void show_table_column_menu(QPoint const&);
     void edit_queue_preferences();
-    void remove_terminal_queue_entries(QStringList const& states);
-    void remove_visible_matches();
-    void remove_all_managed_queue_entries();
-    void remove_queue_batch();
-    void remove_by_host();
-    void remove_by_site();
-    void remove_ids(JsonArray ids, QString const& scope);
     void show_context_menu(QPoint const&);
     Vector<JsonValue> selected_ids() const;
     void open_selected_file(bool show_folder);
@@ -94,10 +95,12 @@ private:
     QTimer* m_summary_timer { nullptr };
     QTimer* m_table_layout_save_timer { nullptr };
     bool m_applying_table_layout { false };
+    bool m_restoring_selection { false };
     bool m_table_layout_applied { false };
     JsonObject m_preferences;
 
     QLabel* m_summary { nullptr };
+    QPlainTextEdit* m_details { nullptr };
     QLabel* m_feedback { nullptr };
     QLineEdit* m_search { nullptr };
     QComboBox* m_state_filter { nullptr };

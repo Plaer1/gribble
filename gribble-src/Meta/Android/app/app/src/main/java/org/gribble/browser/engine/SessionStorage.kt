@@ -30,6 +30,12 @@ internal class SessionStorage {
         } else CookieManager.getInstance().setAcceptThirdPartyCookies(view,thirdParty)
     }
 
+    fun downloadCookie(url: String, privateTab: Boolean): String? {
+        if (!accept) return null
+        val manager = if (privateTab) cookies else CookieManager.getInstance()
+        return manager?.getCookie(url)
+    }
+
     fun setCookies(enabled: Boolean) {
         accept=enabled
         CookieManager.getInstance().setAcceptCookie(enabled)

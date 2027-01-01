@@ -1,5 +1,7 @@
 const tabLayoutGroup = document.querySelector("#tab-layout-group");
 const discardHiddenTabsAfter = document.querySelector("#discard-hidden-tabs-after");
+const tabLoadPolicy = document.querySelector("#tab-load-policy");
+const tabLoadThreshold = document.querySelector("#tab-load-threshold");
 const tabProcesses = document.querySelector("#tab-processes");
 const keepSpareWebContentProcess = document.querySelector("#keep-spare-web-content-process");
 const horizontalTabMinWidthPreset = document.querySelector("#horizontal-tab-min-width-preset");
@@ -41,6 +43,8 @@ const tabBehaviorControls = [
     ["open-new-tabs-in-current-stack", "openNewTabsInCurrentStack", "checked"],
     ["new-tab-position", "newTabPosition", "value"],
     ["duplicate-tab-position", "duplicateTabPosition", "value"],
+    ["tab-load-policy", "tabLoadPolicy", "value"],
+    ["tab-load-threshold", "tabLoadThreshold", "value"],
     ["open-links-in-background", "openLinksInBackground", "checked"],
     ["focus-page-on-new-tab", "focusPageOnNewTab", "checked"],
     ["activate-related-tab-on-close", "activateRelatedTabOnClose", "checked"],
@@ -142,6 +146,7 @@ const loadSettings = settings => {
     syncPairedSetting("active-tab-minimum-width", "active-tab-minimum-width-range");
     syncPairedSetting("maximum-tab-width", "maximum-tab-width-range");
     updateTabWidthControls();
+    updateTabLoadControls();
     syncPairedSetting("stacking-drop-delay", "stacking-drop-delay-range");
     tabThumbnailHeight.disabled = !tabThumbnails.checked;
     updateUnreadIndicatorPreview();
@@ -161,6 +166,13 @@ function updateUnreadIndicatorPreview() {
 function saveTabSettings() {
     ladybird.sendMessage("setTabSettings", TAB_SETTINGS);
 }
+
+function updateTabLoadControls() {
+    tabLoadThreshold.disabled = tabLoadPolicy.value !== "after-threshold";
+    tabLoadThreshold.setCustomValidity("");
+}
+
+tabLoadPolicy.addEventListener("change", updateTabLoadControls);
 
 function updateTabWidthControls() {
     maximumTabWidth.disabled = maximumTabWidthRange.disabled = !limitTabWidth.checked;
@@ -211,6 +223,11 @@ for (const [id, key, property] of tabBehaviorControls) {
                 control.reportValidity();
                 return;
             }
+            if (id === "tab-load-threshold" && (!Number.isInteger(value) || value < 1 || value > 65535)) {
+                control.setCustomValidity(uiText("Enter a whole number from 1 to 65535."));
+                control.reportValidity();
+                return;
+            }
             if (id === "inactive-tab-days" && (!Number.isInteger(value) || value < 1 || value > 3650)) {
                 control.setCustomValidity(uiText("Enter a whole number from 1 to 3650 days."));
                 control.reportValidity();
@@ -222,7 +239,7 @@ for (const [id, key, property] of tabBehaviorControls) {
                 return;
             }
             control.setCustomValidity("");
-            TAB_SETTINGS[key] = ["activeTabMinimumWidth", "maximumTabWidth", "stackingDropDelayMs", "confirmCloseTabThreshold", "inactiveTabDays", "tabThumbnailHeight"].includes(key) ? value : control.value;
+            TAB_SETTINGS[key] = ["activeTabMinimumWidth", "maximumTabWidth", "stackingDropDelayMs", "confirmCloseTabThreshold", "inactiveTabDays", "tabThumbnailHeight", "tabLoadThreshold"].includes(key) ? value : control.value;
         }
         saveTabSettings();
     });

@@ -113,6 +113,7 @@ pub struct ProxyObject {
     is_revoked: Cell<bool>,
 }
 
+#[cfg(feature = "jit")]
 impl ProxyObject {
     pub(crate) const TARGET_OFFSET: usize = core::mem::offset_of!(Self, target);
     pub(crate) const HANDLER_OFFSET: usize = core::mem::offset_of!(Self, handler);
@@ -290,6 +291,7 @@ impl ProxyObject {
     }
 
     /// Whether steps 8 and 9 of [[Get]] have no effect for `target`, whatever the trap returned.
+    #[cfg(feature = "jit")]
     pub(crate) fn get_trap_may_report_any_value(target: Gc<Object>, property_key: &PropertyKey) -> bool {
         may_have_any_value(target, property_key)
     }

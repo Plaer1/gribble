@@ -5,6 +5,7 @@
  */
 
 #include <AK/Error.h>
+#include <AK/JsonArray.h>
 #include <AK/StdLibExtras.h>
 #include <AK/StringView.h>
 #include <UI/Qt/DownloadPresentation.h>
@@ -129,24 +130,43 @@ String download_status_text(WebView::FileDownloader::Download const& download)
     VERIFY_NOT_REACHED();
 }
 
-Vector<WebView::FileDownloader::Download const*> recent_downloads_for_popover(ReadonlySpan<WebView::FileDownloader::Download> downloads, size_t limit)
+bool finished_download(JsonObject const& job)
 {
-    Vector<WebView::FileDownloader::Download const*> visible_downloads;
-    visible_downloads.ensure_capacity(AK::min(downloads.size(), limit));
-
-    for (size_t i = downloads.size(); i > 0 && visible_downloads.size() < limit; --i)
-        visible_downloads.append(&downloads[i - 1]);
-
-    return visible_downloads;
+    auto state = job.get_string("state"sv);
+    return state == "complete"sv || state == "canceled"sv || state == "failed"sv;
 }
 
-DownloadsButtonState downloads_button_state(ReadonlySpan<WebView::FileDownloader::Download> downloads)
+Vector<JsonObject const*> recent_downloads_for_popover(JsonArray const& jobs, size_t limit)
 {
-    DownloadsButtonState state;
+    // The Hub appends native history after managed jobs. Prefer active transfers
+    // over queued and paused jobs, then fill the remaining slots with history.
+    Vector<JsonObject const*> visible;
+    visible.ensure_capacity(AK::min(jobs.size(), limit));
+    for (int priority = 0; priority < 3; ++priority) {
+        for (size_t i = jobs.size(); i > 0 && visible.size() < limit; --i) {
+            auto const& job = jobs[i - 1].as_object();
+            auto state = job.get_string("state"sv);
+            auto waiting = state == "queued"sv || state == "paused"sv;
+            if (priority == (finished_download(job) ? 2 : waiting ? 1 : 0))
+                visible.append(&job);
+        }
+    }
+    return visible;
+}
 
-    size_t unknown_active_download_count = 0;
-    double known_downloaded_size = 0.0;
-    double known_total_size = 0.0;
+DownloadsButtonState downloads_button_state(ReadonlySpan<WebView::FileDownloader::Download> downloads, JsonObject const& queue_summary)
+{
+    // Hub excludes all transfers with native IDs from these counters.
+    DownloadsButtonState state;
+    state.active_download_count = queue_summary.get_integer<u32>("active"sv).value_or(0);
+    state.completed_download_count = queue_summary.get_integer<u32>("completed"sv).value_or(0);
+    state.paused_download_count = queue_summary.get_integer<u32>("paused"sv).value_or(0);
+    state.failed_download_count = queue_summary.get_integer<u32>("failed"sv).value_or(0);
+    auto queued = queue_summary.get_integer<u32>("queued"sv).value_or(0);
+    auto seeding = queue_summary.get_integer<u32>("seeding"sv).value_or(0);
+    size_t unknown_active_download_count = queue_summary.get_bool("indeterminate"sv).value_or(false) ? 1 : 0;
+    double known_downloaded_size = queue_summary.get_integer<u64>("downloadedSize"sv).value_or(0);
+    double known_total_size = queue_summary.get_integer<u64>("totalSize"sv).value_or(0);
 
     for (auto const& download : downloads) {
         switch (download.status) {
@@ -187,6 +207,10 @@ DownloadsButtonState downloads_button_state(ReadonlySpan<WebView::FileDownloader
         }
     } else if (state.failed_download_count > 0) {
         state.tooltip = download_count_text(state.failed_download_count, "download failed"sv, "downloads failed"sv);
+    } else if (queued > 0) {
+        state.tooltip = download_count_text(queued, "download queued"sv, "downloads queued"sv);
+    } else if (seeding > 0) {
+        state.tooltip = download_count_text(seeding, "torrent seeding"sv, "torrents seeding"sv);
     } else if (state.paused_download_count > 0) {
         state.tooltip = download_count_text(state.paused_download_count, "download paused"sv, "downloads paused"sv);
     } else {

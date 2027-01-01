@@ -113,16 +113,38 @@ function shuffleBackground(items, random = backgroundRandom) {
 
 const noiseOffset = backgroundRandom() * 65536;
 
-function localEmojiAssetList() {
-  // A random starting slot and an odd stride walk the packed catalogue
-  // without allocating a list proportional to the installed pack.
-  const sceneSeed = Math.floor(backgroundRandom() * 0x100000000);
-  const kitchen = Array.from({ length: 512 }, (_, index) => {
-    const seed = (Math.imul(index + 1, 0x9e3779b9) + sceneSeed) >>> 0;
-    const file = `pack/${seed}.webp`;
-    return { kind: 'kitchen', file, key: file };
-  });
-  return [...STANDARD_EMOJI_FILES.map(file => ({ kind: 'standard', file, key: file })), ...kitchen];
+// A random coprime stride visits every pack index exactly once, even in
+// tiny or composite-sized packs. Shuffle each bounded block to break up
+// adjacent variants without allocating an object per installed image.
+export function createEmojiDeck(assets, random = backgroundRandom) {
+  const count = assets.length;
+  const block = [];
+  let cursor = count, start, stride, previous = -1;
+  function gcd(a, b) {
+    while (b) [a, b] = [b, a % b];
+    return a;
+  }
+  return {
+    next() {
+      if (!count) return null;
+      if (!block.length) {
+        if (cursor === count) {
+          start = Math.floor(random() * count);
+          stride = 1 + Math.floor(random() * Math.max(1, count - 1));
+          while (gcd(stride, count) !== 1) ++stride;
+          cursor = 0;
+        }
+        const end = Math.min(count, cursor + 512);
+        for (; cursor < end; ++cursor) block.push((start + cursor * stride) % count);
+        shuffleBackground(block, random);
+        if (block.length > 1 && block[block.length - 1] === previous)
+          [block[0], block[block.length - 1]] = [block[block.length - 1], block[0]];
+      }
+      previous = block.pop();
+      const file = assets.packed ? `pack/${previous}.webp` : assets[previous];
+      return { file, key: file };
+    },
+  };
 }
 
 function loadBrowserEmojiImage(windowObject, file) {
@@ -139,6 +161,7 @@ function createEmojiSpriteCache(documentObject, loadEmojiImage, loadLimit = MAX_
   const spriteCache = new Map();
   const nativeSprites = new Map();
   let loading = 0;
+  let fallbackSprite = null;
   let lastActivity = -Infinity;
   let spritePixels = 0;
   let closed = false;
@@ -164,7 +187,7 @@ function createEmojiSpriteCache(documentObject, loadEmojiImage, loadLimit = MAX_
     const existing = spriteCache.get(asset.key);
     if (existing) {
       touch(asset.key, existing);
-      return existing.status === 'ready' ? existing : null;
+      return existing.status === 'ready' ? existing : existing.status === 'failed' ? fallbackSprite : null;
     }
     if (!load || loading >= loadLimit) return null;
     evict();
@@ -183,6 +206,7 @@ function createEmojiSpriteCache(documentObject, loadEmojiImage, loadLimit = MAX_
       const imageWidth = image.naturalWidth ?? image.width;
       const imageHeight = image.naturalHeight ?? image.height;
       if (spriteCache.get(asset.key) !== entry || !imageWidth || !imageHeight) {
+        entry.status = 'failed';
         image.close?.();
         LOCAL_EMOJI_INVALIDATORS.forEach(invalidate => invalidate());
         return;
@@ -203,6 +227,7 @@ function createEmojiSpriteCache(documentObject, loadEmojiImage, loadLimit = MAX_
         entry.height = canvas.height;
         entry.pixels = pixels;
         entry.status = 'ready';
+        fallbackSprite = entry;
         spritePixels += pixels;
       }
       image.close?.();
@@ -266,10 +291,13 @@ function createEmojiSpriteCache(documentObject, loadEmojiImage, loadLimit = MAX_
     clear() {
       closed = true;
       spriteCache.clear();
+      fallbackSprite = null;
       glowSprites.clear();
       nativeSprites.clear();
       spritePixels = 0;
     },
+    // Never flash native emoji while an installed pack's first batch decodes.
+    get allowNativeFallback() { return !fallbackSprite && !loading && spriteCache.size > 0; },
     get pixelCount() { return spritePixels; },
     get entryCount() { return spriteCache.size; },
     get isWarming() {
@@ -277,46 +305,6 @@ function createEmojiSpriteCache(documentObject, loadEmojiImage, loadLimit = MAX_
       return loading > 0 || now - lastActivity < 250;
     },
   };
-}
-
-function createEmojiDeck(items, random, capacity) {
-  const order = shuffleBackground(items.slice(), random);
-  if (order.length > capacity) order.length = capacity;
-  let cursor = 0;
-  return {
-    next() {
-      if (!order.length) return null;
-      if (cursor === order.length) {
-        const last = order[cursor - 1];
-        shuffleBackground(order, random);
-        if (order.length > 1 && order[0] === last) {
-          const other = 1 + Math.floor(random() * (order.length - 1));
-          [order[0], order[other]] = [order[other], order[0]];
-        }
-        cursor = 0;
-      }
-      return order[cursor++];
-    },
-  };
-}
-
-function createEmojiDecks(assets, controls, random = backgroundRandom, capacity = Infinity) {
-  if (controls.useOneEmojiPool) return { unified: createEmojiDeck(assets, random, capacity) };
-  const standard = assets.filter(asset => asset.kind === 'standard');
-  const kitchen = assets.filter(asset => asset.kind === 'kitchen');
-  const mixed = standard.length && kitchen.length && controls.emojiKitchenLikelihood > 0 && controls.emojiKitchenLikelihood < 1;
-  const limit = mixed ? Math.ceil(capacity / 2) : capacity;
-  return {
-    standard: createEmojiDeck(standard, random, limit),
-    kitchen: createEmojiDeck(kitchen, random, limit),
-  };
-}
-
-function chooseEmojiArtwork(decks, controls, random) {
-  if (decks.unified) return decks.unified.next();
-  return random() < controls.emojiKitchenLikelihood
-    ? decks.kitchen.next() ?? decks.standard.next()
-    : decks.standard.next() ?? decks.kitchen.next();
 }
 
 function createOwnedWidgetObstacleCache(documentObject, host) {
@@ -555,7 +543,7 @@ function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', con
     emojiIdentities: new Set(emoji.length ? emoji : ['✨']),
     emojiAssets,
     // Rain recycles a bounded set of decoded images across columns.
-    emojiDecks: createEmojiDecks(emojiAssets, controls, random, 64),
+    emojiDeck: createEmojiDeck(emojiAssets, random),
     variety: [],
     drops: [],
     reducedFrameSeeded: false,
@@ -1923,8 +1911,8 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
   const safeBounds = sourceSafeBounds(width, height, size);
   const baseCount = emojiDriftBaseCount(width, height);
   const count = Math.min(MAX_DRIFT_SHARDS, Math.ceil(baseCount * 2.5));
-  const emojiDecks = createEmojiDecks(emojiAssets, controls);
-  return { kind: 'clanker-emoji-drift', width, height, baseCount: Math.min(baseCount, count), driftRenderTime: null, emojiAssets, emojiDecks,
+  const emojiDeck = createEmojiDeck(emojiAssets);
+  return { kind: 'clanker-emoji-drift', width, height, baseCount: Math.min(baseCount, count), driftRenderTime: null, emojiAssets, emojiDeck,
     // Placeholder glyph rasters for the streaming preview slots.
     nativeSprites: new Map(),
     shards: Array.from({ length: count }, (_, index) => {
@@ -1939,7 +1927,7 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
         rotationSpeedNoise: sourceNoise(seed + 53), rotationDirection: sourceNoise(seed + 59) < .5 ? -1 : 1,
         glowNoise: sourceNoise(seed + 31), intensityNoise: sourceNoise(seed + 37) * 2 - 1,
         driftMotionTime: 0,
-        artwork: chooseEmojiArtwork(emojiDecks, controls, backgroundRandom) };
+        artwork: emojiDeck.next() };
     }) };
 }
 
@@ -2143,7 +2131,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
   context.clearRect(0, 0, width, height);
   if (scene.kind === 'clanker-starfield') {
     scene.settings.intensity = pref.intensity;
-    scene.render(context, width, height, now * .001, scene.settings, colors);
+    scene.render(context, width, height, now * .001, scene.settings, colors, scene.emojiTips, emojiSprites);
   } else if (scene.kind === 'clanker-kene-weave' || scene.kind === 'clanker-signal-weave') {
     drawKene(context, scene, time, pref, colors, reducedMotion, controls);
   } else if (scene.kind === 'clanker-routefield') {
@@ -2186,7 +2174,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
         if (!reentered && !reducedMotion && frame.elapsed > 0) {
           reentered = true;
           shard.driftDeparted = false;
-          shard.artwork = chooseEmojiArtwork(scene.emojiDecks, driftControls, backgroundRandom);
+          shard.artwork = scene.emojiDeck.next();
           shard.loadedArtwork = null;
           shard.artworkArrivedAt = wallNow;
           shard.artworkArrivalMs = 800;
@@ -2217,7 +2205,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
         }
       }
       const artwork = shard.loadedArtwork;
-      const previewSlot = index % previewStride === 0;
+      const previewSlot = index % previewStride === 0 && (!scene.emojiAssets.packed || emojiSprites?.allowNativeFallback);
       // The placeholder only cross-fades if it was on screen when the artwork
       // landed; otherwise the artwork is simply there (upstream `nativeEmoji*`).
       if (artwork && shard.nativeEmojiVisible && shard.nativeEmojiFadeAt == null) shard.nativeEmojiFadeAt = wallNow;
@@ -2300,7 +2288,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
         if (glyph.emoji && (context.globalAlpha <= 0 || glyph.y < 0 || glyph.y - drop.drawSize > height))
           return;
         if (head && glyph.emoji && !glyph.artwork && rain.emojiAssets.length)
-          glyph.artwork = chooseEmojiArtwork(rain.emojiDecks, rain.controls, scene.random);
+          glyph.artwork = rain.emojiDeck.next();
         // A trail records the visual presented at that position. Only heads
         // may request artwork; the trail cannot upgrade a historical fallback.
         const artwork = glyph.emoji ? emojiSprites?.get(glyph.artwork, head) : null;
@@ -2309,6 +2297,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
           const imageWidth = drop.drawSize * artwork.width / artwork.height;
           drawEmojiSprite(context, emojiSprites, artwork, drop.x, glyph.y - drop.drawSize, imageWidth, drop.drawSize);
         } else if (glyph.emoji) {
+          if (rain.emojiAssets.packed && !emojiSprites?.allowNativeFallback) return;
           const cache = scene.nativeSprites;
           if (!cache.has(glyph.ch) && cache.size >= MAX_EMOJI_SPRITE_ENTRIES)
             cache.delete(cache.keys().next().value);
@@ -2490,15 +2479,14 @@ function drawFrame(context, state, now, reducedMotion) {
   context.globalAlpha = 1;
 }
 
-export function createDashboardEffect({ host, preferences, windowObject = globalThis.window, documentObject = globalThis.document, matchMedia = query => windowObject.matchMedia(query), loadEmojiImage = file => loadBrowserEmojiImage(windowObject, file), useWidgetObstacles = true } = {}) {
+export function createDashboardEffect({ host, preferences, windowObject = globalThis.window, documentObject = globalThis.document, matchMedia = query => windowObject.matchMedia(query), loadEmojiImage = file => loadBrowserEmojiImage(windowObject, file), emojiPackCount = /* GRIBBLE_PACK_COUNT */ 0, useWidgetObstacles = true } = {}) {
   if (!host || !windowObject || !documentObject) throw new TypeError('An effect host and browser document are required.');
   let canvas = null;
   let dots = null;
   let dotColor = null;
   let context = null;
   let emojiSprites = null;
-  let emojiPackAvailable = false;
-  let emojiPackProbed = false;
+  const emojiPackAvailable = Number.isInteger(emojiPackCount) && emojiPackCount > 0 && emojiPackCount <= 200000;
   const ensureCanvas = () => {
     if (canvas && context) return true;
     canvas = documentObject.createElement('canvas');
@@ -2603,15 +2591,8 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     const driftControls = current.pattern === 'clanker-gem-drift' || current.pattern === 'clanker-emoji-drift'
       ? driftRendererControls(patternControls) : null;
     const needsEmojiImages = current.pattern === 'clanker-emoji-drift' || current.pattern === 'clanker-emoji-rain'
+      || (current.pattern === 'clanker-starfield' && patternControls.headStyle === 'emoji' && emojiPackAvailable)
       || (current.pattern === 'clanker-matrix-rain' && patternControls.splashEmojiMix === true);
-    if (needsEmojiImages && !emojiPackProbed) {
-      emojiPackProbed = true;
-      loadEmojiImage('pack/0.webp').then(image => {
-        image.close?.();
-        emojiPackAvailable = true;
-        if (!disposed) resize();
-      }, () => {});
-    }
     const renderKey = JSON.stringify([current.pattern, width, height, dpr, staticScale, current.size, palette, patternControls, needsEmojiImages && emojiPackAvailable]);
     if (state?.renderKey === renderKey) {
       state.preferences = current;
@@ -2625,10 +2606,10 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     canvas.height = Math.max(1, Math.floor(height * dpr));
     context.setTransform(dpr, 0, 0, dpr, 0, 0);
     const emojiDrift = current.pattern === 'clanker-emoji-drift';
-    const emojiDriftKey = emojiDrift ? JSON.stringify([current.size, palette, emojiPackAvailable, driftControls.useOneEmojiPool, driftControls.emojiKitchenLikelihood]) : null;
+    const emojiDriftKey = emojiDrift ? JSON.stringify([current.size, palette, emojiPackAvailable]) : null;
     const reuseDrift = emojiDrift && state?.emojiDriftKey === emojiDriftKey;
     const emojiAssets = reuseDrift ? state.sourceScene.emojiAssets
-      : needsEmojiImages && emojiPackAvailable ? localEmojiAssetList() : [];
+      : !needsEmojiImages ? [] : emojiPackAvailable ? { packed: true, length: emojiPackCount } : STANDARD_EMOJI_FILES;
     const needsSprites = emojiDrift || emojiAssets.length > 0;
     if (emojiSprites && (!needsSprites || state?.preferences.pattern !== current.pattern || (emojiDrift && !reuseDrift))) {
       emojiSprites.clear();
@@ -2646,6 +2627,19 @@ export function createDashboardEffect({ host, preferences, windowObject = global
       sourceScene.height = height;
       sourceScene.baseCount = Math.min(sourceScene.shards.length, emojiDriftBaseCount(width, height));
       resizeEmojiDriftScene(sourceScene, width, height);
+    }
+    if (sourceScene?.rain && state?.sourceScene?.kind === current.pattern && state.sourceScene.rain.emojiAssets.length === emojiAssets.length) {
+      // Keep the artwork of overlapping columns when the viewport changes.
+      const previousRain = state.sourceScene.rain;
+      sourceScene.rain.emojiDeck = previousRain.emojiDeck;
+      sourceScene.rain.drops.forEach((drop, index) => {
+        if (drop.emoji) drop.artwork = previousRain.drops[index]?.artwork;
+      });
+    }
+    if (current.pattern === 'clanker-starfield' && emojiAssets.packed && !sourceScene.emojiTips) {
+      const deck = createEmojiDeck(emojiAssets);
+      const files = [];
+      sourceScene.emojiTips = index => files[index] ??= deck.next();
     }
     if (reuseStarfield) {
       sourceScene.width = width;

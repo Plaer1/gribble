@@ -18,21 +18,32 @@ val localProps = Properties().apply {
 val gribbleNdkVersion: String =
     (System.getenv("ANDROID_NDK_VERSION") ?: localProps.getProperty("ndk.version"))
         ?: (project.findProperty("gribble.ndkVersion") as String? ?: "27.2.12479018")
+val playDistribution = providers.gradleProperty("gribble.play").map { it.toBooleanStrict() }.getOrElse(false)
+val kitchenPack = providers.gradleProperty("gribble.kitchen").orNull
+val twemojiOnly = playDistribution && kitchenPack == null
+if (playDistribution) {
+    require(!providers.gradleProperty("gribble.runtime").isPresent) {
+        "The Play candidate uses WebView only."
+    }
+}
+val torrentDeps = providers.gradleProperty("gribble.torrentDeps").orNull?.let { file(it) }
+    ?: rootProject.file("../../../Build/torrent-deps/installed/arm64-android")
 val gribbleMinSdk: Int =
     (project.findProperty("gribble.minSdk") as String? ?: "35").toInt()
 
 android {
     namespace = "org.gribble.browser"
-    compileSdk = gribbleMinSdk
+    compileSdk = 36
     ndkVersion = gribbleNdkVersion
 
     defaultConfig {
         applicationId = "org.gribble.browser"
         minSdk = gribbleMinSdk
-        targetSdk = gribbleMinSdk
-        versionCode = 10101
+        targetSdk = 36
+        versionCode = if (playDistribution && kitchenPack != null) 10105 else 10104
+        buildConfigField("boolean", "TWEMOJI_ONLY", twemojiOnly.toString())
         testInstrumentationRunner = "org.gribble.browser.BrowserChecks"
-        versionName = "0.1.1.1"
+        versionName = "0.1.1.2"
 
         ndk {
             // v1 ships one ABI only; matches Meta/CMake/vcpkg arm64-android triplets.
@@ -42,6 +53,7 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++23")
+                arguments += "-DGRIBBLE_TORRENT_DEPS=${torrentDeps.absolutePath}"
             }
         }
     }
@@ -102,9 +114,13 @@ val interfaceLocales by tasks.registering(Sync::class) {
 android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/gribbleLocales"))
 tasks.named("preBuild") { dependsOn(interfaceLocales) }
 
+val torrentLicenses = torrentDeps.resolve("gribble-torrent-licenses")
+android.sourceSets["main"].assets.srcDir(torrentLicenses)
 val mobileAssets = layout.buildDirectory.dir("generated/gribbleAssets")
 val exportGribble by tasks.registering {
     val catalog = desktop.resolve("Libraries/LibWebView/SearchEngine.cpp")
+    val downloadNotice = desktop.resolve("Libraries/LibWebCommon/Rust/DOWNLOAD_MANAGER_NOTICE.txt")
+    inputs.file(downloadNotice)
     val scripts = desktop.resolve("Base/res/ladybird/userscripts")
     val fonts = desktop.resolve("Base/res/ladybird/comic-clank")
     val languages = desktop.resolve("Base/res/ladybird/about-pages/settings/languages.js")
@@ -113,6 +129,7 @@ val exportGribble by tasks.registering {
     doLast {
         val dir = mobileAssets.get().asFile
         dir.mkdirs()
+        downloadNotice.copyTo(dir.resolve(downloadNotice.name), overwrite = true)
         val tags = languages.readLines().map { it.trim() }.filter { it.startsWith("language(\"") }.map {
             it.substringAfter('"').substringBefore('"')
         }
@@ -160,7 +177,8 @@ val webBuild by tasks.registering(Exec::class) {
         desktop.resolve("Base/res/ladybird/about-pages"), desktop.resolve("Base/res/ladybird/dark-appearance"), desktop.resolve("Base/res/ladybird/content-blocking"),
         desktop.resolve("Libraries/LibFetch/Rust/vendor/adblock-0.14.0/src/url_parser/public_suffix_list.dat"))
     outputs.dir(webAssets)
-    commandLine("node", "build.mjs", webAssets.get().asFile.absolutePath)
+    inputs.property("twemojiOnly", twemojiOnly)
+    commandLine("node", "build.mjs", webAssets.get().asFile.absolutePath, if (twemojiOnly) "twemoji" else "standard")
 }
 android.sourceSets["main"].assets.srcDir(webAssets)
 tasks.named("preBuild") { dependsOn(webBuild) }
@@ -204,7 +222,7 @@ if (rendererRuntime != null) {
 }
 
 // Optional desktop artwork. Leave the normal build independent of a local installation.
-providers.gradleProperty("gribble.kitchen").orNull?.let { path ->
+kitchenPack?.let { path ->
     val pack = file(path)
     val stage = rendererSources.resolve("stage-kitchen.py")
     val artwork = layout.buildDirectory.dir("generated/kitchenArtwork")

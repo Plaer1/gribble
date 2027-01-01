@@ -182,10 +182,10 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .requires_logical_tab_identity_binding = initial_state.requires_logical_tab_identity_binding,
               .tab_restore_disposition = initial_state.tab_restore_disposition,
               .restore_failure_message = initial_state.restore_failure_message,
-          })
+          }, initial_state.open_asynchronously)
 {
 #ifdef Q_OS_LINUX
-    if (initial_state.is_tab)
+    if (initial_state.is_tab && view_id())
         HubConnection::the().async_view_set_window_backdrop_supported(view_id(), true);
 #endif
     m_waiting_for_restored_document = initial_state.is_restoring_deferred_tab;
@@ -2429,7 +2429,10 @@ void WebContentView::set_crash_overlay_visible(bool visible)
     if (m_crash_report_container)
         m_crash_report_container->hide();
     m_crash_overlay_url->show();
-    if (crash_overlay_is_for_memory_limit()) {
+    if (!view_id()) {
+        m_crash_overlay_title->setText(tr("Unable to open tab"));
+        m_crash_overlay_message->setText(tr("The browser did not finish opening this tab. Reload to retry."));
+    } else if (crash_overlay_is_for_memory_limit()) {
         m_crash_overlay_title->setText(tr("This tab ran out of memory"));
         m_crash_overlay_message->setText(tr("This page used too much memory, so it was stopped."));
     } else {
@@ -2944,6 +2947,9 @@ void WebContentView::set_bookmarks_bar_overlay_height([[maybe_unused]] int heigh
 
 void WebContentView::did_open_view()
 {
+#ifdef Q_OS_LINUX
+    HubConnection::the().async_view_set_window_backdrop_supported(view_id(), true);
+#endif
     set_crash_overlay_visible(false);
     emit crash_overlay_changed();
     update_palette();

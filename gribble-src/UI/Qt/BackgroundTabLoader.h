@@ -13,6 +13,7 @@
 
 namespace Ladybird {
 
+class BrowserWindow;
 class Tab;
 
 // Tabs that open in the background, such as links or a folder of bookmarks, wait to load, as there are often far more
@@ -22,6 +23,7 @@ class BackgroundTabLoader final : public QObject {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    bool should_defer(BrowserWindow const&) const;
     void enqueue(Tab&);
     void did_select_tab(Tab&);
     void remove_queued_tab(Tab const&);
@@ -33,6 +35,7 @@ private:
         bool load_started { false };
     };
 
+    bool should_defer(BrowserWindow const&, bool include_queue) const;
     void load_more_tabs();
     void start_loading(Tab&);
     void count_as_loading(Tab&);

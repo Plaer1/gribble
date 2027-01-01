@@ -28,9 +28,13 @@ internal fun BackgroundSettings(model: BrowserModel, patterns: List<JSONObject>,
             model.engine.refreshAppearance()
         }
         if (key in setOf("clanker-emoji-drift","clanker-emoji-rain")) {
-            val pack = org.gribble.renderercheck.KitchenPack.get(androidx.compose.ui.platform.LocalContext.current)
-            val count = java.text.NumberFormat.getIntegerInstance().format(pack?.size() ?: 96)
-            Note(uiText("%1 Emoji Kitchen combinations available offline.", count))
+            if (org.gribble.browser.BuildConfig.TWEMOJI_ONLY) {
+                Note(uiText("Offline artwork by Twemoji contributors (CC BY 4.0)."))
+            } else {
+                val pack = org.gribble.renderercheck.KitchenPack.get(androidx.compose.ui.platform.LocalContext.current)
+                val count = java.text.NumberFormat.getIntegerInstance().format(pack?.size() ?: 96)
+                Note(uiText("%1 Emoji Kitchen combinations available offline.", count))
+            }
         }
         if (key == "clanker-emoji-drift" && scene.getBoolean("enabled")) {
             Toggle(uiText("Emoji Drift while loading"),model.settings.loadingWallpaper,
@@ -104,6 +108,11 @@ internal fun PatternControls(scene: JSONObject, item: JSONObject, live: Boolean 
     }
     val advanced = values.optBoolean("advancedSettings",defaults.optBoolean("advancedSettings"))
     for (entry in definitions) {
+        if (entry.optString("key") == "useOneEmojiPool") {
+            Note(uiText("Emoji Kitchen artwork is used exclusively when available. Otherwise, standard emojis appear."))
+            continue
+        }
+        if (entry.optString("key") == "emojiKitchenLikelihood") continue
         if (entry.optBoolean("advanced") && !advanced || entry.optBoolean("hidden")) continue
         val condition = entry.optJSONObject("showWhen")
         if (condition != null) {

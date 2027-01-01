@@ -1,0 +1,4 @@
+{
+    global: Java_org_gribble_browser_downloads_TorrentBridge_*;
+    local: *;
+};

@@ -7884,7 +7884,7 @@ void ViewImplementation::did_request_link_context_menu(Badge<WebContentPage>, We
 
 static void choose_download_destination(BrowsingSession& session, ByteString const& suggested_filename, Function<void(WebContentPage::ChosenDownloadDestination)> on_chosen)
 {
-    Application::the().path_for_downloaded_file(suggested_filename)->when_resolved([weak_session = session.make_weak_ptr(), on_chosen = move(on_chosen)](auto const& path) {
+    Application::the().path_for_downloaded_file(suggested_filename, &session)->when_resolved([weak_session = session.make_weak_ptr(), on_chosen = move(on_chosen)](auto const& path) {
         auto session = weak_session.strong_ref();
         if (!session || !session->may_start_download()) {
             Application::the().display_error_dialog("The download was canceled because the private browsing session ended."sv);
@@ -7961,7 +7961,9 @@ void ViewImplementation::save_resource(WebContentPage::NavigationFromPage naviga
         choose_download_destination(session(), suggested_filename, move(fetch_and_save));
     } else if (names_file_after_response) {
         fetch_and_save({});
-    } else if (auto path = Application::the().default_path_for_downloaded_file(suggested_filename); !path.is_error()) {
+    } else if (Application::the().should_prompt_for_download(session().is_private())) {
+        choose_download_destination(session(), suggested_filename, move(fetch_and_save));
+    } else if (auto path = Application::the().default_path_for_downloaded_file(suggested_filename, session().is_private()); !path.is_error()) {
         fetch_and_save(WebContentPage::ChosenDownloadDestination { path.release_value(), FileDownloader::MayReplaceDestination::No });
     }
 }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <UI/Qt/TorrentPicker.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/TabStripView.h>
 #include <UI/Qt/Motion.h>
@@ -2694,6 +2695,8 @@ bool TabStripView::dispatch_native_drag_payload(QObject const* source, QMimeData
 
 void TabStripView::dragEnterEvent(QDragEnterEvent* event)
 {
+    if (handle_torrent_drop(*this, *event))
+        return;
     hide_hover_preview();
     auto local = event->position().toPoint();
     auto global = viewport()->mapToGlobal(local);
@@ -2706,6 +2709,8 @@ void TabStripView::dragEnterEvent(QDragEnterEvent* event)
 
 void TabStripView::dragMoveEvent(QDragMoveEvent* event)
 {
+    if (handle_torrent_drop(*this, *event))
+        return;
     hide_hover_preview();
     auto local = event->position().toPoint();
     auto global = viewport()->mapToGlobal(local);
@@ -2723,6 +2728,8 @@ void TabStripView::dragLeaveEvent(QDragLeaveEvent* event)
 
 void TabStripView::dropEvent(QDropEvent* event)
 {
+    if (handle_torrent_drop(*this, *event))
+        return;
     auto local = event->position().toPoint();
     auto global = viewport()->mapToGlobal(local);
     auto target = item_at(local);

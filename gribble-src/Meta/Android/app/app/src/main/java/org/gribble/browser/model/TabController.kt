@@ -70,8 +70,10 @@ internal class TabController(private val model: BrowserModel) {
         pins = pins.intersect(remaining)
         selection = selection.intersect(remaining)
         previews.keys.removeAll { it !in remaining }
+        val previous = cycle.indexOf(highlight)
         cycle = cycle.filter { it in remaining }
-        if (highlight !in remaining) highlight = cycle.firstOrNull() ?: -1
+        if (cycle.isEmpty()) end()
+        else if (highlight !in cycle) highlight = cycle[previous.coerceIn(0,cycle.lastIndex)]
     }
 
     fun pin(id: Int, enabled: Boolean) {
@@ -96,11 +98,17 @@ internal class TabController(private val model: BrowserModel) {
         timestamp(id)
         if (source != null && source != id) opener[id] = source
         val mode = if (duplicate) prefs.duplicatePosition else prefs.tabPosition
+        val parent = model.tabs.firstOrNull { it.id == id }?.stackId ?: return
+        val siblings = model.tabs.filter { it.id != id && it.stackId == parent }
         val anchor = when(mode) {
-            "after-active" -> model.activeTabId
-            "after-related", "next-to-original" -> source
-            "stack-related" -> model.tabs.lastOrNull { it.id != id && it.stackId == model.activeTab?.stackId }?.id
-            else -> null
+            "after-active" -> siblings.find { it.id == model.activeTabId }?.id
+            "after-related" -> {
+                val origin = source ?: model.activeTabId
+                // Appending after the last related tab preserves link-opening order.
+                siblings.lastOrNull { it.id == origin || (source != null && opener[it.id] == source) }?.id
+            }
+            "next-to-original" -> siblings.find { it.id == source }?.id
+            else -> null // Last and stack-related append within the requested parent.
         }
         if (anchor != null) model.engine.placeAfter(id,anchor)
     }
@@ -134,15 +142,21 @@ internal class TabController(private val model: BrowserModel) {
         val active = model.activeTabId
         if (active !in ids) return null
         model.tiledIds.firstOrNull { it !in ids }?.let { return it }
-        val order = strip.map { it.id }
-        val rest = order.filterNot { it in ids }
+        // Capture the group before the engine removes its last member.
+        val ordered = strip
+        val parent = model.activeTab?.stackId ?: 0
+        val siblings = ordered.filter { it.stackId == parent && it.id !in ids }
+        val order = ordered.map { it.id }
+        val rest = if (parent != 0 && siblings.isNotEmpty()) siblings.map { it.id }
+            else order.filterNot { it in ids }
         if (prefs.relatedOnClose) {
             opener[active]?.takeIf { it in rest }?.let { return it }
             latest(rest.filter { opener[it] == active })?.let { return it }
         }
         val i = order.indexOf(active)
-        val right = order.drop(i+1).firstOrNull { it !in ids }
-        val left = order.take(i.coerceAtLeast(0)).lastOrNull { it !in ids }
+        val eligible = rest.toSet()
+        val right = order.drop(i+1).firstOrNull { it in eligible }
+        val left = order.take(i.coerceAtLeast(0)).lastOrNull { it in eligible }
         return when(prefs.afterClose) {
             "left-in-tab-order" -> left ?: right
             "recently-used" -> latest(rest) ?: right ?: left
@@ -220,9 +234,10 @@ internal class TabController(private val model: BrowserModel) {
     var keyboard by mutableStateOf(false)
         private set
     fun order(): List<Int> {
-        val ids = strip.map { it.id }
-        return if (prefs.cycleOrder == "recently-used") (recent.reversed()+ids.sortedByDescending { lastUsed[it] ?: 0L }).distinct()
-            else ids
+        val ids = strip.map { it.id }.filterNot { it in pending?.ids.orEmpty() }
+        if (prefs.cycleOrder != "recently-used") return ids
+        val valid = ids.toSet()
+        return (recent.reversed().filter { it in valid } + ids.sortedByDescending { lastUsed[it] ?: 0L }).distinct()
     }
     fun inactive(id: Int,now: Long = System.currentTimeMillis()) =
         id != model.activeTabId && now-timestamp(id) >= (prefs.inactiveDays.toIntOrNull() ?: 30).coerceIn(1,3650)*86400000L
@@ -239,7 +254,7 @@ internal class TabController(private val model: BrowserModel) {
         val ids = order()
         if (ids.isNotEmpty()) model.selectTab(ids[(ids.indexOf(model.activeTabId)+delta).mod(ids.size)])
     }
-    fun begin(fromKeyboard: Boolean, delta: Int = 1) {
+    fun begin(fromKeyboard: Boolean, delta: Int = 1, filter: Set<Int>? = null) {
         if (cycle.isNotEmpty()) { step(delta); return }
         clearSelection()
         if (model.tabs.isEmpty()) return
@@ -248,14 +263,16 @@ internal class TabController(private val model: BrowserModel) {
         model.showTabsSheet=false
         model.showMenu=false
         keyboard=fromKeyboard
-        cycle=order()
-        highlight=model.activeTabId
+        cycle=order().filter { filter == null || it in filter }
+        if (cycle.isEmpty()) return end()
+        highlight=model.activeTabId.takeIf { it in cycle } ?: cycle.first()
         if (fromKeyboard) step(delta)
     }
     fun end(id: Int = -1) {
+        val commit = id in cycle && id !in pending?.ids.orEmpty()
         cycle=emptyList()
         highlight=-1
         keyboard=false
-        if (id>=0) model.selectTab(id)
+        if (commit) model.selectTab(id)
     }
 }

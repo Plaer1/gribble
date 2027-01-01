@@ -18,6 +18,7 @@ add_library(ladybird_impl STATIC
     PairingDownloads.cpp
     PairingIntegration.cpp
     PairingTabs.cpp
+    AlbumCoverSwitcher.cpp
     AllTabsPopover.cpp
     Application.cpp
     ApplicationActions.cpp
@@ -35,6 +36,8 @@ add_library(ladybird_impl STATIC
     DownloadCenterWindow.cpp
     DownloadPickerDialog.cpp
     DownloadsPage.cpp
+    DownloadSettingsPage.cpp
+    TorrentPicker.cpp
     BrowserWindow.cpp
     BrowserCommandDispatcher.cpp
     BrowserImport.cpp

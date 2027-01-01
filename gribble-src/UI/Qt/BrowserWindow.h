@@ -54,6 +54,7 @@ class QWindow;
 
 namespace Ladybird {
 
+class AlbumCoverSwitcher;
 class ExtensionSidePanel;
 class MenuZoomRow;
 
@@ -173,6 +174,7 @@ public:
     private:
         enum class Kind {
             End,
+            RootRow,
             AfterCurrentTab,
             AfterTab,
             AfterRelatedTab,
@@ -182,6 +184,7 @@ public:
 
     public:
         static TabLocation end() { return { Kind::End, nullptr }; }
+        static TabLocation root_row() { return { Kind::RootRow, nullptr }; }
         static TabLocation after_current_tab() { return { Kind::AfterCurrentTab, nullptr }; }
         static TabLocation after_tab(Tab& tab) { return { Kind::AfterTab, &tab }; }
         static TabLocation after_related_tab(WebView::SessionTabId id) { return { Kind::AfterRelatedTab, nullptr, 0, id }; }
@@ -263,6 +266,7 @@ public:
     Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation, Optional<SessionStore::ReopenedTab> = {});
     // A tab opened in the background waits to load until it's selected, or until the background tab loader gets to it.
     Tab& create_deferred_tab(Variant<URL::URL, TabNavigation> first_load, TabLocation);
+    Tab* try_create_deferred_tab(Variant<URL::URL, TabNavigation> first_load, TabLocation, Optional<WebView::SessionHistorySnapshot> history = {});
     void duplicate_tab_at(int index);
     void open_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode);
     ErrorOr<void> open_bookmark_folder_as_stack_from_dashboard(WebView::LogicalTabIdentity const& expected_owner, String const& folder_id, bool foreground);
@@ -447,6 +451,7 @@ private:
     friend class Tab;
     friend class TabBar;
     friend class BrowserWindowTabTestHarness;
+    friend class BackgroundTabLoader;
     friend class BrowserCommandDispatcher;
     friend QString apply_browser_import(BrowserWindow&, QJsonObject const&, QString const&);
 
@@ -483,7 +488,9 @@ private:
         Optional<WebView::SessionTabId> create_stack_with_source;
         Optional<WebView::StackId> created_stack;
     };
+    size_t new_tab_row_index(Optional<WebView::StackId>) const;
     TabInsertionPlacement resolve_tab_insertion_placement(TabLocation, Web::HTML::ActivateTab);
+    TabInsertionPlacement finish_related_tab_placement(TabInsertionPlacement, Vector<WebView::ModelItemId> const&, TabLocation, Web::HTML::ActivateTab);
     void complete_tab_insertion_placement(TabInsertionPlacement&, WebView::SessionTabId);
     void maybe_open_stack_name_editor(WebView::StackId, bool foreground);
     Optional<size_t> flat_model_index(WebView::SessionTabId) const;
@@ -532,6 +539,11 @@ private:
     void update_tab_cycler();
     void update_tab_cycler_chrome();
     void position_tab_cycler_popup();
+    bool can_switch_to_tab(Tab const&) const;
+    bool can_switch_to_tab(WebView::SessionTabId) const;
+    Vector<WebView::SessionTabId> model_tab_order() const;
+    Vector<WebView::SessionTabId> ordered_tab_ids(bool recently_used, Optional<WebView::SessionTabId> anchor = {}) const;
+    Optional<WebView::SessionTabId> close_return_target(Tab const&, Vector<WebView::StackId> const&) const;
     void cycle_tab(int direction);
     void activate_previous_usable_tab();
     void finish_tab_cycler(bool commit);
@@ -656,6 +668,7 @@ private:
     QPointer<QFrame> m_tab_cycler_popup;
     QPointer<QToolButton> m_tab_cycler_only_inactive;
     QPointer<QListWidget> m_tab_cycler_list;
+    QPointer<AlbumCoverSwitcher> m_tab_cycler_covers;
     QPointer<QLabel> m_tab_cycler_status;
     QPointer<QLabel> m_tab_cycler_preview;
     bool m_tab_cycler_inactive_only { false };

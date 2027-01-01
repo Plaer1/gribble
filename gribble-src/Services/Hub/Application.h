@@ -102,6 +102,9 @@ private:
     virtual void open_navigation_in_new_tab(WebView::WebContentPage::NavigationFromPage, Web::HTML::ActivateTab, WebView::ViewImplementation const* source_view = nullptr) const override;
     virtual void open_navigation_in_new_window(WebView::WebContentPage::NavigationFromPage, WebView::IsPrivate) override;
     virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const override;
+    virtual ByteString configured_download_directory(WebView::IsPrivate) const override;
+    virtual bool ask_where_to_save(WebView::IsPrivate) const override;
+    virtual void remember_download_directory(WebView::IsPrivate, String) const override;
     virtual bool is_download_destination_reserved(StringView) const override;
     virtual ErrorOr<bool> enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination) override;
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const override;

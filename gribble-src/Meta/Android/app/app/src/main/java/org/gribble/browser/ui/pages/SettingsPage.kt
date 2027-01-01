@@ -45,6 +45,7 @@ internal enum class Panel(val title: String, val detail: String, val icon: Image
     Appearance("Appearance","Theme, fonts and page colors",Icons.Default.Palette,"theme interface system light dark reader backgrounds emoji drift pattern zoom size font toolbar home motion scrollbars"),
     Search("Search","Engines and shortcuts",Icons.Default.Search,"default engine private custom search URL template dashboard"),
     Tabs("Tabs and startup","Renderer, stacks and sessions",Icons.Default.Tab,"renderer gribble webview engine home restore session new tab bookmarks notes clock tile split stack open page start"),
+    Downloads("Downloads","Folders, queue and torrents",Icons.Default.Download,"save files downloads folder location queue limits retry DownThemAll torrent magnet peer seeding upload"),
     Memory("Memory","Background tabs and memory",Icons.Default.Memory,"pause sleep suspend hidden cache discard hibernate hibernation timeout"),
     Mouse("Touch","Long press and radial menu",Icons.Default.TouchApp,"mouse web context radial hold long press touch labels size reverse selection commands order"),
     Privacy("Privacy and security","Browsing data and cookies",Icons.Default.Shield,"skip history cookies third party clear site storage cache private reopen"),
@@ -60,9 +61,10 @@ internal enum class Panel(val title: String, val detail: String, val icon: Image
 @Composable
 fun SettingsPage(model: BrowserModel) {
     val c = Design.chrome()
-    val top = Panel.entries.take(12)
+    val top = Panel.entries.takeWhile { it != Panel.Dark }
     val path = rememberSaveable(saver=SettingsPath.saver) {
         SettingsPath(when {
+            model.openDownloadSettings -> SettingsEntry(Panel.Downloads)
             model.openDashboardSettings -> SettingsEntry(Panel.Appearance,"Dashboard widgets")
             model.openBackgroundSettings -> SettingsEntry(Panel.Background)
             model.openDarkSettings -> SettingsEntry(Panel.Dark)
@@ -391,6 +393,7 @@ fun SettingsPage(model: BrowserModel) {
                         }
                         when (panel) {
                             Panel.Search -> SearchSettings(model,::saveEngines) { choose(Panel.Search,"Manage search engines") }
+                            Panel.Downloads -> DownloadSettingsPanel(model)
                             Panel.Blocking -> BlockingSettings(model,ruleAction) { ruleAction=null }
                             Panel.Dark -> DarkSettings(model,darkAction) { darkAction=null }
                             Panel.Background -> BackgroundSettings(model,patterns,{ preview="" }) { choose(Panel.Dark) }

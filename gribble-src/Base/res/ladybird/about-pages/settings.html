@@ -5,6 +5,7 @@
         <link rel="icon" type="image/png" href="resource://ladybird/icons/gribble-aviators.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/settings/downloads.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/settings/blocking.css" />
         <style>
             :where(html:not([data-ladybird-browser-owned])) { /* GRIBBLE_INITIAL_FONT */ }
@@ -1679,6 +1680,7 @@
                 </button>
                 <button id="tab-button-search" class="tab-button" data-tab="search" role="tab">Search</button>
                 <button id="tab-button-tabs" class="tab-button" data-tab="tabs" role="tab">Tabs and startup</button>
+                <button id="tab-button-downloads" class="tab-button" data-tab="downloads" role="tab">Downloads</button>
                 <button id="tab-button-memory" class="tab-button" data-tab="memory" role="tab">Memory</button>
                 <button id="tab-button-mouse" class="tab-button" data-tab="mouse" role="tab">Mouse</button>
                 <button id="tab-button-privacy" class="tab-button" data-tab="privacy" role="tab">
@@ -1723,6 +1725,7 @@
                     appearance: ["settings/palette-icon", "Theme, fonts and page colors"],
                     search: ["page-find", "Search engines and shortcuts"],
                     tabs: ["new-tab", "Tab strips, sessions and startup"],
+                    downloads: ["open-downloads", "Save folders, DownThemAll and torrents"],
                     memory: ["hibernate-background-tabs", "Sleeping tabs and memory use"],
                     mouse: ["settings/mouse-icon", "Gestures and radial menus"],
                     privacy: ["open-clear-browsing-data", "Browsing data and site security"],
@@ -2545,6 +2548,18 @@
                             <input id="open-links-in-background" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container">
+                            <label for="tab-load-policy">Load background tabs<p class="description">Selecting a tab or showing it in a tile loads it. Previewing it keeps it asleep.</p></label>
+                            <select id="tab-load-policy">
+                                <option value="on-open">On open</option>
+                                <option value="on-focus">On first focus</option>
+                                <option value="after-threshold">On first focus after a limit</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-load-threshold">Loaded tabs per window<p class="description">Once this many tabs are loaded or loading, new background tabs wait for focus.</p></label>
+                            <input id="tab-load-threshold" type="number" min="1" max="65535" step="1" value="10" disabled />
+                        </div>
+                        <div class="card-group inline-container">
                             <label for="focus-page-on-new-tab">Focus the page when a new tab opens</label>
                             <input id="focus-page-on-new-tab" type="checkbox" switch />
                         </div>
@@ -2586,7 +2601,7 @@
                         <div class="card-group inline-container"><label for="tab-thumbnail-height">Inline thumbnail height (px)</label><input id="tab-thumbnail-height" type="number" min="24" max="48" step="2" /></div>
                         <div class="card-group inline-container"><label for="show-tab-cycler">Show the tab cycler while switching<p class="description">Hold Ctrl+Tab to open it; release Ctrl to switch or press Escape to cancel.</p></label><input id="show-tab-cycler" type="checkbox" switch /></div>
                         <div class="card-group inline-container"><label for="tab-cycle-order">Cycle tabs in</label><select id="tab-cycle-order"><option value="tab-order">Tab strip order</option><option value="recently-used">Recently used order</option></select></div>
-                        <div class="card-group inline-container"><label for="cycler-presentation">Tab cycler preview</label><select id="cycler-presentation"><option value="list">List</option><option value="thumbnails">List and selected-tab thumbnail</option></select></div>
+                        <div class="card-group inline-container"><label for="cycler-presentation">Tab cycler preview</label><select id="cycler-presentation"><option value="list">List</option><option value="thumbnails">List and selected-tab thumbnail</option><option value="album-cover">Album Cover</option></select></div>
                         <div class="card-group inline-container"><label for="show-tab-memory-usage">Show memory estimates in previews<p class="description">Estimates include shared processes and say how many other tabs share them.</p></label><input id="show-tab-memory-usage" type="checkbox" switch /></div>
                         <div class="card-group inline-container"><label for="inactive-tab-days">Treat tabs as inactive after (days)<p class="description">The cycler can filter to tabs older than this without loading them.</p></label><input id="inactive-tab-days" type="number" min="1" max="3650" step="1" value="30" /></div>
                         <div class="card-group inline-container"><label for="switch-tabs-by-scrolling">Switch tabs when scrolling over the tab strip<p class="description">Hover over the strip to cycle. Alt or right-button wheel also cycles. Hold Shift to scroll the strip instead.</p></label><input id="switch-tabs-by-scrolling" type="checkbox" switch /></div>
@@ -2664,6 +2679,13 @@
                 </div>
             </div>
 
+            <div class="tab-panel" id="tab-downloads" data-title="Downloads">
+                <div id="download-settings-bar">
+                    <span role="status" id="download-settings-status">Loading download settings…</span>
+                    <button class="secondary-button" id="download-settings-discard" disabled>Discard</button>
+                    <button class="primary-button" id="download-settings-apply" disabled>Apply changes</button>
+                </div>
+            </div>
             <div class="tab-panel" id="tab-memory" data-title="Memory">
                 <h3 class="card-title">Tabs</h3>
                 <div class="card">
@@ -3416,6 +3438,7 @@
         <script src="resource://ladybird/about-pages/settings/appearance.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/blocking.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/browsing-behavior.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/downloads.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/content.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/feedback.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/force-dark.js" type="module"></script>

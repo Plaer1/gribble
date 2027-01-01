@@ -207,7 +207,7 @@ ClassifiedUserInput classify_user_input_ignoring_local_files(StringView location
     auto url = URL::create_with_url_or_path(location);
     // These known schemes do not use an authority, so recognize them before
     // testing whether the text could instead be a host and port.
-    auto has_known_external_scheme = url.has_value() && url->scheme().is_one_of("geo"sv, "mailto"sv, "sms"sv, "tel"sv);
+    auto has_known_external_scheme = url.has_value() && url->scheme().is_one_of("geo"sv, "magnet"sv, "mailto"sv, "sms"sv, "tel"sv);
 
     if (url.has_value() && is_url_handled_internally(*url)) {
         // Continue below to apply the existing domain and public suffix checks.
@@ -289,7 +289,7 @@ Optional<URL::URL> sanitize_url(StringView location, Optional<SearchEngine> cons
     if (classified_input.classification == UserInputClassification::InternalURL)
         return classified_input.url;
 
-    if (!search_engine.has_value())
+    if (!search_engine.has_value() || location.starts_with("magnet:"sv, CaseSensitivity::CaseInsensitive))
         return {};
 
     return URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(location));
@@ -391,6 +391,12 @@ Vector<URL::URL> sanitize_urls(ReadonlySpan<ByteString> raw_urls)
     sanitized_urls.ensure_capacity(raw_urls.size());
 
     for (auto const& raw_url : raw_urls) {
+        auto text = raw_url.view().trim_whitespace();
+        if (text.starts_with("magnet:"sv, CaseSensitivity::CaseInsensitive)) {
+            if (auto url = URL::Parser::basic_parse(text); url.has_value() && url->scheme() == "magnet"sv)
+                sanitized_urls.unchecked_append(url.release_value());
+            continue;
+        }
         // NB: A command-line argument may name a file relative to the working directory.
         auto url = file_url_for_existing_path(raw_url);
         if (!url.has_value())

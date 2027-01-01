@@ -129,7 +129,7 @@ export function createStarfieldRenderer(random = Math.random) {
     coreKey = undefined;
   };
   return drawStarfield;
-  function drawStarfield(ctx, width, height, time, settings, palette) {
+  function drawStarfield(ctx, width, height, time, settings, palette, emojiTips, artwork) {
     const { intensity, size, twist, noise: disturbance, symmetry, folds, center, colorMode } = settings;
     if (!(width > 0 && height > 0 && intensity > 0)) return;
     const colors = colorMode === 'white' ? WHITE : palette?.length ? palette : DEFAULT_PALETTE;
@@ -329,8 +329,10 @@ export function createStarfieldRenderer(random = Math.random) {
           const side = diameter * 1.4;
           if (Math.abs(points[p] + cx - width / 2) > width / 2 + side ||
               Math.abs(points[p + 1] + cy - height / 2) > height / 2 + side) continue;
-          const sprite = nativeEmojiSprite(sprites, glyphSet[glyphs[index]], 32);
-          if (sprite) ctx.drawImage(sprite.image, points[p] - side / 2, points[p + 1] - side / 2, side, side);
+          const packed = headStyle === 'emoji' && emojiTips && artwork;
+          const image = packed ? artwork.get(emojiTips(glyphs[index]))?.canvas : null;
+          const tip = image || (packed && !artwork.allowNativeFallback ? null : nativeEmojiSprite(sprites, glyphSet[glyphs[index]], 32)?.image);
+          if (tip) ctx.drawImage(tip, points[p] - side / 2, points[p + 1] - side / 2, side, side);
         }
       } else if (settings.whiteTips !== false) {
         ctx.fillStyle = '#fff'; ctx.globalAlpha = opacity;

@@ -12,6 +12,7 @@
             <select id="tab-picker" title="Tab to inspect"></select>
             <button id="refresh-dom" class="tool-button" title="Reload the DOM tree and page data">Refresh</button>
             <button id="pick-node" class="tool-button" title="Pick an element in the page">Pick element</button>
+            <button id="toggle-layers" class="tool-button" aria-pressed="false" aria-controls="dom-layers" title="Explore the inspected viewport by DOM depth" disabled>3D DOM</button>
             <span id="status" role="status" class="devtools-status"></span>
         </header>
 
@@ -28,6 +29,15 @@
         <section id="panel-inspector" class="tool-panel active">
             <div class="inspector-main">
                 <section class="tree-pane">
+                    <section id="dom-layers" hidden aria-label="3D DOM">
+                        <div class="layers-controls">
+                            <label>Depth <input type="range" id="layers-depth" min="0" max="48" value="18" /></label>
+                            <button id="layers-reset">Reset</button>
+                            <output id="layers-readout"></output>
+                        </div>
+                        <canvas id="layers-canvas" tabindex="0" aria-label="3D DOM. Drag or use arrows to rotate, Shift to pan, wheel or plus and minus to zoom. Select a box or use the tree below."></canvas>
+                        <div class="layers-help">Drag to rotate · Shift + drag to pan · Scroll to zoom · Click to inspect · Esc to close</div>
+                    </section>
                     <h2 class="pane-title">DOM Tree <output id="tree-results" aria-live="polite"></output></h2>
                     <input id="tree-filter" class="pane-filter" type="search" placeholder="Filter nodes" aria-label="Filter nodes" title="Text, #id or .class · Enter for next, Shift+Enter for previous" />
                     <div id="dom-tree" class="dom-tree" role="tree"></div>

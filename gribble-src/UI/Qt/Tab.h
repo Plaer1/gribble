@@ -251,6 +251,7 @@ signals:
     void loaded();
 
 private:
+    friend class BackgroundTabLoader;
     friend class BrowserCommandDispatcher;
 
     void create_tab_shell();

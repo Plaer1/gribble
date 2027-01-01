@@ -144,8 +144,11 @@ if (BUILD_SHARED_LIBS AND NOT CMAKE_SKIP_INSTALL_RULES AND NOT "${VCPKG_INSTALLE
 endif()
 
 if (WIN32)
-    # FIXME: Windows on ARM
-    target_link_libraries(AK PRIVATE clang_rt.builtins-x86_64.lib)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+        target_link_libraries(AK PRIVATE clang_rt.builtins-aarch64.lib)
+    else()
+        target_link_libraries(AK PRIVATE clang_rt.builtins-x86_64.lib)
+    endif()
     target_link_libraries(AK PRIVATE Bcrypt.lib)
     ladybird_delay_load(AK dbghelp.dll)
     # FIXME: Add support for building LibUnicode in sanitize

@@ -11,7 +11,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/Settings.h>
-#include <LibWebView/WebUI.h>
+#include <LibWebView/WebUI/ApplicationWebUI.h>
 
 namespace WebView {
 
@@ -33,13 +33,20 @@ private:
 };
 
 class WEBVIEW_API SettingsUI final
-    : public WebUI
+    : public ApplicationWebUI
     , public SettingsObserver
     , public CrashReportOutboxObserver {
-    WEB_UI(SettingsUI);
+    using ApplicationWebUI::ApplicationWebUI;
+    // Only explicitly registered settings messages can reach the application.
+    virtual void received_message(String name, JsonValue data) override { WebUI::received_message(move(name), move(data)); }
     friend class SettingsUISitePermissionsObserver;
 
 public:
+    static NonnullRefPtr<SettingsUI> create(WebContentClient& client, Web::PageId page_id, NonnullOwnPtr<IPC::Transport> transport, String host)
+    {
+        return adopt_ref(*new SettingsUI(client, page_id, move(transport), move(host)));
+    }
+
     void default_browser_status_changed(Badge<Application>) { broadcast_settings_change(); }
     void platform_passkeys_did_change();
 

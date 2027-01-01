@@ -4,66 +4,72 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/NumericLimits.h>
-#include <AK/HashMap.h>
 #include <AK/StdLibExtras.h>
-#include <LibWebCommon/Downloads/DownloadPlanner.h>
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
-#include <UI/Qt/DownloadDrag.h>
+#include <LibWebCommon/Downloads/DownloadPlanner.h>
+#include <LibWebCommon/HTML/ActivateTab.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/DownloadCenterWindow.h>
-#include <UI/Qt/DownloadPickerDialog.h>
+#include <UI/Qt/DownloadDrag.h>
 #include <UI/Qt/DownloadHeaderView.h>
+#include <UI/Qt/DownloadPickerDialog.h>
 #include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/TorrentPicker.h>
 
 #include <QAbstractTableModel>
-#include <QBrush>
 #include <QApplication>
-#include <QComboBox>
+#include <QBrush>
+#include <QCheckBox>
 #include <QClipboard>
-#include <QDesktopServices>
+#include <QComboBox>
 #include <QDateTime>
-#include <QFileInfo>
-#include <QFile>
-#include <QSaveFile>
-#include <QXmlStreamReader>
-#include <QXmlStreamWriter>
-#include <utility>
-#include <QFileDialog>
+#include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
+#include <QHash>
 #include <QHeaderView>
-#include <QItemSelectionModel>
 #include <QInputDialog>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMap>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPalette>
-#include <QMap>
+#include <QPlainTextEdit>
 #include <QPushButton>
-#include <QSortFilterProxyModel>
-#include <QSet>
+#include <QSaveFile>
 #include <QScrollArea>
-#include <QStringList>
+#include <QScrollBar>
+#include <QSet>
+#include <QSortFilterProxyModel>
 #include <QSpinBox>
-#include <QCheckBox>
+#include <QStringList>
 #include <QTableView>
 #include <QTableWidget>
 #include <QTableWidgetItem>
-#include <QHash>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QXmlStreamReader>
+#include <QXmlStreamWriter>
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace Ladybird {
 
@@ -132,6 +138,96 @@ static QString format_size(u64 size)
     return QStringLiteral("%1 %2").arg(static_cast<double>(size) / static_cast<double>(units[unit]), 0, 'f', 1).arg(QString::fromLatin1(suffixes[unit]));
 }
 
+static bool is_active_download(JsonObject const& row)
+{
+    auto state = row.get_string("state"sv);
+    return state == "running"sv || state == "checking"sv || state == "resolving"sv || state == "seeding"sv;
+}
+
+// Keep the native window and about:downloads on the same capability matrix.
+// Hub checks every operation again against the current session and job.
+bool DownloadCenterWindow::can_act(JsonObject const& row, StringView action)
+{
+    auto state = row.get_string("state"sv);
+    auto id = row.get_string("id"sv);
+    bool managed = id.has_value() && id->bytes_as_string_view().starts_with("queue:"sv);
+    bool torrent = row.get_string("kind"sv) == "torrent"sv;
+    bool finished = state == "complete"sv || state == "seeding"sv;
+    bool directory = row.get_bool("isDirectory"sv).value_or(torrent);
+    if (action == "openDownload"sv || action == "showDownloadInFolder"sv)
+        return finished;
+    if (action == "deleteFiles"sv || action == "dragDownload"sv)
+        return state == "complete"sv && !directory;
+    if (action == "copyURL"sv || action == "export"sv)
+        return !torrent && !row.get_string("url"sv).value_or(String {}).is_empty();
+    if (action == "pause"sv)
+        return state == "queued"sv || (is_active_download(row) && row.get_bool("canPause"sv).value_or(torrent || row.get_bool("canResume"sv).value_or(false)));
+    if (action == "resume"sv)
+        return state == "paused"sv;
+    if (action == "forceStart"sv)
+        return state == "queued"sv || state == "paused"sv;
+    if (action == "retry"sv)
+        return (managed || row.get_bool("canRetry"sv).value_or(false)) && (state == "failed"sv || state == "canceled"sv);
+    if (action == "cancel"sv)
+        return state == "paused"sv || state == "queued"sv || is_active_download(row);
+    if (action == "moveTop"sv || action == "moveUp"sv || action == "moveDown"sv || action == "moveBottom"sv)
+        return managed && (state == "queued"sv || state == "paused"sv);
+    return action == "remove"sv;
+}
+
+QString DownloadCenterWindow::torrent_details(JsonObject const& row)
+{
+    if (row.get_string("kind"sv) != "torrent"sv)
+        return {};
+    QStringList lines;
+    lines << tr("BitTorrent %1 · %2 peers · %3 seeds · %4 uploaded · %5/s up · Ratio %6")
+                 .arg(json_string(row, "protocol"sv))
+                 .arg(row.get_integer<u64>("peers"sv).value_or(0))
+                 .arg(row.get_integer<u64>("seeds"sv).value_or(0))
+                 .arg(format_size(row.get_integer<u64>("uploadedSize"sv).value_or(0)))
+                 .arg(format_size(row.get_integer<u64>("uploadBytesPerSecond"sv).value_or(0)))
+                 .arg(row.get_double_with_precision_loss("ratio"sv).value_or(0), 0, 'f', 2);
+    if (row.get_string("state"sv) == "checking"sv)
+        lines << tr("Verifying downloaded pieces…");
+    if (auto error = row.get_string("error"sv); error.has_value() && !error->is_empty())
+        lines << qstring_from_ak_string(*error);
+    for (auto key : { "v1"sv, "v2"sv }) {
+        if (auto hash = row.get_string(key); hash.has_value() && !hash->is_empty())
+            lines << qstring_from_ak_string(key) + QStringLiteral("  ") + qstring_from_ak_string(*hash);
+    }
+    if (auto trackers = row.get_array("trackers"sv); trackers.has_value()) {
+        QStringList hosts;
+        for (auto const& tracker : trackers->values()) {
+            if (!tracker.is_string())
+                continue;
+            auto address = qstring_from_ak_string(tracker.as_string());
+            auto host = QUrl(address.contains(QStringLiteral("://")) ? address : QStringLiteral("//") + address).host();
+            if (!host.isEmpty() && !hosts.contains(host))
+                hosts << host;
+        }
+        if (!hosts.isEmpty())
+            lines << tr("Trackers · %1").arg(hosts.join(QStringLiteral(", ")));
+    }
+    if (auto files = row.get_array("files"sv); files.has_value()) {
+        QSet<u64> selected;
+        if (auto selection = row.get_array("selection"sv); selection.has_value()) {
+            for (auto const& index : selection->values()) {
+                if (index.is_integer<u64>())
+                    selected.insert(index.as_integer<u64>());
+            }
+        }
+        for (auto const& file : files->values()) {
+            if (!file.is_object())
+                continue;
+            auto const& entry = file.as_object();
+            auto label = tr("%1  ·  %2").arg(json_string(entry, "path"sv), format_size(entry.get_integer<u64>("size"sv).value_or(0)));
+            if (!selected.isEmpty() && !selected.contains(entry.get_integer<u64>("index"sv).value_or(0)))
+                label += tr("  ·  Skipped");
+            lines << label;
+        }
+    }
+    return lines.join(QLatin1Char('\n'));
+}
 
 static constexpr qsizetype MAX_METADATA_BYTES = 8 * 1024 * 1024;
 static constexpr size_t MAX_METADATA_RECORDS = 10000;
@@ -442,6 +538,7 @@ public:
     };
     enum Role {
         StateRole = Qt::UserRole + 1,
+        TorrentRole,
         IdRole,
         DestinationRole,
         UrlRole,
@@ -466,7 +563,7 @@ public:
     Qt::ItemFlags flags(QModelIndex const& index) const override
     {
         auto flags = QAbstractTableModel::flags(index);
-        if (index.isValid() && index.data(StateRole) == QStringLiteral("complete"))
+        if (index.isValid() && row(index.row()) && DownloadCenterWindow::can_act(*row(index.row()), "dragDownload"sv))
             flags |= Qt::ItemIsDragEnabled;
         return flags;
     }
@@ -480,7 +577,7 @@ public:
         auto name = json_string(row, "filename"sv);
         if (name.isEmpty())
             name = json_string(row, "name"sv);
-        auto url = json_string(row, "url"sv);
+        auto url = m_show_url && row.get_string("kind"sv) != "torrent"sv ? json_string(row, "url"sv) : QString {};
         if (name.isEmpty())
             name = m_show_url ? url : tr("Download");
         auto destination = json_string(row, "destination"sv);
@@ -489,6 +586,8 @@ public:
         auto total = row.get_integer<u64>("totalSize"sv);
         auto speed = row.get_double_with_precision_loss("bytesPerSecond"sv);
 
+        if (role == TorrentRole)
+            return row.get_string("kind"sv) == "torrent"sv;
         if (role == StateRole)
             return state;
         if (role == DestinationRole)
@@ -532,19 +631,20 @@ public:
         if (role == Qt::DisplayRole || role == Qt::EditRole) {
             switch (index.column()) {
             case Name:
+                if (row.get_string("kind"sv) == "torrent"sv && role == Qt::DisplayRole)
+                    return tr("%1  ·  Torrent %2").arg(name, json_string(row, "protocol"sv));
                 return name;
             case Status:
                 return state.replace('-', ' ');
             case Progress:
-                if (total.has_value() && *total > 0) {
-                    if (role == Qt::EditRole)
-                        return static_cast<double>(downloaded) / static_cast<double>(*total);
-                    return QObject::tr("%1 of %2").arg(format_size(downloaded), format_size(*total));
-                }
                 if (role == Qt::EditRole)
                     return QVariant::fromValue<qulonglong>(downloaded);
+                if (total.has_value() && *total > 0)
+                    return QObject::tr("%1 of %2").arg(format_size(downloaded), format_size(*total));
                 return format_size(downloaded);
             case Speed:
+                if (role == Qt::EditRole)
+                    return speed.value_or(0);
                 if (!speed.has_value())
                     return state == QStringLiteral("running") ? QStringLiteral("—") : QString {};
                 return QStringLiteral("%1/s").arg(format_size(static_cast<u64>(*speed)));
@@ -552,6 +652,8 @@ public:
                 if (state != QStringLiteral("running") || !total.has_value() || *total <= downloaded || !speed.has_value() || *speed <= 0)
                     return {};
                 auto seconds = static_cast<u64>(std::ceil(static_cast<double>(*total - downloaded) / *speed));
+                if (role == Qt::EditRole)
+                    return QVariant::fromValue<qulonglong>(seconds);
                 return format_duration(seconds);
             }
             case Destination:
@@ -572,14 +674,22 @@ public:
         if (role != Qt::DisplayRole)
             return {};
         switch (section) {
-        case Name: return tr("File");
-        case Status: return tr("Status");
-        case Progress: return tr("Transferred");
-        case Speed: return tr("Speed");
-        case ETA: return tr("ETA");
-        case Destination: return tr("Destination");
-        case Address: return tr("Source");
-        default: return {};
+        case Name:
+            return tr("File");
+        case Status:
+            return tr("Status");
+        case Progress:
+            return tr("Transferred");
+        case Speed:
+            return tr("Speed");
+        case ETA:
+            return tr("ETA");
+        case Destination:
+            return tr("Destination");
+        case Address:
+            return tr("Source");
+        default:
+            return {};
         }
     }
 
@@ -645,6 +755,9 @@ public:
             else
                 ++m_active_unknown_size_count;
         }
+        row.set("canResume"sv, download.can_resume);
+        row.set("canPause"sv, download.can_resume);
+        row.set("canRetry"sv, download.can_retry);
         row.set("downloadedSize"sv, download.downloaded_size);
         row.set("totalSize"sv, download.total_size.has_value() ? JsonValue { *download.total_size } : JsonValue {});
         row.set("bytesPerSecond"sv, download.bytes_per_second.has_value() ? JsonValue { *download.bytes_per_second } : JsonValue {});
@@ -739,7 +852,7 @@ private:
                 ++m_queued_count;
                 continue;
             }
-            if (state != QStringLiteral("running"))
+            if (!is_active_download(row) || state == QStringLiteral("seeding"))
                 continue;
             auto id = row.get_string("id"sv).value_or(String {});
             if (id.bytes_as_string_view().starts_with("queue:"sv))
@@ -779,7 +892,7 @@ private:
     {
         QStringList paths;
         for (auto const& index : selectionModel()->selectedRows()) {
-            if (index.data(DownloadCenterTableModel::StateRole) == QStringLiteral("complete"))
+            if (index.flags().testFlag(Qt::ItemIsDragEnabled))
                 paths.append(index.data(DownloadCenterTableModel::DestinationRole).toString());
         }
         paths.removeDuplicates();
@@ -795,6 +908,7 @@ public:
         setFilterCaseSensitivity(Qt::CaseInsensitive);
         setFilterKeyColumn(-1);
         setSortCaseSensitivity(Qt::CaseInsensitive);
+        setSortRole(Qt::EditRole);
     }
 
     void set_state_filter(QString state)
@@ -811,10 +925,15 @@ protected:
     {
         auto state_index = sourceModel()->index(source_row, DownloadCenterTableModel::Status, source_parent);
         auto state = state_index.data(DownloadCenterTableModel::StateRole).toString();
-        if (m_state_filter == QStringLiteral("active") && state != QStringLiteral("running") && state != QStringLiteral("queued"))
+        if (m_state_filter == QStringLiteral("active")) {
+            if (state != QStringLiteral("running") && state != QStringLiteral("checking") && state != QStringLiteral("resolving") && state != QStringLiteral("seeding"))
+                return false;
+        } else if (m_state_filter == QStringLiteral("torrent")) {
+            if (!state_index.data(DownloadCenterTableModel::TorrentRole).toBool())
+                return false;
+        } else if (!m_state_filter.isEmpty() && state != m_state_filter) {
             return false;
-        if (!m_state_filter.isEmpty() && m_state_filter != QStringLiteral("active") && state != m_state_filter)
-            return false;
+        }
         if (filterRegularExpression().pattern().isEmpty())
             return true;
         for (int column = 0; column < sourceModel()->columnCount(source_parent); ++column) {
@@ -883,7 +1002,10 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     m_summary_timer = new QTimer(this);
     m_summary_timer->setSingleShot(true);
     m_summary_timer->setInterval(250);
-    QObject::connect(m_summary_timer, &QTimer::timeout, this, [this] { update_summary(); });
+    QObject::connect(m_summary_timer, &QTimer::timeout, this, [this] {
+        update_summary();
+        update_selection();
+    });
 
     auto* actions = new QHBoxLayout;
     actions->setSpacing(8);
@@ -896,6 +1018,13 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     quick_download->setToolTip(tr("Collect with the saved scope and filters, then confirm the filename preview."));
     QObject::connect(quick_download, &QPushButton::clicked, this, [this] { open_quick_picker(); });
     actions->addWidget(quick_download);
+    auto* torrent = new QPushButton(tr("Add torrent…"), this);
+    torrent->setObjectName(QStringLiteral("DownloadCenterAddTorrent"));
+    QObject::connect(torrent, &QPushButton::clicked, this, [this] {
+        if (rebind_request_view())
+            open_torrent_picker(*qobject_cast<BrowserWindow*>(parentWidget()), m_view_id, m_is_private);
+    });
+    actions->addWidget(torrent);
     auto* metadata_button = new QToolButton(this);
     metadata_button->setText(tr("Import / export"));
     metadata_button->setPopupMode(QToolButton::InstantPopup);
@@ -905,30 +1034,47 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     auto* import_metalink = import_menu->addAction(tr("Metalink 4 (Meta4)…"));
     auto* import_aria2 = import_menu->addAction(tr("Aria2 input list…"));
     auto* import_text = import_menu->addAction(tr("Plain URL list…"));
-    QObject::connect(import_json, &QAction::triggered, this, [this] { import_metadata("json"sv); });
-    QObject::connect(import_metalink, &QAction::triggered, this, [this] { import_metadata("meta4"sv); });
-    QObject::connect(import_aria2, &QAction::triggered, this, [this] { import_metadata("aria2"sv); });
-    QObject::connect(import_text, &QAction::triggered, this, [this] { import_metadata("text"sv); });
+    QObject::connect(import_json, &QAction::triggered, this, [this] { run_dialog("import"sv, "json"sv); });
+    QObject::connect(import_metalink, &QAction::triggered, this, [this] { run_dialog("import"sv, "meta4"sv); });
+    QObject::connect(import_aria2, &QAction::triggered, this, [this] { run_dialog("import"sv, "aria2"sv); });
+    QObject::connect(import_text, &QAction::triggered, this, [this] { run_dialog("import"sv, "text"sv); });
     auto* export_menu = metadata_menu->addMenu(tr("Export selected…"));
+    QObject::connect(metadata_menu, &QMenu::aboutToShow, this, [this, export_menu] {
+        export_menu->setEnabled(selection_supports("export"sv));
+    });
     auto* export_json = export_menu->addAction(tr("Download list (JSON)…"));
     auto* export_metalink = export_menu->addAction(tr("Metalink 4 (Meta4)…"));
     auto* export_aria2 = export_menu->addAction(tr("Aria2 input list…"));
     auto* export_text = export_menu->addAction(tr("Plain URL list…"));
-    QObject::connect(export_json, &QAction::triggered, this, [this] { export_metadata("json"sv); });
-    QObject::connect(export_metalink, &QAction::triggered, this, [this] { export_metadata("meta4"sv); });
-    QObject::connect(export_aria2, &QAction::triggered, this, [this] { export_metadata("aria2"sv); });
-    QObject::connect(export_text, &QAction::triggered, this, [this] { export_metadata("text"sv); });
+    QObject::connect(export_json, &QAction::triggered, this, [this] { run_dialog("export"sv, "json"sv); });
+    QObject::connect(export_metalink, &QAction::triggered, this, [this] { run_dialog("export"sv, "meta4"sv); });
+    QObject::connect(export_aria2, &QAction::triggered, this, [this] { run_dialog("export"sv, "aria2"sv); });
+    QObject::connect(export_text, &QAction::triggered, this, [this] { run_dialog("export"sv, "text"sv); });
     auto* settings_menu = metadata_menu->addMenu(tr("Picker and queue settings"));
     auto* import_settings = settings_menu->addAction(tr("Import settings (JSON)…"));
     auto* export_settings = settings_menu->addAction(tr("Export settings (JSON)…"));
-    QObject::connect(import_settings, &QAction::triggered, this, [this] { import_preferences_file(); });
-    QObject::connect(export_settings, &QAction::triggered, this, [this] { export_preferences_file(); });
+    QObject::connect(import_settings, &QAction::triggered, this, [this] { run_dialog("importSettings"sv); });
+    QObject::connect(export_settings, &QAction::triggered, this, [this] { run_dialog("exportSettings"sv); });
     metadata_button->setMenu(metadata_menu);
     actions->addWidget(metadata_button);
+    auto* preferences_button = new QPushButton(tr("Download settings…"), this);
+    actions->addStretch();
+    actions->addWidget(preferences_button);
+    QObject::connect(preferences_button, &QPushButton::clicked, this, [this] {
+        if (rebind_request_view()) {
+            hide();
+            open_settings(*qobject_cast<BrowserWindow*>(parentWidget()));
+        }
+    });
+    auto* queue_preferences = settings_menu->addAction(tr("Edit queue defaults…"));
+    QObject::connect(queue_preferences, &QAction::triggered, this, [this] { edit_queue_preferences(); });
+    root->addLayout(actions);
+
+    auto* commands = new QHBoxLayout;
     auto add_button = [&](QString const& text, StringView action, bool selected = true) {
         auto* button = new QPushButton(text, this);
         button->setProperty("downloadAction", qstring_from_ak_string(action));
-        actions->addWidget(button);
+        commands->addWidget(button);
         QObject::connect(button, &QPushButton::clicked, this, [this, action = MUST(String::from_utf8(action)), selected] {
             perform_action(action, selected);
         });
@@ -939,12 +1085,9 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     add_button(tr("Start now"), "forceStart"sv);
     add_button(tr("Retry"), "retry"sv);
     add_button(tr("Cancel"), "cancel"sv);
-    actions->addStretch(1);
+    commands->addStretch(1);
     add_button(tr("Clear completed"), "clearCompleted"sv, false);
-    auto* preferences_button = new QPushButton(tr("Queue settings…"), this);
-    actions->addWidget(preferences_button);
-    QObject::connect(preferences_button, &QPushButton::clicked, this, [this] { edit_queue_preferences(); });
-    root->addLayout(actions);
+    root->addLayout(commands);
 
     auto* filters = new QHBoxLayout;
     m_state_filter = new QComboBox(this);
@@ -955,6 +1098,11 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     m_state_filter->addItem(tr("Paused"), QStringLiteral("paused"));
     m_state_filter->addItem(tr("Completed"), QStringLiteral("complete"));
     m_state_filter->addItem(tr("Failed"), QStringLiteral("failed"));
+    m_state_filter->addItem(tr("Canceled"), QStringLiteral("canceled"));
+    m_state_filter->addItem(tr("Torrents"), QStringLiteral("torrent"));
+    m_state_filter->addItem(tr("Resolving"), QStringLiteral("resolving"));
+    m_state_filter->addItem(tr("Checking"), QStringLiteral("checking"));
+    m_state_filter->addItem(tr("Seeding"), QStringLiteral("seeding"));
     filters->addWidget(m_state_filter);
     m_search = new QLineEdit(this);
     m_search->setObjectName(QStringLiteral("DownloadCenterSearch"));
@@ -977,6 +1125,8 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     m_table->setHorizontalHeader(new DownloadHeaderView(m_table));
     auto* table_header = m_table->horizontalHeader();
     table_header->setSectionsMovable(true);
+    table_header->setSortIndicatorClearable(true);
+    m_table->sortByColumn(-1, Qt::AscendingOrder);
     table_header->setContextMenuPolicy(Qt::CustomContextMenu);
     table_header->setStretchLastSection(false);
     for (int column = 0; column < DownloadCenterTableModel::ColumnCount; ++column) {
@@ -998,13 +1148,21 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     QObject::connect(table_header, &QWidget::customContextMenuRequested, this, [this](QPoint const& point) { show_table_column_menu(point); });
     root->addWidget(m_table, 1);
 
+    m_details = new QPlainTextEdit(this);
+    m_details->setAccessibleName(tr("Torrent details"));
+    m_details->setReadOnly(true);
+    m_details->setMaximumHeight(145);
+    m_details->hide();
+    root->addWidget(m_details);
     m_feedback = new QLabel(this);
+    m_feedback->setTextFormat(Qt::PlainText);
     m_feedback->setObjectName(QStringLiteral("DownloadCenterFeedback"));
     root->addWidget(m_feedback);
 
     auto* footer = new QHBoxLayout;
     auto* remove = new QPushButton(tr("Remove selected"), this);
     QObject::connect(remove, &QPushButton::clicked, this, [this] { perform_action("remove"sv); });
+    remove->setProperty("downloadAction", QStringLiteral("remove"));
     footer->addWidget(remove);
     auto* remove_scopes = new QToolButton(this);
     remove_scopes->setText(tr("Remove finished…"));
@@ -1019,16 +1177,17 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     auto* remove_batch = remove_menu->addAction(tr("Remove a queue batch…"));
     auto* remove_host = remove_menu->addAction(tr("Remove downloads from a host…"));
     auto* remove_site = remove_menu->addAction(tr("Remove downloads from a site (registrable domain)…"));
-    QObject::connect(remove_completed, &QAction::triggered, this, [this] { remove_terminal_queue_entries({ QStringLiteral("complete") }); });
-    QObject::connect(remove_failed, &QAction::triggered, this, [this] { remove_terminal_queue_entries({ QStringLiteral("failed"), QStringLiteral("canceled") }); });
-    QObject::connect(remove_visible, &QAction::triggered, this, [this] { remove_visible_matches(); });
-    QObject::connect(remove_all_queue, &QAction::triggered, this, [this] { remove_all_managed_queue_entries(); });
-    QObject::connect(remove_batch, &QAction::triggered, this, [this] { remove_queue_batch(); });
-    QObject::connect(remove_host, &QAction::triggered, this, [this] { remove_by_host(); });
-    QObject::connect(remove_site, &QAction::triggered, this, [this] { remove_by_site(); });
+    QObject::connect(remove_completed, &QAction::triggered, this, [this] { run_dialog("removeCompleted"sv); });
+    QObject::connect(remove_failed, &QAction::triggered, this, [this] { run_dialog("removeFailed"sv); });
+    QObject::connect(remove_visible, &QAction::triggered, this, [this] { run_dialog("removeVisible"sv); });
+    QObject::connect(remove_all_queue, &QAction::triggered, this, [this] { run_dialog("removeManaged"sv); });
+    QObject::connect(remove_batch, &QAction::triggered, this, [this] { run_dialog("removeBatch"sv); });
+    QObject::connect(remove_host, &QAction::triggered, this, [this] { run_dialog("removeHost"sv); });
+    QObject::connect(remove_site, &QAction::triggered, this, [this] { run_dialog("removeSite"sv); });
     footer->addWidget(remove_scopes);
     auto* delete_files = new QPushButton(tr("Delete files…"), this);
     QObject::connect(delete_files, &QPushButton::clicked, this, [this] { perform_action("deleteFiles"sv, true, true); });
+    delete_files->setProperty("downloadAction", QStringLiteral("deleteFiles"));
     footer->addWidget(delete_files);
     footer->addStretch(1);
     auto* refresh = new QPushButton(tr("Refresh"), this);
@@ -1048,10 +1207,10 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     QObject::connect(m_table, &QTableView::customContextMenuRequested, this, [this](QPoint const& position) {
         show_context_menu(position);
     });
-    QObject::connect(m_table, &QTableView::doubleClicked, this, [](QModelIndex const& index) {
-        auto path = index.sibling(index.row(), DownloadCenterTableModel::Destination).data().toString();
-        if (!path.isEmpty() && QFileInfo::exists(path))
-            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    QObject::connect(m_table, &QTableView::doubleClicked, this, [this] { open_selected_file(false); });
+    QObject::connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
+        if (!m_restoring_selection)
+            update_selection();
     });
 
     QPointer<DownloadCenterWindow> self(this);
@@ -1104,10 +1263,162 @@ void DownloadCenterWindow::set_context(u64 view_id, WebView::IsPrivate is_privat
     refresh_snapshot();
 }
 
-void DownloadCenterWindow::import_metadata(StringView format)
+// Both presentations resolve IDs against a fresh Hub snapshot. Only the native
+// dialog may choose local files, confirm removal or authorize overwrites.
+class DownloadDialogs {
+    Q_DECLARE_TR_FUNCTIONS(DownloadCenterWindow)
+public:
+    DownloadDialogs(BrowserWindow& window, u64 id)
+        : m_parent(&window)
+        , m_view_id(id)
+    {
+    }
+
+    QString run(StringView command, StringView format, JsonArray const& ids)
+    {
+        if (command == "importSettings"sv) {
+            import_preferences_file();
+        } else if (command == "exportSettings"sv) {
+            export_preferences_file();
+        } else {
+            JsonObject request;
+            request.set("operation"sv, "snapshot"_string);
+            request.set("viewId"sv, m_view_id);
+            auto snapshot = RemoteDownloadCenter::the().request(request);
+            if (!snapshot.is_object() || !snapshot.as_object().get_bool("ok"sv).value_or(false))
+                return tr("The download session is no longer available.");
+            auto const& object = snapshot.as_object();
+            m_preferences = object.get_object("preferences"sv).value_or(JsonObject {});
+            m_model.set_rows(copy_json_array(object, "jobs"sv));
+            if (command == "import"sv || command == "export"sv) {
+                if (format != "json"sv && format != "meta4"sv && format != "aria2"sv && format != "text"sv)
+                    return tr("Unknown download list format.");
+                if (command == "import"sv)
+                    import_metadata(format);
+                else
+                    export_metadata(format, ids);
+            } else if (command == "removeCompleted"sv)
+                remove_terminal_queue_entries({ QStringLiteral("complete") });
+            else if (command == "removeFailed"sv)
+                remove_terminal_queue_entries({ QStringLiteral("failed"), QStringLiteral("canceled") });
+            else if (command == "removeVisible"sv)
+                remove_ids(ids, tr("the current status and search filters"));
+            else if (command == "removeManaged"sv)
+                remove_all_managed_queue_entries();
+            else if (command == "removeBatch"sv)
+                remove_queue_batch();
+            else if (command == "removeHost"sv)
+                remove_by_host();
+            else if (command == "removeSite"sv)
+                remove_by_site();
+            else if (command == "remove"sv)
+                remove_ids(ids, tr("the selection"));
+            else if (command == "deleteFiles"sv)
+                delete_files(ids);
+        }
+        return m_feedback;
+    }
+
+private:
+    void import_metadata(StringView format);
+    void export_metadata(StringView format, JsonArray const& ids);
+    void import_preferences_file();
+    void export_preferences_file();
+    void queue_imported_metadata(JsonArray const& records, JsonArray const& warnings);
+    void remove_terminal_queue_entries(QStringList const& states);
+    void remove_all_managed_queue_entries();
+    void remove_queue_batch();
+    void remove_by_host();
+    void remove_by_site();
+    void remove_ids(JsonArray ids, QString const& scope);
+    void delete_files(JsonArray const& ids);
+
+    QPointer<BrowserWindow> m_parent;
+    u64 m_view_id;
+    DownloadCenterTableModel m_model { nullptr };
+    JsonObject m_preferences;
+    QString m_feedback;
+};
+
+QString DownloadCenterWindow::transfer_preferences(BrowserWindow& window, u64 id, WebView::IsPrivate privacy, bool import_file)
+{
+    return run_dialog(window, id, privacy, import_file ? "importSettings"sv : "exportSettings"sv, {}, {});
+}
+
+QString DownloadCenterWindow::run_dialog(BrowserWindow& window, u64 id, WebView::IsPrivate privacy, StringView command, StringView format, JsonArray const& ids)
+{
+    auto* owner = RemoteView::find(id);
+    if (!owner || window.is_private() != privacy || !window.tab_for_view(*owner))
+        return tr("The download session is no longer available.");
+    return DownloadDialogs(window, id).run(command, format, ids);
+}
+
+void DownloadCenterWindow::run_dialog(StringView command, StringView format)
 {
     if (!rebind_request_view())
         return;
+    JsonArray ids;
+    if (command == "removeVisible"sv) {
+        for (int i = 0; i < m_filter_model->rowCount(); ++i) {
+            auto index = m_filter_model->mapToSource(m_filter_model->index(i, 0));
+            if (auto const* row = m_model->row(index.row()))
+                ids.must_append(row->get("id"sv).value_or(JsonValue {}));
+        }
+    } else {
+        for (auto const& id : selected_ids())
+            ids.must_append(id);
+    }
+    QPointer<DownloadCenterWindow> self(this);
+    auto feedback = run_dialog(*qobject_cast<BrowserWindow*>(parentWidget()), m_view_id, m_is_private, command, format, ids);
+    if (self) {
+        refresh_snapshot();
+        m_feedback->setText(feedback);
+    }
+}
+
+void DownloadCenterWindow::open_settings(BrowserWindow& window)
+{
+    auto url = URL::about_settings();
+    url.set_fragment("downloads"sv);
+    if (Application::the().active_window_if_any() == &window)
+        Application::the().activate_or_open_tab_with_url(url);
+    else
+        (void)window.try_new_tab_from_url(url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+}
+
+void DownloadDialogs::delete_files(JsonArray const& ids)
+{
+    if (ids.is_empty())
+        return;
+    QStringList preview;
+    for (auto const& id : ids.values()) {
+        auto const* row = m_model.row(m_model.row_for_id(id));
+        if (!row || !DownloadCenterWindow::can_act(*row, "deleteFiles"sv)) {
+            m_feedback = tr("Only completed files can be deleted.");
+            return;
+        }
+        if (preview.size() < 6)
+            preview.append(json_string(*row, "destination"sv));
+    }
+    QMessageBox confirm(QMessageBox::Warning, tr("Delete downloaded files?"), tr("Delete %1 file(s) from disk? This cannot be undone.").arg(ids.size()), QMessageBox::Yes | QMessageBox::Cancel, m_parent);
+    confirm.setDefaultButton(QMessageBox::Cancel);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setInformativeText(preview.join(QLatin1Char('\n')));
+    if (confirm.exec() != QMessageBox::Yes || !m_parent)
+        return;
+    JsonObject request;
+    request.set("operation"sv, "action"_string);
+    request.set("viewId"sv, m_view_id);
+    request.set("action"sv, "deleteFiles"_string);
+    request.set("confirmed"sv, true);
+    request.set("ids"sv, ids);
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false))
+        m_feedback = result.is_object() ? json_string(result.as_object(), "error"sv) : tr("Could not delete the selected files.");
+}
+
+void DownloadDialogs::import_metadata(StringView format)
+{
     QString filter;
     if (format == "json"sv)
         filter = tr("Download list (*.json)");
@@ -1117,24 +1428,24 @@ void DownloadCenterWindow::import_metadata(StringView format)
         filter = tr("Aria2 input (*.txt *.aria2)");
     else
         filter = tr("Plain URL list (*.txt)");
-    auto file_name = QFileDialog::getOpenFileName(this, tr("Import downloads"), {}, filter);
-    if (file_name.isEmpty())
+    auto file_name = QFileDialog::getOpenFileName(m_parent, tr("Import downloads"), {}, filter);
+    if (!m_parent || file_name.isEmpty())
         return;
     QFile file(file_name);
     if (!file.open(QIODevice::ReadOnly)) {
-        m_feedback->setText(tr("The selected metadata file could not be opened."));
+        m_feedback = tr("The selected metadata file could not be opened.");
         return;
     }
     auto data = file.read(MAX_METADATA_BYTES + 1);
     if (data.size() > MAX_METADATA_BYTES) {
-        m_feedback->setText(tr("The metadata file exceeds the 8 MiB import limit."));
+        m_feedback = tr("The metadata file exceeds the 8 MiB import limit.");
         return;
     }
     QString error;
     if (format == "meta4"sv) {
         auto parsed = parse_metalink_records(data, error);
         if (!parsed.has_value()) {
-            m_feedback->setText(error);
+            m_feedback = error;
             return;
         }
         JsonObject normalize_request;
@@ -1142,12 +1453,12 @@ void DownloadCenterWindow::import_metadata(StringView format)
         normalize_request.set("records"sv, parsed.release_value());
         auto normalized = run_download_planner(normalize_request, error);
         if (!error.isEmpty()) {
-            m_feedback->setText(error);
+            m_feedback = error;
             return;
         }
         auto imported = normalized.as_object().get_array("items"sv);
         if (!imported.has_value() || imported->is_empty()) {
-            m_feedback->setText(tr("The Meta4 file contains no valid download items."));
+            m_feedback = tr("The Meta4 file contains no valid download items.");
             return;
         }
         queue_imported_metadata(*imported, copy_json_array(normalized.as_object(), "warnings"sv));
@@ -1159,29 +1470,29 @@ void DownloadCenterWindow::import_metadata(StringView format)
     import_request.set("data"sv, ak_string_from_qstring(QString::fromUtf8(data)));
     auto imported = run_download_planner(import_request, error);
     if (!error.isEmpty()) {
-        m_feedback->setText(error);
+        m_feedback = error;
         return;
     }
     auto items = imported.as_object().get_array("items"sv);
     if (!items.has_value() || items->is_empty()) {
-        m_feedback->setText(tr("The metadata file contains no valid download items."));
+        m_feedback = tr("The metadata file contains no valid download items.");
         return;
     }
     queue_imported_metadata(*items, copy_json_array(imported.as_object(), "warnings"sv));
 }
 
-void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, JsonArray const& warnings)
+void DownloadDialogs::queue_imported_metadata(JsonArray const& records, JsonArray const& warnings)
 {
-    if (!rebind_request_view())
-        return;
     if (records.is_empty() || records.size() > MAX_METADATA_RECORDS) {
-        m_feedback->setText(tr("The import must contain between 1 and 10,000 valid records."));
+        m_feedback = tr("The import must contain between 1 and 10,000 valid records.");
         return;
     }
     auto directory = json_string(m_preferences, "directory"sv);
     if (directory.isEmpty())
-        directory = QFileDialog::getExistingDirectory(this, tr("Choose download folder"));
+        directory = json_string(m_preferences, "saveDirectory"sv);
     if (directory.isEmpty())
+        directory = QFileDialog::getExistingDirectory(m_parent, tr("Choose download folder"));
+    if (!m_parent || directory.isEmpty())
         return;
     JsonArray planned_records;
     planned_records.ensure_capacity(records.size());
@@ -1230,12 +1541,12 @@ void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, Jso
     QString error;
     auto renamed = run_download_planner(rename_request, error);
     if (!error.isEmpty()) {
-        m_feedback->setText(error);
+        m_feedback = error;
         return;
     }
     auto items = renamed.as_object().get_array("files"sv);
     if (!items.has_value() || items->is_empty()) {
-        m_feedback->setText(tr("The filename mask did not produce safe paths for the imported records."));
+        m_feedback = tr("The filename mask did not produce safe paths for the imported records.");
         return;
     }
     QString preview = tr("Destination: %1\nConflict policy: %2\nStart paused: %3").arg(directory, qstring_from_ak_string(m_preferences.get_string("conflict"sv).value_or("uniquify"_string)), m_preferences.get_bool("startPaused"sv).value_or(false) ? tr("Yes") : tr("No"));
@@ -1252,15 +1563,15 @@ void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, Jso
     auto warning_summary = summarize_planner_warnings(warnings);
     if (!warning_summary.isEmpty())
         preview += QStringLiteral("\n\n") + warning_summary;
-    auto answer = QMessageBox::question(this, tr("Queue imported downloads?"), tr("Queue %1 item(s)?\n\n%2").arg(items->size()).arg(preview), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-    if (answer != QMessageBox::Yes)
+    auto answer = QMessageBox::question(m_parent, tr("Queue imported downloads?"), tr("Queue %1 item(s)?\n\n%2").arg(items->size()).arg(preview), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+    if (!m_parent || answer != QMessageBox::Yes)
         return;
 
     auto conflict = m_preferences.get_string("conflict"sv).value_or("uniquify"_string);
     bool confirm_overwrite = false;
     if (conflict == "overwrite"sv) {
-        auto overwrite = QMessageBox::warning(this, tr("Replace existing files?"), tr("Files with matching names in the destination may be replaced. Continue?"), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (overwrite != QMessageBox::Yes)
+        auto overwrite = QMessageBox::warning(m_parent, tr("Replace existing files?"), tr("Files with matching names in the destination may be replaced. Continue?"), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (!m_parent || overwrite != QMessageBox::Yes)
             return;
         confirm_overwrite = true;
     }
@@ -1278,32 +1589,31 @@ void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, Jso
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
         auto message = result.is_object() ? json_string(result.as_object(), "error"sv) : tr("The Hub rejected the imported queue request.");
         if (result.is_object() && result.as_object().get_integer<u32>("nextBatch"sv).has_value()) {
-            refresh_snapshot();
             message = tr("The batch counter changed in another window. Refresh the queue and import again.");
         }
-        m_feedback->setText(message);
+        m_feedback = message;
         return;
     }
-    m_feedback->setText(tr("Queued %1 imported download(s).").arg(items->size()));
-    refresh_snapshot();
+    m_feedback = tr("Queued %1 imported download(s).").arg(items->size());
 }
 
-void DownloadCenterWindow::export_metadata(StringView format)
+void DownloadDialogs::export_metadata(StringView format, JsonArray const& ids)
 {
-    if (!rebind_request_view())
-        return;
-    auto ids = selected_ids();
     if (ids.is_empty()) {
-        m_feedback->setText(tr("Select one or more downloads to export."));
+        m_feedback = tr("Select one or more downloads to export.");
         return;
     }
     JsonArray records;
     records.ensure_capacity(ids.size());
-    for (auto const& id : ids) {
-        auto row_index = m_model->row_for_id(id);
-        auto const* row = m_model->row(row_index);
+    for (auto const& id : ids.values()) {
+        auto row_index = m_model.row_for_id(id);
+        auto const* row = m_model.row(row_index);
         if (!row)
             continue;
+        if (row->get_string("kind"sv) == "torrent"sv) {
+            m_feedback = tr("Torrent sources cannot be exported. Select only web downloads.");
+            return;
+        }
         auto candidate = row->get_object("candidate"sv);
         JsonObject record = candidate.value_or(JsonObject {});
         auto url = record.get_string("url"sv).value_or(row->get_string("url"sv).value_or(String {}));
@@ -1319,7 +1629,7 @@ void DownloadCenterWindow::export_metadata(StringView format)
         records.must_append(record);
     }
     if (records.is_empty()) {
-        m_feedback->setText(tr("The selected rows contain no exportable URLs."));
+        m_feedback = tr("The selected rows contain no exportable URLs.");
         return;
     }
     QString error;
@@ -1328,12 +1638,12 @@ void DownloadCenterWindow::export_metadata(StringView format)
     normalize_request.set("records"sv, records);
     auto normalized = run_download_planner(normalize_request, error);
     if (!error.isEmpty()) {
-        m_feedback->setText(error);
+        m_feedback = error;
         return;
     }
     auto normalized_items = normalized.as_object().get_array("items"sv);
     if (!normalized_items.has_value() || normalized_items->is_empty()) {
-        m_feedback->setText(tr("The selection contains no valid metadata records."));
+        m_feedback = tr("The selection contains no valid metadata records.");
         return;
     }
     QByteArray output;
@@ -1350,7 +1660,7 @@ void DownloadCenterWindow::export_metadata(StringView format)
         }
         output = write_metalink(*normalized_items, error);
         if (!error.isEmpty()) {
-            m_feedback->setText(error);
+            m_feedback = error;
             return;
         }
     } else {
@@ -1360,19 +1670,21 @@ void DownloadCenterWindow::export_metadata(StringView format)
         export_request.set("items"sv, *normalized_items);
         auto exported = run_download_planner(export_request, error);
         if (!error.isEmpty()) {
-            m_feedback->setText(error);
+            m_feedback = error;
             return;
         }
         output = json_string(exported.as_object(), "data"sv).toUtf8();
         export_warnings = summarize_planner_warnings(copy_json_array(exported.as_object(), "warnings"sv));
     }
-    auto suffix = format == "json"sv ? QStringLiteral("json") : format == "meta4"sv ? QStringLiteral("meta4") : format == "aria2"sv ? QStringLiteral("txt") : QStringLiteral("txt");
-    auto path = QFileDialog::getSaveFileName(this, tr("Export selected downloads"), QStringLiteral("downloads.") + suffix, tr("Metadata files (*.%1)").arg(suffix));
-    if (path.isEmpty())
+    auto suffix = format == "json"sv ? QStringLiteral("json") : format == "meta4"sv ? QStringLiteral("meta4")
+        : format == "aria2"sv                                                       ? QStringLiteral("txt")
+                                                                                    : QStringLiteral("txt");
+    auto path = QFileDialog::getSaveFileName(m_parent, tr("Export selected downloads"), QStringLiteral("downloads.") + suffix, tr("Metadata files (*.%1)").arg(suffix));
+    if (!m_parent || path.isEmpty())
         return;
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(output) != output.size() || !file.commit()) {
-        m_feedback->setText(tr("The metadata file could not be written."));
+        m_feedback = tr("The metadata file could not be written.");
         return;
     }
     auto export_status = tr("Exported %1 selected download(s).").arg(normalized_items->size());
@@ -1380,104 +1692,98 @@ void DownloadCenterWindow::export_metadata(StringView format)
         export_status += tr(" Meta4 omits page title, start date, MIME, source-page data, and non-link kind.");
     if (!export_warnings.isEmpty())
         export_status += QStringLiteral("\n") + export_warnings;
-    m_feedback->setText(export_status);
+    m_feedback = export_status;
 }
 
-void DownloadCenterWindow::export_preferences_file()
+// Settings travel between machines. Keep paths, recent searches, proxy
+// credentials and network/automatic-start permissions local to the owner.
+static JsonObject portable_preferences(JsonObject const& source)
 {
-    if (!rebind_request_view())
-        return;
+    JsonObject filtered;
+    for (auto key : { "globalLimit"sv, "perHostLimit"sv, "hostLimits"sv, "startPaused"sv, "conflict"sv,
+             "retryCount"sv, "retryDelayMs"sv, "completionNotifications"sv, "soundNotifications"sv,
+             "showURL"sv, "showTooltips"sv, "removeMissingOnStart"sv, "mask"sv, "subfolder"sv,
+             "presets"sv, "enabledPresetIds"sv, "tableLayout"sv, "openManagerOnQueue"sv,
+             "toolbarPopoverHeight"sv, "scope"sv, "includeLinks"sv, "includeMedia"sv, "includeText"sv,
+             "queryMode"sv, "inverted"sv, "torrentStartPaused"sv, "torrentActive"sv, "torrentPeers"sv,
+             "torrentDownloadKiB"sv, "torrentUploadKiB"sv, "torrentRatio"sv, "torrentMinutes"sv }) {
+        if (auto value = source.get(key); value.has_value())
+            filtered.set(key, *value);
+    }
+    return filtered;
+}
+
+void DownloadDialogs::export_preferences_file()
+{
     JsonObject request;
     request.set("operation"sv, "getPreferences"_string);
     request.set("viewId"sv, m_view_id);
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
-        m_feedback->setText(tr("Download settings could not be read from this session."));
+        m_feedback = tr("Download settings could not be read from this session.");
         return;
     }
     auto preferences = result.as_object().get_object("preferences"sv);
     if (!preferences.has_value()) {
-        m_feedback->setText(tr("The download service returned no settings."));
+        m_feedback = tr("The download service returned no settings.");
         return;
     }
     JsonObject document;
     document.set("format"sv, "ladybird-download-center-settings-v1"_string);
     document.set("version"sv, 1u);
-    document.set("preferences"sv, *preferences);
+    document.set("preferences"sv, portable_preferences(*preferences));
     auto serialized = JsonValue { AK::move(document) }.serialized();
-    auto path = QFileDialog::getSaveFileName(this, tr("Export download settings"), QStringLiteral("download-settings.json"), tr("JSON settings (*.json)"));
-    if (path.isEmpty())
+    auto path = QFileDialog::getSaveFileName(m_parent, tr("Export download settings"), QStringLiteral("download-settings.json"), tr("JSON settings (*.json)"));
+    if (!m_parent || path.isEmpty())
         return;
     QSaveFile file(path);
     auto bytes = serialized.bytes();
     if (!file.open(QIODevice::WriteOnly) || file.write(reinterpret_cast<char const*>(bytes.data()), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size()) || !file.commit()) {
-        m_feedback->setText(tr("The settings file could not be written."));
+        m_feedback = tr("The settings file could not be written.");
         return;
     }
-    m_feedback->setText(tr("Exported picker and queue settings."));
+    m_feedback = tr("Exported picker and queue settings.");
 }
 
-void DownloadCenterWindow::import_preferences_file()
+void DownloadDialogs::import_preferences_file()
 {
-    if (!rebind_request_view())
-        return;
-    auto path = QFileDialog::getOpenFileName(this, tr("Import download settings"), {}, tr("JSON settings (*.json)"));
-    if (path.isEmpty())
+    auto path = QFileDialog::getOpenFileName(m_parent, tr("Import download settings"), {}, tr("JSON settings (*.json)"));
+    if (!m_parent || path.isEmpty())
         return;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly) || file.size() > 2 * 1024 * 1024) {
-        m_feedback->setText(tr("The settings file could not be read or exceeds the 2 MiB limit."));
+        m_feedback = tr("The settings file could not be read or exceeds the 2 MiB limit.");
         return;
     }
     auto input = file.readAll();
     auto parsed = JsonValue::from_string(StringView(input.constData(), static_cast<size_t>(input.size())));
     if (parsed.is_error() || !parsed.value().is_object()) {
-        m_feedback->setText(tr("The settings file is not valid JSON."));
+        m_feedback = tr("The settings file is not valid JSON.");
         return;
     }
     auto const& document = parsed.value().as_object();
     auto format = document.get_string("format"sv);
     if (!format.has_value() || *format != "ladybird-download-center-settings-v1"sv || document.get_integer<u32>("version"sv).value_or(0) != 1) {
-        m_feedback->setText(tr("This file is not a supported download settings export."));
+        m_feedback = tr("This file is not a supported download settings export.");
         return;
     }
     auto imported = document.get_object("preferences"sv);
     if (!imported.has_value()) {
-        m_feedback->setText(tr("The settings file contains no preferences."));
+        m_feedback = tr("The settings file contains no preferences.");
         return;
     }
-    static constexpr StringView allowed_keys[] {
-        "globalLimit"sv, "perHostLimit"sv, "hostLimits"sv, "startPaused"sv, "conflict"sv,
-        "directory"sv, "retryCount"sv, "retryDelayMs"sv, "completionNotifications"sv,
-        "soundNotifications"sv, "showURL"sv, "showTooltips"sv, "removeMissingOnStart"sv,
-        "mask"sv, "subfolder"sv, "presets"sv, "enabledPresetIds"sv,
-        "recentDirectories"sv, "recentMasks"sv, "tableLayout"sv, "openManagerOnQueue"sv,
-        "scope"sv, "includeLinks"sv,
-        "includeMedia"sv, "includeText"sv, "query"sv, "queryMode"sv, "inverted"sv,
-    };
-    JsonObject preferences;
-    imported->for_each_member([&](String const& key, JsonValue const& value) {
-        auto key_view = key.bytes_as_string_view();
-        for (auto allowed_key : allowed_keys) {
-            if (key_view == allowed_key) {
-                preferences.set(key, value);
-                break;
-            }
-        }
-    });
+    auto preferences = portable_preferences(*imported);
     if (preferences.size() == 0) {
-        m_feedback->setText(tr("The settings file contains no supported settings."));
+        m_feedback = tr("The settings file contains no supported settings.");
         return;
     }
     auto presets = preferences.get_array("presets"sv);
     auto enabled = preferences.get_array("enabledPresetIds"sv);
-    auto directory = json_string(preferences, "directory"sv);
-    auto prompt = tr("Apply %1 setting(s), including %2 saved file-type entries, %3 enabled types, and the default destination %4?")
+    auto prompt = tr("Apply %1 settings, including %2 saved file types and %3 enabled types? Local paths, recent items and network permissions will not change.")
                       .arg(preferences.size())
                       .arg(presets.has_value() ? presets->size() : 0)
-                      .arg(enabled.has_value() ? enabled->size() : 0)
-                      .arg(directory.isEmpty() ? tr("(unchanged)") : directory);
-    if (QMessageBox::question(this, tr("Apply download settings"), prompt, QMessageBox::Apply | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Apply)
+                      .arg(enabled.has_value() ? enabled->size() : 0);
+    if (QMessageBox::question(m_parent, tr("Apply download settings"), prompt, QMessageBox::Apply | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Apply || !m_parent)
         return;
     JsonObject request;
     request.set("operation"sv, "preferences"_string);
@@ -1485,11 +1791,211 @@ void DownloadCenterWindow::import_preferences_file()
     request.set("preferences"sv, AK::move(preferences));
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
-        m_feedback->setText(result.is_object() ? json_string(result.as_object(), "error"sv) : tr("The service rejected the settings import."));
+        m_feedback = result.is_object() ? json_string(result.as_object(), "error"sv) : tr("The service rejected the settings import.");
         return;
     }
-    refresh_snapshot();
-    m_feedback->setText(tr("Imported queue and picker settings. New picker dialogs will use them."));
+    m_feedback = tr("Imported queue and picker settings. New picker dialogs will use them.");
+}
+
+void DownloadDialogs::remove_terminal_queue_entries(QStringList const& states)
+{
+    auto ids = m_model.managed_terminal_ids(states);
+    if (ids.is_empty()) {
+        m_feedback = tr("There are no matching finished queue items to remove.");
+        return;
+    }
+    auto answer = QMessageBox::question(m_parent, tr("Remove finished queue items?"), tr("Remove %1 finished managed queue item(s) from the list? Downloaded files are kept.").arg(ids.size()), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+    if (!m_parent || answer != QMessageBox::Yes)
+        return;
+    JsonObject request;
+    request.set("operation"sv, "action"_string);
+    request.set("viewId"sv, m_view_id);
+    request.set("action"sv, "remove"_string);
+    request.set("ids"sv, AK::move(ids));
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
+        m_feedback = result.is_object() ? json_string(result.as_object(), "error"sv) : tr("The download service did not respond.");
+        return;
+    }
+    m_feedback = tr("Finished queue items were removed; downloaded files were kept.");
+}
+
+void DownloadDialogs::remove_ids(JsonArray ids, QString const& scope)
+{
+    if (ids.is_empty()) {
+        m_feedback = tr("No downloads match that removal scope.");
+        return;
+    }
+    bool has_running = false;
+    for (auto const& id : ids.values()) {
+        auto row_index = m_model.row_for_id(id);
+        auto const* row = m_model.row(row_index);
+        if (row && is_active_download(*row)) {
+            has_running = true;
+            break;
+        }
+    }
+    auto prompt = tr("Remove %1 download(s) matching %2? Files already on disk will be kept.").arg(ids.size()).arg(scope);
+    if (has_running)
+        prompt += tr("\n\nRunning transfers will be canceled first.");
+    if (QMessageBox::question(m_parent, tr("Confirm download removal"), prompt, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes || !m_parent)
+        return;
+    JsonObject request;
+    request.set("operation"sv, "action"_string);
+    request.set("viewId"sv, m_view_id);
+    request.set("action"sv, "remove"_string);
+    request.set("ids"sv, AK::move(ids));
+    if (has_running)
+        request.set("confirmed"sv, true);
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
+        m_feedback = result.is_object() ? json_string(result.as_object(), "error"sv) : tr("The download service did not respond.");
+        return;
+    }
+    m_feedback = tr("Matching downloads were removed; downloaded files were kept.");
+}
+
+void DownloadDialogs::remove_all_managed_queue_entries()
+{
+    JsonArray ids;
+    for (int row_index = 0; row_index < m_model.rowCount(); ++row_index) {
+        auto const* row = m_model.row(row_index);
+        if (!row)
+            continue;
+        auto id = row->get_string("id"sv);
+        if (id.has_value() && id->bytes_as_string_view().starts_with("queue:"sv))
+            ids.must_append(*id);
+    }
+    remove_ids(AK::move(ids), tr("all managed queue entries"));
+}
+
+void DownloadDialogs::remove_queue_batch()
+{
+    struct BatchChoice {
+        u32 id { 0 };
+        size_t rows { 0 };
+        size_t running { 0 };
+    };
+    Vector<BatchChoice> batches;
+    for (int row_index = 0; row_index < m_model.rowCount(); ++row_index) {
+        auto const* row = m_model.row(row_index);
+        if (!row)
+            continue;
+        auto id = row->get_string("id"sv);
+        auto batch = row->get_integer<u32>("queueBatch"sv);
+        if (!id.has_value() || !id->bytes_as_string_view().starts_with("queue:"sv) || !batch.has_value())
+            continue;
+        auto found = batches.find_if([&](auto const& item) { return item.id == *batch; });
+        if (found == batches.end())
+            batches.append({ *batch, 1, is_active_download(*row) ? 1u : 0u });
+        else {
+            ++found->rows;
+            if (is_active_download(*row))
+                ++found->running;
+        }
+    }
+    if (batches.is_empty()) {
+        m_feedback = tr("There are no managed queue batches to remove.");
+        return;
+    }
+    QStringList labels;
+    for (auto const& batch : batches)
+        labels.append(tr("Batch %1 (%2 entries)").arg(batch.id).arg(batch.rows));
+    bool accepted = false;
+    auto selected = QInputDialog::getItem(m_parent, tr("Remove queue batch"), tr("Choose an enqueue batch:"), labels, 0, false, &accepted);
+    if (!m_parent || !accepted)
+        return;
+    auto index = labels.indexOf(selected);
+    if (index < 0 || static_cast<size_t>(index) >= batches.size())
+        return;
+    auto const batch = batches[static_cast<size_t>(index)];
+    auto prompt = tr("Remove all %1 entries in queue batch %2? Existing files will be kept.").arg(batch.rows).arg(batch.id);
+    if (batch.running)
+        prompt += tr("\n\n%1 running transfer(s) will be canceled first.").arg(batch.running);
+    if (QMessageBox::question(m_parent, tr("Confirm batch removal"), prompt, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes || !m_parent)
+        return;
+    JsonObject request;
+    request.set("operation"sv, "action"_string);
+    request.set("viewId"sv, m_view_id);
+    request.set("action"sv, "removeBatch"_string);
+    request.set("batch"sv, batch.id);
+    if (batch.running)
+        request.set("confirmed"sv, true);
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
+        m_feedback = result.is_object() ? json_string(result.as_object(), "error"sv) : tr("The download service did not respond.");
+        return;
+    }
+    m_feedback = tr("Queue batch %1 was removed; files were kept.").arg(batch.id);
+}
+
+void DownloadDialogs::remove_by_host()
+{
+    QSet<QString> host_set;
+    for (int row_index = 0; row_index < m_model.rowCount(); ++row_index) {
+        auto const* row = m_model.row(row_index);
+        if (!row)
+            continue;
+        QUrl url(json_string(*row, "url"sv));
+        if (!url.isValid() || url.host().isEmpty())
+            continue;
+        host_set.insert(url.host().toLower());
+    }
+    if (host_set.isEmpty()) {
+        m_feedback = tr("No downloads with a URL host are available.");
+        return;
+    }
+    QStringList hosts = host_set.values();
+    hosts.sort(Qt::CaseInsensitive);
+    bool accepted = false;
+    auto host = QInputDialog::getItem(m_parent, tr("Remove downloads by host"), tr("Choose an exact source host:"), hosts, 0, false, &accepted);
+    if (!m_parent || !accepted || host.isEmpty())
+        return;
+    JsonArray ids;
+    for (int row_index = 0; row_index < m_model.rowCount(); ++row_index) {
+        auto const* row = m_model.row(row_index);
+        if (!row)
+            continue;
+        QUrl url(json_string(*row, "url"sv));
+        if (!url.isValid() || url.host().compare(host, Qt::CaseInsensitive) != 0)
+            continue;
+        if (auto id = row->get("id"sv); id.has_value())
+            ids.must_append(*id);
+    }
+    remove_ids(AK::move(ids), tr("host %1").arg(host));
+}
+
+void DownloadDialogs::remove_by_site()
+{
+    QMap<QString, JsonArray> ids_by_site;
+    for (int row_index = 0; row_index < m_model.rowCount(); ++row_index) {
+        auto const* row = m_model.row(row_index);
+        if (!row)
+            continue;
+        auto site = registrable_site_key(QUrl(json_string(*row, "url"sv)));
+        if (site.isEmpty())
+            continue;
+        if (auto id = row->get("id"sv); id.has_value())
+            ids_by_site[site].must_append(*id);
+    }
+    if (ids_by_site.isEmpty()) {
+        m_feedback = tr("No downloads with a registrable site are available.");
+        return;
+    }
+
+    QStringList labels;
+    QHash<QString, QString> site_for_label;
+    for (auto it = ids_by_site.cbegin(); it != ids_by_site.cend(); ++it) {
+        auto label = tr("%1 (%2 downloads)").arg(it.key()).arg(it.value().size());
+        labels.append(label);
+        site_for_label.insert(label, it.key());
+    }
+    bool accepted = false;
+    auto label = QInputDialog::getItem(m_parent, tr("Remove downloads by site"), tr("Choose a registrable domain (subdomains are included):"), labels, 0, false, &accepted);
+    if (!m_parent || !accepted || !site_for_label.contains(label))
+        return;
+    auto selected_site = site_for_label.value(label);
+    remove_ids(ids_by_site.take(selected_site), tr("site %1, including its subdomains").arg(selected_site));
 }
 
 void DownloadCenterWindow::open_picker()
@@ -1558,6 +2064,7 @@ void DownloadCenterWindow::refresh_snapshot()
     }
     auto const& object = result.as_object();
     auto previous_selection = selected_ids();
+    m_restoring_selection = true;
     Optional<JsonValue> top_row_id;
     auto top_index = m_table->indexAt(QPoint(1, 1));
     if (!top_index.isValid() && m_filter_model->rowCount() > 0)
@@ -1576,9 +2083,10 @@ void DownloadCenterWindow::refresh_snapshot()
     if (sort_section >= 0)
         m_filter_model->sort(sort_section, sort_order);
     if (auto preferences = object.get_object("preferences"sv); preferences.has_value()) {
+        bool layout_changed = !m_preferences.get("tableLayout"sv).value_or(JsonValue {}).equals(preferences->get("tableLayout"sv).value_or(JsonValue {}));
         m_preferences = *preferences;
         m_global_limit = preferences->get_integer<u32>("globalLimit"sv).value_or(4);
-        if (!m_table_layout_applied)
+        if (!m_table_layout_applied || (layout_changed && !m_table_layout_save_timer->isActive()))
             restore_table_layout();
         apply_display_preferences();
     }
@@ -1601,12 +2109,15 @@ void DownloadCenterWindow::refresh_snapshot()
                 m_table->scrollTo(proxy_index, QAbstractItemView::PositionAtTop);
         }
     }
-    m_feedback->clear();
+    m_restoring_selection = false;
+    update_selection();
     update_summary();
 }
 
 void DownloadCenterWindow::apply_display_preferences()
 {
+    if (auto* button = findChild<QPushButton*>(QStringLiteral("DownloadCenterAddTorrent")))
+        button->setEnabled(m_preferences.get_bool("torrentEnabled"sv).value_or(true));
     auto show_url = m_preferences.get_bool("showURL"sv).value_or(true);
     auto show_tooltips = m_preferences.get_bool("showTooltips"sv).value_or(true);
     m_model->set_display_preferences(show_url, show_tooltips);
@@ -1841,30 +2352,14 @@ void DownloadCenterWindow::perform_action(StringView action, bool selected_only,
         m_feedback->setText(tr("Select one or more downloads first."));
         return;
     }
-    bool confirmed_running_removal = false;
-    if (action == "remove"sv) {
-        for (auto const& id : ids) {
-            if (!id.is_string() || !id.as_string().bytes_as_string_view().starts_with("queue:"sv))
-                continue;
-            auto row_index = m_model->row_for_id(id);
-            auto const* row = m_model->row(row_index);
-            if (row && json_string(*row, "state"sv) == QStringLiteral("running")) {
-                confirmed_running_removal = true;
-                break;
-            }
-        }
-        if (confirmed_running_removal) {
-            auto answer = QMessageBox::question(this, tr("Remove active downloads?"), tr("Remove the selected active managed downloads from the queue? Their transfers will stop, but no files will be deleted."), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-            if (answer != QMessageBox::Yes)
-                return;
-        }
+    if (selected_only && !selection_supports(action))
+        return;
+    if (action.starts_with("move"sv))
+        m_table->sortByColumn(-1, Qt::AscendingOrder);
+    if (confirm_file_deletion || action == "remove"sv) {
+        run_dialog(action);
+        return;
     }
-    if (confirm_file_deletion) {
-        auto answer = QMessageBox::question(this, tr("Delete downloaded files?"), tr("Delete the selected files from disk? This cannot be undone."), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (answer != QMessageBox::Yes)
-            return;
-    }
-
     JsonArray id_array;
     for (auto& id : ids)
         id_array.must_append(AK::move(id));
@@ -1873,8 +2368,6 @@ void DownloadCenterWindow::perform_action(StringView action, bool selected_only,
     request.set("viewId"sv, m_view_id);
     request.set("action"sv, MUST(String::from_utf8(action)));
     request.set("ids"sv, AK::move(id_array));
-    if (confirm_file_deletion || confirmed_running_removal)
-        request.set("confirmed"sv, true);
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
         report_request_error(action, result);
@@ -1882,230 +2375,6 @@ void DownloadCenterWindow::perform_action(StringView action, bool selected_only,
     }
     m_feedback->setText(tr("Updated the selected downloads."));
     refresh_snapshot();
-}
-
-void DownloadCenterWindow::remove_terminal_queue_entries(QStringList const& states)
-{
-    if (!rebind_request_view())
-        return;
-    auto ids = m_model->managed_terminal_ids(states);
-    if (ids.is_empty()) {
-        m_feedback->setText(tr("There are no matching finished queue items to remove."));
-        return;
-    }
-    auto answer = QMessageBox::question(this, tr("Remove finished queue items?"), tr("Remove %1 finished managed queue item(s) from the list? Downloaded files are kept.").arg(ids.size()), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-    if (answer != QMessageBox::Yes)
-        return;
-    JsonObject request;
-    request.set("operation"sv, "action"_string);
-    request.set("viewId"sv, m_view_id);
-    request.set("action"sv, "remove"_string);
-    request.set("ids"sv, AK::move(ids));
-    auto result = RemoteDownloadCenter::the().request(request);
-    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
-        report_request_error("remove"sv, result);
-        return;
-    }
-    m_feedback->setText(tr("Finished queue items were removed; downloaded files were kept."));
-    refresh_snapshot();
-}
-
-void DownloadCenterWindow::remove_ids(JsonArray ids, QString const& scope)
-{
-    if (!rebind_request_view())
-        return;
-    if (ids.is_empty()) {
-        m_feedback->setText(tr("No downloads match that removal scope."));
-        return;
-    }
-    bool has_running = false;
-    for (auto const& id : ids.values()) {
-        auto row_index = m_model->row_for_id(id);
-        auto const* row = m_model->row(row_index);
-        if (row && json_string(*row, "state"sv) == QStringLiteral("running")) {
-            has_running = true;
-            break;
-        }
-    }
-    auto prompt = tr("Remove %1 download(s) matching %2? Files already on disk will be kept.").arg(ids.size()).arg(scope);
-    if (has_running)
-        prompt += tr("\n\nRunning transfers will be canceled first.");
-    if (QMessageBox::question(this, tr("Confirm download removal"), prompt, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
-        return;
-    JsonObject request;
-    request.set("operation"sv, "action"_string);
-    request.set("viewId"sv, m_view_id);
-    request.set("action"sv, "remove"_string);
-    request.set("ids"sv, AK::move(ids));
-    if (has_running)
-        request.set("confirmed"sv, true);
-    auto result = RemoteDownloadCenter::the().request(request);
-    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
-        report_request_error("remove"sv, result);
-        return;
-    }
-    m_feedback->setText(tr("Matching downloads were removed; downloaded files were kept."));
-    refresh_snapshot();
-}
-
-void DownloadCenterWindow::remove_visible_matches()
-{
-    JsonArray ids;
-    for (int row_index = 0; row_index < m_filter_model->rowCount(); ++row_index) {
-        auto source_index = m_filter_model->mapToSource(m_filter_model->index(row_index, 0));
-        auto const* row = m_model->row(source_index.row());
-        if (row) {
-            if (auto id = row->get("id"sv); id.has_value())
-                ids.must_append(*id);
-        }
-    }
-    remove_ids(AK::move(ids), tr("the current status and search filters"));
-}
-
-void DownloadCenterWindow::remove_all_managed_queue_entries()
-{
-    JsonArray ids;
-    for (int row_index = 0; row_index < m_model->rowCount(); ++row_index) {
-        auto const* row = m_model->row(row_index);
-        if (!row)
-            continue;
-        auto id = row->get_string("id"sv);
-        if (id.has_value() && id->bytes_as_string_view().starts_with("queue:"sv))
-            ids.must_append(*id);
-    }
-    remove_ids(AK::move(ids), tr("all managed queue entries"));
-}
-
-void DownloadCenterWindow::remove_queue_batch()
-{
-    struct BatchChoice {
-        u32 id { 0 };
-        size_t rows { 0 };
-        size_t running { 0 };
-    };
-    Vector<BatchChoice> batches;
-    for (int row_index = 0; row_index < m_model->rowCount(); ++row_index) {
-        auto const* row = m_model->row(row_index);
-        if (!row)
-            continue;
-        auto id = row->get_string("id"sv);
-        auto batch = row->get_integer<u32>("queueBatch"sv);
-        if (!id.has_value() || !id->bytes_as_string_view().starts_with("queue:"sv) || !batch.has_value())
-            continue;
-        auto found = batches.find_if([&](auto const& item) { return item.id == *batch; });
-        if (found == batches.end())
-            batches.append({ *batch, 1, json_string(*row, "state"sv) == QStringLiteral("running") ? 1u : 0u });
-        else {
-            ++found->rows;
-            if (json_string(*row, "state"sv) == QStringLiteral("running"))
-                ++found->running;
-        }
-    }
-    if (batches.is_empty()) {
-        m_feedback->setText(tr("There are no managed queue batches to remove."));
-        return;
-    }
-    QStringList labels;
-    for (auto const& batch : batches)
-        labels.append(tr("Batch %1 (%2 entries)").arg(batch.id).arg(batch.rows));
-    bool accepted = false;
-    auto selected = QInputDialog::getItem(this, tr("Remove queue batch"), tr("Choose an enqueue batch:"), labels, 0, false, &accepted);
-    if (!accepted)
-        return;
-    auto index = labels.indexOf(selected);
-    if (index < 0 || static_cast<size_t>(index) >= batches.size())
-        return;
-    auto const batch = batches[static_cast<size_t>(index)];
-    auto prompt = tr("Remove all %1 entries in queue batch %2? Existing files will be kept.").arg(batch.rows).arg(batch.id);
-    if (batch.running)
-        prompt += tr("\n\n%1 running transfer(s) will be canceled first.").arg(batch.running);
-    if (QMessageBox::question(this, tr("Confirm batch removal"), prompt, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
-        return;
-    if (!rebind_request_view())
-        return;
-    JsonObject request;
-    request.set("operation"sv, "action"_string);
-    request.set("viewId"sv, m_view_id);
-    request.set("action"sv, "removeBatch"_string);
-    request.set("batch"sv, batch.id);
-    if (batch.running)
-        request.set("confirmed"sv, true);
-    auto result = RemoteDownloadCenter::the().request(request);
-    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
-        report_request_error("removeBatch"sv, result);
-        return;
-    }
-    m_feedback->setText(tr("Queue batch %1 was removed; files were kept.").arg(batch.id));
-    refresh_snapshot();
-}
-
-void DownloadCenterWindow::remove_by_host()
-{
-    QSet<QString> host_set;
-    for (int row_index = 0; row_index < m_model->rowCount(); ++row_index) {
-        auto const* row = m_model->row(row_index);
-        if (!row)
-            continue;
-        QUrl url(json_string(*row, "url"sv));
-        if (!url.isValid() || url.host().isEmpty())
-            continue;
-        host_set.insert(url.host().toLower());
-    }
-    if (host_set.isEmpty()) {
-        m_feedback->setText(tr("No downloads with a URL host are available."));
-        return;
-    }
-    QStringList hosts = host_set.values();
-    hosts.sort(Qt::CaseInsensitive);
-    bool accepted = false;
-    auto host = QInputDialog::getItem(this, tr("Remove downloads by host"), tr("Choose an exact source host:"), hosts, 0, false, &accepted);
-    if (!accepted || host.isEmpty())
-        return;
-    JsonArray ids;
-    for (int row_index = 0; row_index < m_model->rowCount(); ++row_index) {
-        auto const* row = m_model->row(row_index);
-        if (!row)
-            continue;
-        QUrl url(json_string(*row, "url"sv));
-        if (!url.isValid() || url.host().compare(host, Qt::CaseInsensitive) != 0)
-            continue;
-        if (auto id = row->get("id"sv); id.has_value())
-            ids.must_append(*id);
-    }
-    remove_ids(AK::move(ids), tr("host %1").arg(host));
-}
-
-void DownloadCenterWindow::remove_by_site()
-{
-    QMap<QString, JsonArray> ids_by_site;
-    for (int row_index = 0; row_index < m_model->rowCount(); ++row_index) {
-        auto const* row = m_model->row(row_index);
-        if (!row)
-            continue;
-        auto site = registrable_site_key(QUrl(json_string(*row, "url"sv)));
-        if (site.isEmpty())
-            continue;
-        if (auto id = row->get("id"sv); id.has_value())
-            ids_by_site[site].must_append(*id);
-    }
-    if (ids_by_site.isEmpty()) {
-        m_feedback->setText(tr("No downloads with a registrable site are available."));
-        return;
-    }
-
-    QStringList labels;
-    QHash<QString, QString> site_for_label;
-    for (auto it = ids_by_site.cbegin(); it != ids_by_site.cend(); ++it) {
-        auto label = tr("%1 (%2 downloads)").arg(it.key()).arg(it.value().size());
-        labels.append(label);
-        site_for_label.insert(label, it.key());
-    }
-    bool accepted = false;
-    auto label = QInputDialog::getItem(this, tr("Remove downloads by site"), tr("Choose a registrable domain (subdomains are included):"), labels, 0, false, &accepted);
-    if (!accepted || !site_for_label.contains(label))
-        return;
-    auto selected_site = site_for_label.value(label);
-    remove_ids(ids_by_site.take(selected_site), tr("site %1, including its subdomains").arg(selected_site));
 }
 
 void DownloadCenterWindow::edit_queue_preferences()
@@ -2125,7 +2394,8 @@ void DownloadCenterWindow::edit_queue_preferences()
         QPushButton { background: %6; color: %2; border: 1px solid %4; border-radius: %5px; padding: 6px 10px; }
         QPushButton:hover { background: %7; }
         QPushButton:pressed { background: %8; }
-    )").arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(dialog_radius), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.information.name(QColor::HexArgb)));
+    )")
+            .arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(dialog_radius), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.information.name(QColor::HexArgb)));
     dialog.resize(640, 620);
     dialog.setMinimumSize(520, 360);
     auto* dialog_layout = new QVBoxLayout(&dialog);
@@ -2352,7 +2622,48 @@ void DownloadCenterWindow::update_summary()
     if (m_model->managed_active_count() + m_model->ordinary_active_count() > 0 && m_model->all_active_sizes_known() && speed)
         eta = format_duration(static_cast<u64>(std::ceil(static_cast<double>(m_model->active_remaining()) / speed)));
     m_summary->setText(tr("%1 downloads · %2 queued · %3 managed active / %4 slots · %5 other active · %6 transferred · %7 · ETA %8")
-                           .arg(total).arg(m_model->queued_count()).arg(m_model->managed_active_count()).arg(m_global_limit).arg(m_model->ordinary_active_count()).arg(format_size(m_model->total_downloaded()), speed_text, eta));
+            .arg(total)
+            .arg(m_model->queued_count())
+            .arg(m_model->managed_active_count())
+            .arg(m_global_limit)
+            .arg(m_model->ordinary_active_count())
+            .arg(format_size(m_model->total_downloaded()), speed_text, eta));
+}
+
+bool DownloadCenterWindow::selection_supports(StringView action) const
+{
+    auto rows = m_table->selectionModel()->selectedRows();
+    if (rows.isEmpty())
+        return false;
+    for (auto const& index : rows) {
+        auto const* row = m_model->row(m_filter_model->mapToSource(index).row());
+        if (!row || !can_act(*row, action))
+            return false;
+    }
+    return true;
+}
+
+void DownloadCenterWindow::update_selection()
+{
+    auto rows = m_table->selectionModel()->selectedRows();
+    bool seeding = !rows.isEmpty() && std::all_of(rows.begin(), rows.end(), [](auto const& index) {
+        return index.data(DownloadCenterTableModel::StateRole).toString() == QStringLiteral("seeding");
+    });
+    for (auto* button : findChildren<QPushButton*>()) {
+        auto action = button->property("downloadAction").toString();
+        if (action == QStringLiteral("cancel"))
+            button->setText(seeding ? tr("Stop seeding") : tr("Cancel"));
+        if (!action.isEmpty() && action != QStringLiteral("clearCompleted"))
+            button->setEnabled(selection_supports(ak_string_from_qstring(action)));
+    }
+    auto const* row = rows.size() == 1 ? m_model->row(m_filter_model->mapToSource(rows.first()).row()) : nullptr;
+    auto details = row ? torrent_details(*row) : QString {};
+    if (details != m_details->toPlainText()) {
+        auto scroll = m_details->verticalScrollBar()->value();
+        m_details->setPlainText(details);
+        m_details->verticalScrollBar()->setValue(scroll);
+    }
+    m_details->setVisible(!details.isEmpty());
 }
 
 void DownloadCenterWindow::show_context_menu(QPoint const& position)
@@ -2366,13 +2677,14 @@ void DownloadCenterWindow::show_context_menu(QPoint const& position)
     QMenu menu(this);
     auto add_action = [&](QString const& title, StringView command) {
         auto* action = menu.addAction(title);
+        action->setEnabled(selection_supports(command));
         QObject::connect(action, &QAction::triggered, this, [this, command = MUST(String::from_utf8(command))] { perform_action(command); });
     };
     add_action(tr("Start now"), "forceStart"sv);
     add_action(tr("Pause"), "pause"sv);
     add_action(tr("Resume"), "resume"sv);
     add_action(tr("Retry"), "retry"sv);
-    add_action(tr("Cancel"), "cancel"sv);
+    add_action(index.data(DownloadCenterTableModel::StateRole).toString() == QStringLiteral("seeding") ? tr("Stop seeding") : tr("Cancel"), "cancel"sv);
     menu.addSeparator();
     add_action(tr("Move to top"), "moveTop"sv);
     add_action(tr("Move up"), "moveUp"sv);
@@ -2381,11 +2693,18 @@ void DownloadCenterWindow::show_context_menu(QPoint const& position)
     menu.addSeparator();
     add_action(tr("Remove from list"), "remove"sv);
     auto* delete_files = menu.addAction(tr("Delete files…"));
+    delete_files->setEnabled(selection_supports("deleteFiles"sv));
     QObject::connect(delete_files, &QAction::triggered, this, [this] { perform_action("deleteFiles"sv, true, true); });
     menu.addSeparator();
+    bool single = m_table->selectionModel()->selectedRows().size() == 1;
+    auto* open = menu.addAction(tr("Open"));
+    open->setEnabled(single && selection_supports("openDownload"sv));
+    QObject::connect(open, &QAction::triggered, this, [this] { open_selected_file(false); });
     auto* copy_url = menu.addAction(tr("Copy source URL"));
+    copy_url->setEnabled(single && m_preferences.get_bool("showURL"sv).value_or(true) && selection_supports("copyURL"sv));
     QObject::connect(copy_url, &QAction::triggered, this, &DownloadCenterWindow::copy_selected_url);
     auto* reveal = menu.addAction(tr("Show in folder"));
+    reveal->setEnabled(single && selection_supports("showDownloadInFolder"sv));
     QObject::connect(reveal, &QAction::triggered, this, [this] { open_selected_file(true); });
     menu.exec(m_table->viewport()->mapToGlobal(position));
 }
@@ -2400,15 +2719,20 @@ void DownloadCenterWindow::open_selected_file(bool show_folder)
     auto const* row = m_model->row(source_index.row());
     if (!row)
         return;
-    auto state = json_string(*row, "state"sv);
-    if (state != QStringLiteral("complete"))
+    if (!can_act(*row, "openDownload"sv))
         return;
     auto path = json_string(*row, "destination"sv);
     if (path.isEmpty() || !QFileInfo::exists(path)) {
         m_feedback->setText(tr("The downloaded file is no longer available."));
         return;
     }
-    auto target = show_folder ? QFileInfo(path).absolutePath() : path;
+    QFileInfo file(path);
+    if (!show_folder && file.isFile() && file.suffix().compare(QStringLiteral("torrent"), Qt::CaseInsensitive) == 0 && m_preferences.get_bool("torrentEnabled"sv).value_or(true)) {
+        if (rebind_request_view())
+            open_torrent_picker(*qobject_cast<BrowserWindow*>(parentWidget()), m_view_id, m_is_private, file.absoluteFilePath());
+        return;
+    }
+    auto target = show_folder && !file.isDir() ? file.absolutePath() : path;
     QDesktopServices::openUrl(QUrl::fromLocalFile(target));
 }
 
@@ -2460,7 +2784,7 @@ void DownloadCenterWindow::refresh_appearance()
         QMessageBox QLabel { color: %2; }
         QLabel#DownloadCenterTitle { color: %2; }
         QLabel#DownloadCenterSummary, QLabel#DownloadCenterFeedback { color: %3; }
-        QLineEdit#DownloadCenterSearch, QComboBox#DownloadCenterStateFilter {
+        QPlainTextEdit, QLineEdit#DownloadCenterSearch, QComboBox#DownloadCenterStateFilter {
             background: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 7px 10px;
         }
         QTableView#DownloadCenterTable { background: %4; alternate-background-color: %1; color: %2; border: 1px solid %5; border-radius: %6px; gridline-color: %7; }
@@ -2468,7 +2792,8 @@ void DownloadCenterWindow::refresh_appearance()
         QHeaderView#DownloadTableHeader::section { background: %1; border: 0; border-bottom: 1px solid %7; padding: 8px; }
         QHeaderView#DownloadTableHeader::section:hover { background: %9; }
         QPushButton, QToolButton { background: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 7px 12px; }
-        QPushButton:hover, QToolButton:hover { background: %9; }
+        QPushButton:disabled, QToolButton:disabled { color: %3; }
+QPushButton:hover, QToolButton:hover { background: %9; }
         QPushButton:pressed, QToolButton:pressed, QToolButton:checked { background: %8; }
         QPushButton:focus, QToolButton:focus, QLineEdit:focus, QComboBox:focus, QTableView:focus { border: 2px solid %10; }
         QCheckBox { color: %2; spacing: 7px; }
@@ -2485,8 +2810,8 @@ void DownloadCenterWindow::refresh_appearance()
         QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: 0; }
         QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
     )")
-                       .arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.muted.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.separator_soft.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.control.name(QColor::HexArgb))
-                       .arg(panel.link.name(QColor::HexArgb), panel.page.name(QColor::HexArgb));
+                   .arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.muted.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.separator_soft.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.control.name(QColor::HexArgb))
+                   .arg(panel.link.name(QColor::HexArgb), panel.page.name(QColor::HexArgb));
     setStyleSheet(css);
 }
 

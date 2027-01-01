@@ -94,13 +94,13 @@ internal fun HorizontalTabs(model: BrowserModel, wide: Boolean) {
         val focused = if (groupFocused) "group-$stack" else "page-${model.activeTabId}"
         StripRow(model,drag,rows.primary,focused,wide)
         if (rows.secondary.isNotEmpty()) {
-            key(stack) { StripRow(model,drag,rows.secondary,"page-${model.activeTabId}",false) }
+            key(stack) { StripRow(model,drag,rows.secondary,"page-${model.activeTabId}",false,stack) }
         }
     }
 }
 
 @Composable
-private fun StripRow(model: BrowserModel, drag: StackDrag, entries: List<StripEntry>, focused: String, showActions: Boolean) {
+private fun StripRow(model: BrowserModel, drag: StackDrag, entries: List<StripEntry>, focused: String, showActions: Boolean, stackId: Int = 0) {
     val chrome = Design.chrome()
     val prefs = model.settings
     val controls = model.tabControls
@@ -144,8 +144,10 @@ private fun StripRow(model: BrowserModel, drag: StackDrag, entries: List<StripEn
                 }
             }
         }
+        IconButton(onClick={model.newTab(stackId=stackId)}) {
+            Icon(Icons.Default.Add,stringResource(if (stackId == 0) R.string.cd_new_tab else R.string.stack_new_tab),tint=chrome.icon)
+        }
         if (showActions) {
-            IconButton(onClick={model.newTab()}) { Icon(Icons.Default.Add,stringResource(R.string.cd_new_tab),tint=chrome.icon) }
             IconButton(onClick={controls.capture();model.showTabsSheet=true}) {
                 Icon(Icons.Default.Tab,stringResource(R.string.cd_tabs),tint=chrome.icon)
             }

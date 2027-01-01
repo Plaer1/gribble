@@ -21,6 +21,7 @@
 #include <UI/Qt/InputMethodModules.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/TorrentPicker.h>
 #if defined(LADYBIRD_QT_HAVE_POSITIONING)
 #    include <UI/Qt/GeolocationProviderQt.h>
 #endif
@@ -30,6 +31,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QStyleHints>
+#include <QTimer>
 #include <QtGlobal>
 
 #if defined(AK_OS_MACOS)
@@ -112,6 +114,30 @@ static ErrorOr<int> run_hub_in_place_of_this_process(ByteString const& hub_path,
 }
 #endif
 
+// Only native launch requests may select a local file. Defer the dialog until
+// window creation/session restoration is finished and a view owns the preview.
+static Vector<URL::URL> route_launch_downloads(ReadonlySpan<URL::URL> incoming, WebView::IsPrivate profile)
+{
+    Vector<URL::URL> pages;
+    for (auto const& url : incoming) {
+        auto source = Ladybird::torrent_source_from_user_url(url);
+        if (source.isEmpty()) {
+            pages.append(url);
+            continue;
+        }
+        QTimer::singleShot(0, [source, profile] {
+            auto& app = Ladybird::Application::the();
+            auto* window = profile == WebView::IsPrivate::Yes ? app.active_window_if_any() : app.non_private_window_if_any();
+            if (!window || window->is_private() != profile || !window->current_tab() || !window->current_tab()->is_loaded())
+                window = &app.open_new_window(profile);
+            window->bring_to_front();
+            if (window->current_tab() && window->current_tab()->is_loaded())
+                Ladybird::open_torrent_picker(*window, window->view().view_id(), profile, source);
+        });
+    }
+    return pages;
+}
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
 #if defined(AK_OS_WINDOWS)
@@ -191,6 +217,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Ladybird::SystemAppearance::the().apply_color_theme(Ladybird::Application::settings().appearance().color_theme);
 
         app->on_open_file = [&](auto const& file_url) {
+            if (route_launch_downloads({ &file_url, 1 }, WebView::IsPrivate::No).is_empty())
+                return;
             if (auto* window = app->non_private_window_if_any()) {
                 auto* tab = window->try_new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
                 if (!tab) {
@@ -211,7 +239,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         };
 
         // NB: A request for a regular tab can arrive while a private window is active.
-        app->on_new_tab = [&](auto const& urls) {
+        app->on_new_tab = [&](auto const& incoming) {
+            auto urls = route_launch_downloads(incoming, WebView::IsPrivate::No);
+            if (urls.is_empty() && !incoming.is_empty())
+                return;
             auto* non_private_window = app->non_private_window_if_any();
             if (!non_private_window) {
                 if (urls.is_empty())
@@ -239,7 +270,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             window.bring_to_front();
         };
 
-        app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private) {
+        app->on_new_window = [&](auto const& incoming, WebView::IsPrivate is_private) {
+            auto urls = route_launch_downloads(incoming, is_private);
+            if (urls.is_empty() && !incoming.is_empty())
+                return;
             if (urls.is_empty())
                 app->open_new_window(is_private);
             else
@@ -259,7 +293,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             && !browser_options.headless_mode.has_value()
             && !is_automation;
         Vector<URL::URL> launch_urls;
-        if (has_explicit_urls || should_show_first_run_welcome) {
+        if (has_explicit_urls && !is_automation && browser_options.new_window != WebView::NewWindow::Private) {
+            launch_urls = route_launch_downloads(browser_options.urls, WebView::IsPrivate::No);
+        } else if (has_explicit_urls || should_show_first_run_welcome) {
             for (auto const& url : browser_options.urls)
                 launch_urls.append(url);
         } else if (!is_automation) {

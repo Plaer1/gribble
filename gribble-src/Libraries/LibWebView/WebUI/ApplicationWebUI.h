@@ -15,7 +15,8 @@ namespace WebView {
 
 // A page that the application answers, rather than anything in this process. What goes between the page and the
 // application passes through here without being looked at.
-class WEBVIEW_API ApplicationWebUI final : public WebUI {
+class WEBVIEW_API ApplicationWebUI : public WebUI {
+    friend class SettingsUI;
     WEB_UI(ApplicationWebUI);
 
 public:

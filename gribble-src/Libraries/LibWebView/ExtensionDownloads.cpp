@@ -297,13 +297,15 @@ void handle_request(WebContentPage& page, Extension const& extension, ExtensionA
         return;
     }
 
+    // Only saveAs requests have a pending save slot in the extension.
+    auto prompt = answer.save_as || Application::the().should_prompt_for_download(is_private);
     // Only an explicit filename may contain directories. Rust checked each component. With saveAs
     // the user picks the directory, so suggest just the final component of the name.
     if (file_name.contains('/')) {
         LexicalPath relative { file_name };
         file_name = relative.basename();
-        if (!answer.save_as) {
-            auto directory = Application::the().default_download_directory();
+        if (!prompt) {
+            auto directory = Application::the().download_directory(is_private);
             if (directory.is_error()) {
                 respond_error("The downloads directory is not available"_string);
                 return;
@@ -316,7 +318,7 @@ void handle_request(WebContentPage& page, Extension const& extension, ExtensionA
 
     // NB: With saveAs, the user picks where the file goes, as for a page's "Save As". The page, its process or the
     //     extension may be gone once the user chose.
-    if (answer.save_as) {
+    if (prompt) {
         struct SaveAs : RefCounted<SaveAs> {
             explicit SaveAs(ExtensionAPIReply reply)
                 : reply(move(reply))
@@ -325,20 +327,20 @@ void handle_request(WebContentPage& page, Extension const& extension, ExtensionA
             ExtensionAPIReply reply;
         };
         auto save = adopt_ref(*new SaveAs(move(reply)));
-        auto promise = Application::the().path_for_downloaded_file(file_name);
-        promise->when_resolved([save, page = NonnullRefPtr { page }, extension = NonnullRefPtr { extension }, url = *url, response_policy, weak_session = session->make_weak_ptr()](LexicalPath const& path) {
+        auto promise = Application::the().path_for_downloaded_file(file_name, session.ptr());
+        promise->when_resolved([save, save_as = answer.save_as, page = NonnullRefPtr { page }, extension = NonnullRefPtr { extension }, url = *url, response_policy, weak_session = session->make_weak_ptr()](LexicalPath const& path) {
             if (!extension->is_loaded()) {
                 save->reply("The extension is not loaded"_string, {});
                 return;
             }
-            if (!extension->download_save_as_ended()) {
+            if (save_as && !extension->download_save_as_ended()) {
                 save->reply("Too many downloads are in progress"_string, {});
                 return;
             }
             if (!page->is_open())
                 return;
             auto session = weak_session.strong_ref();
-            if (!session) {
+            if (!session || !session->may_start_download()) {
                 save->reply("The browsing session has ended"_string, {});
                 return;
             }
@@ -346,15 +348,15 @@ void handle_request(WebContentPage& page, Extension const& extension, ExtensionA
             auto may_replace_destination = FileSystem::exists(path.string()) ? FileDownloader::MayReplaceDestination::Yes : FileDownloader::MayReplaceDestination::No;
             start(*page, *extension, save->reply, url, path, may_replace_destination, response_policy, *session);
         });
-        promise->when_rejected([save, extension = NonnullRefPtr { extension }](Error const&) {
-            if (extension->is_loaded())
+        promise->when_rejected([save, save_as = answer.save_as, extension = NonnullRefPtr { extension }](Error const&) {
+            if (save_as && extension->is_loaded())
                 (void)extension->download_save_as_ended();
             save->reply("Download canceled by the user"_string, {});
         });
         return;
     }
 
-    auto path = Application::the().default_path_for_downloaded_file(file_name);
+    auto path = Application::the().default_path_for_downloaded_file(file_name, is_private);
     if (path.is_error()) {
         respond_error("The downloads directory is not available"_string);
         return;

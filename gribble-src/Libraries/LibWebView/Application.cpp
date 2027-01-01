@@ -171,6 +171,7 @@
 
 #if defined(AK_OS_WINDOWS)
 #    include <AK/Windows.h>
+#    include <LibFileSystem/DirectoryAccessWindows.h>
 #endif
 
 namespace WebView {
@@ -6222,31 +6223,61 @@ ErrorOr<ByteString> Application::default_download_directory() const
     return ensure_downloads_directory();
 }
 
-ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
+ErrorOr<ByteString> Application::download_directory(IsPrivate privacy) const
 {
-    auto downloads_directory = TRY(default_download_directory());
+    auto directory = configured_download_directory(privacy);
+    if (directory.is_empty())
+        return default_download_directory();
+
+    // Never recreate a missing user-selected mount or redirect elsewhere.
+#ifdef AK_OS_WINDOWS
+    TRY(FileSystem::check_directory_write_access(directory));
+#else
+    if (!LexicalPath { directory }.is_absolute() || !FileSystem::is_directory(directory))
+        return Error::from_errno(ENOTDIR);
+    TRY(Core::System::access(directory, W_OK | X_OK));
+#endif
+    return directory;
+}
+
+bool Application::should_prompt_for_download(IsPrivate privacy) const
+{
+    if (browser_options().headless_mode.has_value())
+        return false;
+    return ask_where_to_save(privacy) || (!configured_download_directory(privacy).is_empty() && download_directory(privacy).is_error());
+}
+
+ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file, IsPrivate privacy) const
+{
+    auto downloads_directory = TRY(download_directory(privacy));
     return m_file_downloader.free_destination(downloads_directory, Web::sanitize_suggested_download_filename(file));
 }
 
-NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(ByteString const& file) const
+NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(ByteString const& file, BrowsingSession* session) const
 {
+    auto privacy = session ? session->is_private() : IsPrivate::No;
     if (browser_options().headless_mode.has_value()) {
-        auto download_path = default_path_for_downloaded_file(file);
+        auto download_path = default_path_for_downloaded_file(file, privacy);
         if (download_path.is_error())
             return Core::Promise<LexicalPath>::rejected(download_path.release_error());
         return Core::Promise<LexicalPath>::resolved(download_path.release_value());
     }
 
-    // NB: Suggest an absolute path whose name is free in the downloads directory, so that accepting the suggestion does
-    //     not replace an existing file, and so that the dialog opens in the directory that was checked. A missing
-    //     directory is not created for a suggestion, as the user may cancel or choose another one.
+    // Don't create a folder for a suggestion. A missing configured folder
+    // leaves only the filename in the picker and requires an explicit choice.
     auto suggested_filename = Web::sanitize_suggested_download_filename(file);
     auto suggested_file = suggested_filename.to_byte_string();
-    if (auto downloads_directory = existing_downloads_directory(); !downloads_directory.is_error())
-        suggested_file = m_file_downloader.free_destination(downloads_directory.value(), suggested_filename).string();
+    auto directory = session && !configured_download_directory(privacy).is_empty() ? download_directory(privacy) : existing_downloads_directory();
+    if (!directory.is_error())
+        suggested_file = m_file_downloader.free_destination(directory.value(), suggested_filename).string();
 
-    return ask_user_for_download_path(suggested_file)->map<LexicalPath>([](auto& download_path) {
-        return LexicalPath { download_path };
+    return ask_user_for_download_path(suggested_file)->map<LexicalPath>([this, weak_session = session ? session->make_weak_ptr() : WeakPtr<BrowsingSession> {}](auto& download_path) {
+        LexicalPath path { download_path };
+        if (auto session = weak_session.strong_ref(); session && session->may_start_download()) {
+            if (auto folder = String::from_utf8(path.dirname()); !folder.is_error())
+                remember_download_directory(session->is_private(), folder.release_value());
+        }
+        return path;
     });
 }
 

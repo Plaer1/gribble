@@ -1545,3 +1545,57 @@ body {
 #editor-body.formatted .tok-punct[data-break]::after { content: attr(data-break); white-space: pre; }
 #source-original { max-width: 100%; }
 #source-format[aria-pressed="true"] { background: var(--tool-bg-selected); }
+
+/* The spatial inspector shares the tree pane so picking works in both directions. */
+#toggle-layers[aria-pressed="true"] {
+    background: var(--tool-bg-selected);
+    border-color: var(--tool-accent);
+}
+#dom-layers:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 56%;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--tool-bg);
+    border-bottom: 1px solid var(--tool-border);
+    font: 12px var(--ui);
+}
+.layers-controls, .layers-controls label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.layers-controls {
+    flex-wrap: wrap;
+    background: var(--tool-bg-alt);
+    padding: 4px 8px;
+}
+#layers-depth { width: clamp(50px, 12vw, 120px); padding: 0; }
+#layers-readout {
+    flex: 1 1 100px;
+    font-family: var(--mono);
+    color: var(--tool-tag);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+}
+#layers-canvas {
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+    cursor: grab;
+    touch-action: none;
+    color: var(--tool-accent);
+    background-image: radial-gradient(var(--tool-border) 0.8px, transparent 1px);
+    background-size: 16px 16px;
+}
+#layers-canvas:active { cursor: grabbing; }
+.layers-help {
+    padding: 4px 8px;
+    color: var(--tool-text-dim);
+    font-size: 11px;
+}
+@media (max-height: 440px), (max-width: 640px) {
+    .layers-help { display: none; }
+}

@@ -526,6 +526,7 @@ public:
 signals:
     void current_tab_changed(int index);
     void tab_close_requested(int index);
+    void root_new_tab_requested();
     void tile_layout_changed();
     void tab_replaced(Tab& old_tab, Tab& new_tab);
     // A tab was added to the tab strip or taken out of it.

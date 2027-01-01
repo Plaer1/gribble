@@ -22,11 +22,16 @@
             th, td { padding: .35rem .5rem; border-bottom: 1px solid var(--separator-color); text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
             thead { background: var(--control); }
             th:first-child { width: 2.5rem; }
-            th:nth-child(2) { width: 22%; } th:nth-child(3) { width: 12%; }
-            th:nth-child(4) { width: 15%; } th:nth-child(5), th:nth-child(6) { width: 8%; }
+            th[data-column="file"] { width: 22%; } th[data-column="status"] { width: 12%; }
+            th[data-column="transferred"] { width: 15%; } th[data-column="speed"], th[data-column="eta"] { width: 8%; }
             .download-entry:has(input:checked) { background: color-mix(in srgb, var(--accent) 14%, transparent); }
             .download-title { font-weight: 600; }
-            .hide-url th:last-child, .hide-url .download-url { display: none; }
+            [hidden] { display: none !important; }
+            #torrent-details { max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: .65rem; background: var(--control); }
+            summary, th button { cursor: pointer; }
+            th button { padding: 0; background: transparent; color: inherit; border: 0; }
+            th[aria-sort="ascending"] button::after { content: " ↑"; }
+            th[aria-sort="descending"] button::after { content: " ↓"; }
             .download-status.completed { color: var(--success); } .download-status.failed { color: var(--error); }
             .download-status.paused { color: var(--warning); }
             .download-progress progress { width: 100%; height: .48rem; accent-color: var(--accent); }
@@ -37,7 +42,7 @@
             .downloads-empty { padding: 1rem; text-align: center; }
             .download-actions { margin-block: .65rem; gap: .45rem .55rem; }
             .download-actions button.secondary-button { min-height: 2rem; padding: .25rem .7rem; white-space: nowrap; }
-.download-actions button:disabled { color: var(--muted); background: var(--control); cursor: default; }
+            .download-actions button:disabled { color: var(--muted); background: var(--control); cursor: default; }
             #select-all-label { display: none; }
             @media (max-width: 620px) {
                 [data-layout-page="downloads"] body { padding: .6rem; }
@@ -79,13 +84,17 @@
             <div class="toolbar">
                 <button id="new-download" class="primary-button">New downloads…</button>
                 <button id="quick-download" class="secondary-button">Quick download</button>
-                <button id="open-manager" class="secondary-button">Full download manager…</button>
+                <button id="open-manager" class="secondary-button">Open in window</button>
+                <button id="add-torrent" class="secondary-button" disabled>Add torrent…</button>
+                <button id="download-settings" class="secondary-button">Download settings…</button>
             </div>
         </header>
         <main>
             <div class="filters">
                 <select id="state-filter" aria-label="Download status">
                     <option value="all">All downloads</option><option value="in-progress">Active</option>
+                    <option value="torrent">Torrents</option><option value="resolving">Resolving</option>
+                    <option value="checking">Checking</option><option value="seeding">Seeding</option>
                     <option value="queued">Queued</option><option value="paused">Paused</option>
                     <option value="completed">Completed</option><option value="failed">Failed</option><option value="canceled">Canceled</option>
                 </select>
@@ -100,6 +109,39 @@
                 <button class="secondary-button" data-action="remove">Remove from list</button>
                 <button id="prune-inactive-downloads" class="secondary-button" disabled>Clear finished</button>
             </div>
+            <details>
+                <summary>Manage queue</summary>
+                <div class="download-actions" role="group" aria-label="Queue order">
+                    <button class="secondary-button" data-action="moveTop">Move to top</button>
+                    <button class="secondary-button" data-action="moveUp">Move up</button>
+                    <button class="secondary-button" data-action="moveDown">Move down</button>
+                    <button class="secondary-button" data-action="moveBottom">Move to bottom</button>
+                    <button class="secondary-button" data-action="copyURL">Copy URL</button>
+                    <button class="secondary-button" data-action="deleteFiles">Delete files…</button>
+                </div>
+                <div class="download-actions" role="group" aria-label="Remove from list">
+                    <button class="secondary-button" id="clear-completed">Clear completed</button>
+                    <button class="secondary-button" data-dialog="removeCompleted">Remove completed managed…</button>
+                    <button class="secondary-button" data-dialog="removeFailed">Remove failed and canceled managed…</button>
+                    <button class="secondary-button" data-dialog="removeVisible">Remove visible…</button>
+                    <button class="secondary-button" data-dialog="removeManaged">Remove all managed…</button>
+                    <button class="secondary-button" data-dialog="removeBatch">Remove batch…</button>
+                    <button class="secondary-button" data-dialog="removeHost">Remove by host…</button>
+                    <button class="secondary-button" data-dialog="removeSite">Remove by site…</button>
+                </div>
+                <div class="download-actions" role="group" aria-label="Download lists">
+                    <select id="list-format" aria-label="List format">
+                        <option value="json">JSON</option><option value="text">URLs</option>
+                        <option value="meta4">Metalink</option><option value="aria2">aria2</option>
+                    </select>
+                    <button class="secondary-button" data-dialog="import">Import list…</button>
+                    <button class="secondary-button" data-action="export">Export selection…</button>
+                    <button class="secondary-button" data-dialog="importSettings">Import preferences…</button>
+                    <button class="secondary-button" data-dialog="exportSettings">Export preferences…</button>
+                </div>
+            </details>
+            <div id="download-feedback" role="status"></div>
+            <pre id="torrent-details" tabindex="0" hidden></pre>
             <div id="downloads-status" class="downloads-status">Loading downloads…</div>
             <div id="downloads-empty" class="downloads-empty hidden"></div>
             <div id="downloads-error" class="downloads-status hidden" role="status">
@@ -177,6 +219,9 @@
             }
 
             function statusLabel(download) {
+                if (download.status === "resolving") return uiText("Resolving");
+                if (download.status === "checking") return uiText("Checking");
+                if (download.status === "seeding") return uiText("Seeding");
                 if (download.status === "queued") return uiText("Queued");
                 if (download.status === "completed") return uiText("Completed");
                 if (download.status === "canceled") return uiText("Canceled");
@@ -187,7 +232,7 @@
 
             function detailLabel(download) {
                 if (download.status === "queued") return uiText("Waiting for a download slot.");
-                if (download.status === "canceled") return uiText("Partial file removed.");
+                if (download.status === "canceled") return download.kind === "torrent" ? uiText("Torrent stopped.") : uiText("Partial file removed.");
                 if (download.status === "failed") return download.error || uiText("The download failed.");
                 if (download.status === "paused" && download.error) return download.error;
                 if (download.status === "in-progress" && download.isWaitingToRetry)
@@ -216,28 +261,82 @@
             const selectAll = document.querySelector("#select-all");
             const actionButtons = [...document.querySelectorAll("[data-action]")];
 
-            function canAct(action, download) {
-                switch (action) {
-                    case "pause": return download.status === "queued" || (download.status === "in-progress" && download.canResume);
-                    case "resume": return download.status === "paused";
-                    case "forceStart": return download.status === "queued" || download.status === "paused";
-                    case "retry": return (download.canRetry || download.id.startsWith("queue:")) && ["failed", "canceled"].includes(download.status);
-                    case "remove": return ["failed", "canceled", "completed"].includes(download.status);
-                    case "cancel": return ["queued", "paused", "in-progress"].includes(download.status);
-                    case "openDownload":
-                    case "showDownloadInFolder": return download.status === "completed";
-                    default: return false;
+            const details = document.querySelector("#torrent-details");
+            const header = document.querySelector("thead tr");
+            const columns = ["file", "status", "transferred", "speed", "eta", "destination", "source"];
+            let layout = {};
+            let showURL = true;
+            let sortKey = "";
+            let direction = 1;
+            let anchor;
+            const active = item => ["in-progress", "checking", "resolving", "seeding"].includes(item.status);
+
+            function canAct(action, item) {
+                return (action !== "copyURL" || showURL) && item.actions.includes(action);
+            }
+
+            function applyColumns(row) {
+                const cells = [...row.children].slice(1);
+                const order = layout.order || columns;
+                for (const [i, cell] of cells.entries()) {
+                    const key = cell.dataset.column ||= columns[i];
+                    cell.hidden = (key === "source" && !showURL) ||
+                        (!["file", "status"].includes(key) && !!layout.hidden?.includes(key));
+                    if (row === header) {
+                        const width = layout.widths?.[key];
+                        cell.style.width = width ? Math.min(1600, Math.max(40, width)) + "px" : "";
+                    }
                 }
+                for (const key of order) {
+                    const cell = cells.find(cell => cell.dataset.column === key);
+                    if (cell) row.append(cell);
+                }
+            }
+
+            function sortValue(item) {
+                switch (sortKey) {
+                    case "file": return item.fileName;
+                    case "status": return statusLabel(item);
+                    case "transferred": return item.downloadedSize;
+                    case "speed": return item.bytesPerSecond ?? -1;
+                    case "eta": return item.secondsRemaining ?? -1;
+                    case "destination": return item.destination;
+                    case "source": return item.url;
+                }
+            }
+
+            function sortBy(key) {
+                if (key === sortKey && direction === -1) key = "";
+                direction = sortKey === key ? -1 : 1;
+                sortKey = key;
+                for (const cell of header.children) {
+                    if (cell.dataset.column === key)
+                        cell.setAttribute("aria-sort", direction === 1 ? "ascending" : "descending");
+                    else cell.removeAttribute("aria-sort");
+                }
+                render();
+            }
+
+            applyColumns(header);
+            for (const cell of [...header.children].slice(1)) {
+                const button = createElement("button", {textContent: cell.textContent});
+                button.addEventListener("click", () => sortBy(cell.dataset.column));
+                cell.replaceChildren(button);
             }
 
             function updateSelection() {
                 const selected = visibleDownloads.filter(item => selectedIds.has(item.id));
+                const text = selected.length === 1 ? selected[0].details || "" : "";
+                details.hidden = !text;
+                if (details.textContent !== text) details.textContent = text;
                 selectAll.disabled = !visibleDownloads.length;
                 selectAll.checked = visibleDownloads.length > 0 && selected.length === visibleDownloads.length;
                 selectAll.indeterminate = selected.length > 0 && !selectAll.checked;
                 for (const button of actionButtons) {
                     const action = button.dataset.action;
-                    const single = action === "openDownload" || action === "showDownloadInFolder";
+                    const single = ["openDownload", "showDownloadInFolder", "copyURL"].includes(action);
+                    if (action === "cancel")
+                        button.textContent = uiText(selected.length && selected.every(item => item.status === "seeding") ? "Stop seeding" : "Cancel");
                     button.disabled = !selected.length || (single && selected.length !== 1) || !selected.every(item => canAct(action, item));
                 }
             }
@@ -255,19 +354,29 @@
                     createElement("td", {className: "download-speed"}), createElement("td", {className: "download-eta"}),
                     createElement("td", {className: "download-destination"}), createElement("td", {className: "download-url"})
                 ]);
+                applyColumns(row);
                 row.addEventListener("click", event => {
-                    if (event.target !== checkbox) {
+                    const start = visibleDownloads.findIndex(item => item.id === anchor);
+                    if (event.shiftKey && start !== -1) {
+                        const end = visibleDownloads.findIndex(item => item.id === download.id);
                         if (!event.ctrlKey && !event.metaKey) selectedIds.clear();
-                        checkbox.checked = !selectedIds.has(download.id);
+                        for (const item of visibleDownloads.slice(Math.min(start, end), Math.max(start, end) + 1))
+                            selectedIds.add(item.id);
+                    } else {
+                        anchor = download.id;
+                        if (event.target !== checkbox) {
+                            if (!event.ctrlKey && !event.metaKey) selectedIds.clear();
+                            checkbox.checked = !selectedIds.has(download.id);
+                        }
+                        if (checkbox.checked) selectedIds.add(download.id);
+                        else selectedIds.delete(download.id);
                     }
-                    if (checkbox.checked) selectedIds.add(download.id);
-                    else selectedIds.delete(download.id);
                     for (const [id, element] of downloadRows)
                         element.querySelector("input").checked = selectedIds.has(id);
                     updateSelection();
                 });
                 title.addEventListener("dblclick", () => {
-                    if (title.dataset.dragId) ladybird.sendMessage("openDownload", {id: download.id});
+                    if (title.dataset.openId) ladybird.sendMessage("openDownload", {id: download.id});
                 });
                 let origin;
                 title.addEventListener("mousedown", event => {
@@ -287,7 +396,8 @@
                     if (Math.hypot(event.clientX - origin.clientX, event.clientY - origin.clientY) < 5)
                         return;
                     origin = null;
-                    ladybird.sendMessage("dragDownload", { id: title.dataset.dragId });
+                    const ids = selectedIds.has(download.id) ? [...selectedIds] : [download.id];
+                    ladybird.sendMessage("dragDownload", {ids});
                 });
                 row.addEventListener("mouseleave", () => { origin = null; });
                 row.addEventListener("mouseup", () => { origin = null; });
@@ -327,13 +437,14 @@
 
             function updateDownloadRow(row, download) {
                 const title = row.querySelector(".download-title");
-                row.title = showTooltips ? download.url : "";
-                title.textContent = download.fileName;
+                row.title = showTooltips && showURL ? download.url : "";
+                title.textContent = download.kind === "torrent" ? uiText`Torrent · ${download.fileName}` : download.fileName;
                 title.title = showTooltips ? download.fileName : "";
                 const checkbox = row.querySelector("input");
                 checkbox.checked = selectedIds.has(download.id);
                 checkbox.setAttribute("aria-label", uiText`Select ${download.fileName}`);
-                title.dataset.dragId = download.status === "completed" ? download.id : "";
+                title.dataset.openId = canAct("openDownload", download) ? download.id : "";
+                title.dataset.dragId = canAct("dragDownload", download) ? download.id : "";
                 title.style.cursor = title.dataset.dragId ? "grab" : "";
 
                 const url = row.querySelector(".download-url");
@@ -346,7 +457,7 @@
 
                 const progress = row.querySelector("progress");
                 const showProgress =
-                    (download.status === "in-progress" || download.status === "paused") &&
+                    (active(download) || download.status === "paused") &&
                     download.totalSize !== null &&
                     download.totalSize !== undefined &&
                     download.totalSize !== 0;
@@ -368,9 +479,11 @@
                 const speed = row.querySelector(".download-speed");
                 const eta = row.querySelector(".download-eta");
                 const hasSpeed = download.status === "in-progress" && download.bytesPerSecond > 0;
-                const hasEta = download.status === "in-progress" && download.secondsRemaining != null;
+                const seconds = download.secondsRemaining ?? (hasSpeed && download.totalSize > download.downloadedSize
+                    ? Math.ceil((download.totalSize - download.downloadedSize) / download.bytesPerSecond) : null);
+                const hasEta = download.status === "in-progress" && seconds != null;
                 speed.textContent = hasSpeed ? rateLabel(download.bytesPerSecond) : "—";
-                eta.textContent = hasEta ? timeRemainingLabel(download.secondsRemaining) : "—";
+                eta.textContent = hasEta ? timeRemainingLabel(seconds) : "—";
                 speed.toggleAttribute("data-unavailable", !hasSpeed);
                 eta.toggleAttribute("data-unavailable", !hasEta);
             }
@@ -401,16 +514,21 @@
             }
 
             function render() {
-                const sortedDownloads = [...downloads].reverse();
-                const activeCount = downloads.filter(download => download.status === "in-progress").length;
+                const sortedDownloads = [...downloads];
+                if (sortKey) sortedDownloads.sort((a, b) => {
+                    const x = sortValue(a), y = sortValue(b);
+                    return direction * (typeof x === "string" ? x.localeCompare(y) : x - y);
+                });
+                const activeCount = downloads.filter(active).length;
                 const pausedCount = downloads.filter(download => download.status === "paused").length;
                 const queuedCount = downloads.filter(download => download.status === "queued").length;
                 const inactiveCount = downloads.length - activeCount - pausedCount - queuedCount;
 
                 const query = searchInput.value.trim().toLocaleLowerCase();
                 visibleDownloads = sortedDownloads.filter(item =>
-                    (stateFilter.value === "all" || item.status === stateFilter.value) &&
-                    (!query || [item.fileName, item.url, item.destination].some(value => value?.toLocaleLowerCase().includes(query))));
+                    (stateFilter.value === "all" || item.status === stateFilter.value ||
+                        item.kind === stateFilter.value || (stateFilter.value === "in-progress" && active(item))) &&
+                    (!query || [item.fileName, showURL ? item.url : "", item.destination, statusLabel(item), item.kind].some(value => value?.toLocaleLowerCase().includes(query))));
                 const visibleIds = new Set(visibleDownloads.map(item => item.id));
                 for (const id of selectedIds) if (!visibleIds.has(id)) selectedIds.delete(id);
                 updateDownloadList(visibleDownloads);
@@ -456,21 +574,33 @@
                 }
                 updateSelection();
             });
+            function openDialog(command, items) {
+                ladybird.sendMessage("downloadDialog", {command, format: document.querySelector("#list-format").value,
+                    ids: items.map(item => item.id)});
+            }
+            for (const button of document.querySelectorAll("[data-dialog]")) {
+                button.addEventListener("click", () => openDialog(button.dataset.dialog,
+                    button.dataset.dialog === "removeVisible" ? visibleDownloads : []));
+            }
             for (const button of actionButtons) {
                 button.disabled = true;
                 button.addEventListener("click", () => {
                     const action = button.dataset.action;
                     const selected = visibleDownloads.filter(item => selectedIds.has(item.id));
                     if (!selected.length || !selected.every(item => canAct(action, item))) return;
-                    if (action === "openDownload" || action === "showDownloadInFolder") {
+                    if (["remove", "deleteFiles", "export"].includes(action)) {
+                        openDialog(action, selected);
+                    } else if (["openDownload", "showDownloadInFolder", "copyURL"].includes(action)) {
                         if (selected.length === 1) ladybird.sendMessage(action, {id: selected[0].id});
                     } else {
+                        if (action.startsWith("move")) sortBy("");
                         ladybird.sendMessage("selectedDownloadsAction", {action, ids: selected.map(item => item.id)});
                     }
                 });
             }
             for (const [id, message] of [["refresh-downloads", "loadDownloads"], ["new-download", "newDownloads"],
-                ["quick-download", "quickDownload"], ["open-manager", "openDownloadManager"]]) {
+                ["quick-download", "quickDownload"], ["open-manager", "openDownloadManager"],
+                ["clear-completed", "clearCompleted"], ["add-torrent", "addTorrent"], ["download-settings", "downloadSettings"]]) {
                 document.getElementById(id).addEventListener("click", () => ladybird.sendMessage(message));
             }
 
@@ -489,8 +619,16 @@
             document.addEventListener("WebUIMessage", event => {
                 const { name, data } = event.detail;
                 if (name === "downloadDisplayPreferences") {
-                    document.querySelector(".table-wrap").classList.toggle("hide-url", !data.showURL);
+                    document.querySelector("#add-torrent").disabled = !data.torrentEnabled;
+                    if (showURL !== data.showURL || JSON.stringify(layout) !== JSON.stringify(data.tableLayout)) {
+                        showURL = data.showURL;
+                        layout = data.tableLayout || {};
+                        applyColumns(header);
+                        for (const row of downloadRows.values()) applyColumns(row);
+                    }
                     showTooltips = data.showTooltips;
+                } else if (name === "downloadFeedback") {
+                    document.querySelector("#download-feedback").textContent = data;
                 } else if (name === "loadDownloads") {
                     downloadsError.classList.add("hidden");
                     downloads = data;

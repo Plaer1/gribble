@@ -116,6 +116,46 @@ class BrowserWindowTabTestHarness {
 public:
     static void run(BrowserWindow& window)
     {
+        if (qEnvironmentVariable("LADYBIRD_TAB_HARNESS_MODE") == QStringLiteral("row-order-only")) {
+            auto original = Application::settings().tab_settings();
+            auto settings = original;
+            settings.new_tab_position = WebView::NewTabPosition::AfterRelated;
+            settings.activate_related_tab_on_close = true;
+            settings.close_tab_activation_policy = WebView::CloseTabActivationPolicy::RecentlyUsed;
+            settings.cycle_order = WebView::TabCycleOrder::RecentlyUsed;
+            settings.show_tab_cycler = false;
+            Application::settings().set_tab_settings(settings);
+            auto add = [&] {
+                return window.new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end()).logical_tab_id();
+            };
+            auto a1 = add();
+            auto a2 = add();
+            auto b1 = add();
+            auto b2 = add();
+            auto group_a = MUST(window.create_stack_from_tabs({ a1, a2 }, "A"_string));
+            auto group_b = MUST(window.create_stack_from_tabs({ b1, b2 }, "B"_string));
+            VERIFY(window.activate_logical_tab(a1));
+            VERIFY(window.new_tab_row_index(group_a) == 1);
+            VERIFY(window.new_tab_row_index(group_b) == 2);
+            auto outer = window.resolve_tab_insertion_placement(BrowserWindow::TabLocation::root_row(), Web::HTML::ActivateTab::Yes);
+            VERIFY(!outer.parent_stack.has_value());
+            auto roots = window.session().tab_model().children(window.m_logical_window_id);
+            VERIFY(outer.sibling_index == roots.find_first_index(WebView::ModelItemId::stack(group_a)).value() + 1);
+            VERIFY(window.activate_logical_tab(b1));
+            VERIFY(window.activate_logical_tab(a2));
+            window.m_opener_by_tab.set(a2, b1);
+            window.begin_tab_cycler(1);
+            VERIFY(window.m_tab_cycler_current == b1);
+            window.advance_tab_cycler(-1);
+            VERIFY(window.m_tab_cycler_current == a2);
+            window.finish_tab_cycler(false);
+            VERIFY(window.ordered_tab_ids(true).first() == a2);
+            VERIFY(window.definitely_close_tab(window.current_tab_index()));
+            VERIFY(window.current_tab() && window.current_tab()->logical_tab_id() == a1);
+            Application::settings().set_tab_settings(original);
+            outln("PASS: row placement, frozen interleaved MRU, cancellation and sibling close return.");
+            return;
+        }
         if (qEnvironmentVariable("LADYBIRD_TAB_HARNESS_MODE") == QStringLiteral("stack-search-only")) {
             auto native_x11 = qEnvironmentVariable("LADYBIRD_TAB_STACK_SEARCH_NATIVE_X11") == QStringLiteral("1");
             log_harness_stage(native_x11 ? "running isolated X11 stack-search menu-key mode" : "running isolated mixed-input stack-search mode");

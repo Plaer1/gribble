@@ -101,6 +101,10 @@ fun TabManager(model: BrowserModel) {
                         Text("$title · ${tabs.count { it.isPrivate==isPrivate }}")
                     })
                 }
+                if (model.settings.albumCover) AssistChip(
+                    onClick={ model.tabControls.begin(false, filter=matching.map { it.id }.toSet()) },
+                    enabled=matching.isNotEmpty(),label={ Text(uiText("Album Cover")) },
+                    leadingIcon={ Icon(Icons.Default.SwapHoriz,null,tint=chrome.accent) })
                 FilterChip(selected=stacks,onClick={ stacks=!stacks },colors=colors,
                     label={ Text(uiText("Stacks")) })
             }

@@ -5,7 +5,9 @@
  */
 
 #include <LibCore/Platform/MemoryPressure.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/BackgroundTabLoader.h>
+#include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/Tab.h>
 
 #include <QTimer>
@@ -29,9 +31,43 @@ static constexpr int memory_pressure_retry_ms = 5'000;
 // after it. This matches how long a hidden tab is kept before it may be discarded.
 static constexpr int unseen_tab_timeout_ms = 10 * 60 * 1'000;
 
+bool BackgroundTabLoader::should_defer(BrowserWindow const& window) const
+{
+    return should_defer(window, true);
+}
+
+bool BackgroundTabLoader::should_defer(BrowserWindow const& window, bool include_queue) const
+{
+    auto const& settings = Application::settings().tab_settings();
+    if (settings.tab_load_policy == WebView::TabLoadPolicy::OnOpen)
+        return false;
+    if (settings.tab_load_policy == WebView::TabLoadPolicy::OnFocus)
+        return true;
+
+    // Reserve slots for earlier admissions even when throttling has held up the queue.
+    // Recheck at dispatch in case a foreground load or window transfer filled a slot.
+    size_t occupied = 0;
+    auto const& model = window.session().tab_model();
+    for (auto const& entry : window.m_logical_id_by_tab) {
+        auto* record = model.tab(entry.value);
+        if (record && record->window_id == window.m_logical_window_id
+            && (record->lifecycle == WebView::TabLifecycle::Live || record->lifecycle == WebView::TabLifecycle::Loading))
+            ++occupied;
+        if (occupied >= settings.tab_load_threshold)
+            return true;
+    }
+    if (!include_queue)
+        return false;
+    for (auto const& queued : m_queued_tabs) {
+        if (queued && !queued->is_loaded() && queued->m_window == &window && ++occupied >= settings.tab_load_threshold)
+            return true;
+    }
+    return false;
+}
+
 void BackgroundTabLoader::enqueue(Tab& tab)
 {
-    if (tab.is_loaded())
+    if (tab.is_loaded() || should_defer(*tab.m_window))
         return;
     m_queued_tabs.append(&tab);
     // NB: A closed tab no longer holds back the tabs after it.
@@ -75,7 +111,9 @@ void BackgroundTabLoader::load_more_tabs()
             return;
         }
 
-        start_loading(*m_queued_tabs.take_first());
+        auto tab = m_queued_tabs.take_first();
+        if (tab && !tab->is_loaded() && !should_defer(*tab->m_window, false))
+            start_loading(*tab);
     }
 }
 

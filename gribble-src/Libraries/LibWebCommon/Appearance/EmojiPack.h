@@ -13,6 +13,7 @@
 namespace Web::Appearance {
 
 WEBCOMMON_API ReadonlyBytes emoji_pack_image(ReadonlyBytes pack, u32 seed);
+WEBCOMMON_API u32 bundled_emoji_pack_count();
 WEBCOMMON_API ReadonlyBytes bundled_emoji_pack_image(u32 seed);
 
 }

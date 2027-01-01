@@ -57,7 +57,7 @@ public:
     };
 
     // Shows the view that the Hub has made, if any, or else makes a new one.
-    RemoteView(QWidget&, Optional<u64> view_id, Hub::View::InitialState);
+    RemoteView(QWidget&, Optional<u64> view_id, Hub::View::InitialState, bool deferred = false);
     virtual ~RemoteView();
 
     static RemoteView* find(u64 view_id);
@@ -170,12 +170,14 @@ public:
     void set_session_tab_id(SessionTabId session_tab_id)
     {
         m_session_tab_id = session_tab_id;
-        HubConnection::the().async_view_set_reports_session_history(view_id(), true);
+        if (m_view_id)
+            HubConnection::the().async_view_set_reports_session_history(view_id(), true);
     }
     void clear_session_tab_id()
     {
         m_session_tab_id = {};
-        HubConnection::the().async_view_set_reports_session_history(view_id(), false);
+        if (m_view_id)
+            HubConnection::the().async_view_set_reports_session_history(view_id(), false);
     }
     void did_change_session_history(WebView::SessionHistorySnapshot, URL::URL);
     void zoom_in() { HubConnection::the().async_view_zoom_in(view_id()); }
@@ -379,7 +381,11 @@ protected:
 private:
     virtual void bookmarks_changed() override { update_bookmark_action(); }
 
-    bool open_view(Hub::View::InitialState);
+    bool open_view(Hub::View::InitialState, bool deferred);
+    void finish_opening_view();
+    void opening_failed();
+    u64 m_open_generation { 0 };
+    bool m_open_pending { false };
     void retry_opening_view();
 
     void fail_closed_identity_binding(String message);

@@ -394,6 +394,8 @@ static constexpr auto CLOSE_TAB_ACTIVATION_POLICY_KEY = "closeTabActivationPolic
 static constexpr auto FOCUS_PAGE_ON_NEW_TAB_KEY = "focusPageOnNewTab"sv;
 static constexpr auto NEW_TAB_POSITION_KEY = "newTabPosition"sv;
 static constexpr auto DUPLICATE_TAB_POSITION_KEY = "duplicateTabPosition"sv;
+static constexpr auto TAB_LOAD_POLICY_KEY = "tabLoadPolicy"sv;
+static constexpr auto TAB_LOAD_THRESHOLD_KEY = "tabLoadThreshold"sv;
 static constexpr auto OPEN_LINKS_IN_BACKGROUND_KEY = "openLinksInBackground"sv;
 static constexpr auto KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY = "keepWindowOpenOnLastTab"sv;
 static constexpr auto CONFIRM_CLOSE_TABS_KEY = "confirmCloseTabs"sv;
@@ -1088,12 +1090,29 @@ static constexpr Optional<TabCyclerPresentation> tab_cycler_presentation_from_st
 {
     if (value == "list"sv) return TabCyclerPresentation::List;
     if (value == "thumbnails"sv) return TabCyclerPresentation::Thumbnails;
+    if (value == "album-cover"sv) return TabCyclerPresentation::AlbumCover;
     return {};
 }
 
 static constexpr StringView tab_cycler_presentation_to_string(TabCyclerPresentation value)
 {
+    if (value == TabCyclerPresentation::AlbumCover) return "album-cover"sv;
     return value == TabCyclerPresentation::List ? "list"sv : "thumbnails"sv;
+}
+
+static constexpr Optional<TabLoadPolicy> tab_load_policy_from_string(StringView value)
+{
+    if (value == "on-open"sv) return TabLoadPolicy::OnOpen;
+    if (value == "on-focus"sv) return TabLoadPolicy::OnFocus;
+    if (value == "after-threshold"sv) return TabLoadPolicy::AfterThreshold;
+    return {};
+}
+
+static constexpr StringView tab_load_policy_to_string(TabLoadPolicy value)
+{
+    if (value == TabLoadPolicy::AfterThreshold) return "after-threshold"sv;
+    if (value == TabLoadPolicy::OnFocus) return "on-focus"sv;
+    return "on-open"sv;
 }
 
 static constexpr Optional<TabLoadProgressMode> tab_load_progress_mode_from_string(StringView value)
@@ -1294,6 +1313,7 @@ static bool is_known_tab_settings_key(StringView key)
         STACKING_ENABLED_KEY, STACKING_DROP_DELAY_MS_KEY, OPEN_NEW_TABS_IN_CURRENT_STACK_KEY,
         ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, CLOSE_TAB_ACTIVATION_POLICY_KEY, FOCUS_PAGE_ON_NEW_TAB_KEY,
         NEW_TAB_POSITION_KEY, DUPLICATE_TAB_POSITION_KEY, OPEN_LINKS_IN_BACKGROUND_KEY, KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY,
+        TAB_LOAD_POLICY_KEY, TAB_LOAD_THRESHOLD_KEY,
         CONFIRM_CLOSE_TABS_KEY, CONFIRM_CLOSE_TAB_THRESHOLD_KEY, LEAF_DOUBLE_CLICK_ACTION_KEY, INLINE_ADDRESS_EDITING_KEY,
         VERTICAL_TABS_ENABLED_KEY, VERTICAL_TABS_EXPANDED_KEY, VERTICAL_TABS_EXPAND_ON_HOVER_KEY, OPEN_SETTINGS_IN_NEW_WINDOW_KEY,
         VERTICAL_TABS_POSITION_KEY, VERTICAL_TABS_EXPANDED_WIDTH_KEY, EVERYTHING_IN_SIDEBAR_KEY,
@@ -1380,6 +1400,7 @@ static void normalize_tab_settings(TabSettings& tabs, TabSettings const& previou
     tabs.active_tab_minimum_width = clamp(tabs.active_tab_minimum_width, static_cast<u16>(60), static_cast<u16>(480));
     tabs.maximum_tab_width = clamp(tabs.maximum_tab_width, static_cast<u16>(72), static_cast<u16>(1200));
     tabs.stacking_drop_delay_ms = clamp(tabs.stacking_drop_delay_ms, static_cast<u16>(100), static_cast<u16>(2000));
+    tabs.tab_load_threshold = max(tabs.tab_load_threshold, static_cast<u16>(1));
     tabs.confirm_close_tab_threshold = clamp(tabs.confirm_close_tab_threshold, static_cast<u16>(1), static_cast<u16>(9999));
     if (tabs.everything_in_sidebar) {
         tabs.tab_bar_position = TabBarPosition::Left;
@@ -2523,6 +2544,8 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(FOCUS_PAGE_ON_NEW_TAB_KEY, m_tab_settings.focus_page_on_new_tab);
     tab_settings.set(NEW_TAB_POSITION_KEY, new_tab_position_to_string(m_tab_settings.new_tab_position));
     tab_settings.set(DUPLICATE_TAB_POSITION_KEY, duplicate_tab_position_to_string(m_tab_settings.duplicate_tab_position));
+    tab_settings.set(TAB_LOAD_POLICY_KEY, tab_load_policy_to_string(m_tab_settings.tab_load_policy));
+    tab_settings.set(TAB_LOAD_THRESHOLD_KEY, m_tab_settings.tab_load_threshold);
     tab_settings.set(OPEN_LINKS_IN_BACKGROUND_KEY, m_tab_settings.open_links_in_background);
     tab_settings.set(KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY, m_tab_settings.keep_window_open_on_last_tab);
     tab_settings.set(CONFIRM_CLOSE_TABS_KEY, m_tab_settings.confirm_close_tabs);
@@ -3634,6 +3657,12 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
         if (auto parsed = duplicate_tab_position_from_string(*position); parsed.has_value())
             tab_settings.duplicate_tab_position = *parsed;
     }
+    if (auto policy = settings.as_object().get_string(TAB_LOAD_POLICY_KEY); policy.has_value()) {
+        if (auto parsed = tab_load_policy_from_string(*policy); parsed.has_value())
+            tab_settings.tab_load_policy = *parsed;
+    }
+    if (auto threshold = settings.as_object().get_integer<u16>(TAB_LOAD_THRESHOLD_KEY); threshold.has_value() && *threshold > 0)
+        tab_settings.tab_load_threshold = *threshold;
     if (auto background = settings.as_object().get_bool(OPEN_LINKS_IN_BACKGROUND_KEY); background.has_value())
         tab_settings.open_links_in_background = *background;
     if (auto keep_open = settings.as_object().get_bool(KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY); keep_open.has_value())

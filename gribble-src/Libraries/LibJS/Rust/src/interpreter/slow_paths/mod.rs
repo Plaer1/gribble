@@ -33,13 +33,14 @@ pub(crate) use bindings::{
     resolve_this_binding, set_global, set_lexical_binding, set_resolved_binding,
     set_variable_binding_of_block_function, typeof_global,
 };
+#[cfg(feature = "jit")]
+pub(crate) use calls::super_call_with_argument_array;
 pub(crate) use calls::{
     bind_this_from_super_call, call, call_construct, call_construct_with_argument_array, call_direct_eval,
     call_direct_eval_with_argument_array, call_field_initializer, call_with_argument_array, call_with_rest_arguments,
     create_arguments, create_rest_params, get_argument, get_class_field_initializer_name, get_class_proto_parent,
     get_super_constructor, new_class, new_function, new_function_wide, set_function_name, stack_overflow, super_call,
-    super_call_with_argument_array, super_call_with_forwarded_arguments, super_call_with_spread_arguments,
-    try_inline_call,
+    super_call_with_forwarded_arguments, super_call_with_spread_arguments, try_inline_call,
 };
 pub(crate) use control::{
     add_disposable_resource, array_append, async_dispose_resources_step, r#await,

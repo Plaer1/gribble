@@ -98,6 +98,13 @@
       "platform": "!windows & !android"
     },
     {
+      "name": "libtorrent",
+      "default-features": false,
+      "features": [
+        "deprfun"
+      ]
+    },
+    {
       "name": "libwebp",
       "features": [
         "libwebpmux",
@@ -106,6 +113,7 @@
     },
     "libyuv",
     "llvm-libc",
+    "nlohmann-json",
     "openssl",
     "pdfjs",
     {
@@ -387,6 +395,10 @@
       "version": "0.23.3#1"
     },
     {
+      "name": "libtorrent",
+      "version": "2.1.3#0"
+    },
+    {
       "name": "libwebp",
       "version": "1.6.0#3"
     },
@@ -406,6 +418,10 @@
     {
       "name": "nghttp2",
       "version": "1.71.0#0"
+    },
+    {
+      "name": "nlohmann-json",
+      "version": "3.12.0#2"
     },
     {
       "name": "openssl",

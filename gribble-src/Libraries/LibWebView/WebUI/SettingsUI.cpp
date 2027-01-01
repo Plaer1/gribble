@@ -302,6 +302,12 @@ void SettingsUI::register_interfaces()
     m_site_permissions_observer = make<SettingsUISitePermissionsObserver>(*this);
 
     if (host() == "settings"sv) {
+        // Downloads are managed by the Hub, alongside the native picker and
+        // manager. Reuse their per-page channel and user activation checks.
+        ApplicationWebUI::register_interfaces();
+        register_interface("downloadPreferences"sv, [this](JsonValue data) {
+            ApplicationWebUI::received_message("downloadPreferences"_string, move(data));
+        });
         register_interface("importBrowserData"sv, [this](auto const&) {
             if (!has_client())
                 return;
@@ -637,6 +643,7 @@ void SettingsUI::load_features()
 
     JsonObject features;
     if (host() == "settings"sv && has_client()) {
+        features.set("downloadPreferences"sv, m_id != 0);
         if (auto page = client().page(page_id()); page && page->view().is_private() == IsPrivate::No && page->view().on_request_browser_import)
             features.set("browserImport"sv, true);
     }

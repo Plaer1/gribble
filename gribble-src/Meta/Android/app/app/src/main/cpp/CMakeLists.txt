@@ -16,7 +16,15 @@ set(appearance "${android_root}/app/app/build/blocker/aarch64-linux-android/rele
 add_custom_target(build_appearance
     COMMAND bash "${android_root}/build-appearance.sh"
     BYPRODUCTS "${appearance}" VERBATIM)
-add_library(gribble-appearance SHARED appearance.cpp runtime.cpp)
+add_library(gribble-appearance SHARED appearance.cpp download_planner.cpp runtime.cpp)
 add_dependencies(gribble-appearance build_appearance)
 target_link_options(gribble-appearance PRIVATE "-Wl,--gc-sections" "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/appearance.map" "-Wl,--exclude-libs,ALL" "-Wl,-z,max-page-size=16384")
 target_link_libraries(gribble-appearance PRIVATE "${appearance}" log dl m)
+
+include("${android_root}/torrent-deps.cmake")
+set(libraries "${android_root}/../../Libraries")
+add_library(gribble-torrent SHARED torrent.cpp "${libraries}/LibTorrent/TorrentEngine.cpp")
+target_include_directories(gribble-torrent PRIVATE "${libraries}")
+target_compile_options(gribble-torrent PRIVATE -fexceptions -frtti)
+target_link_options(gribble-torrent PRIVATE "-Wl,--gc-sections" "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/torrent.map" "-Wl,--exclude-libs,ALL" "-Wl,-z,max-page-size=16384")
+target_link_libraries(gribble-torrent PRIVATE Gribble::TorrentDeps log dl m)

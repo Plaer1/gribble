@@ -116,8 +116,8 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     var showTabsSheet by mutableStateOf(false)
     var showMenu by mutableStateOf(false)
     var openPage by mutableStateOf(ChromePage.None)
-    private var httpsDownload by mutableStateOf<Pair<String, String>?>(null)
-    val pendingDownload get() = engine.blobs.pending?.let { it.origin to it.name } ?: httpsDownload
+    private var httpsDownload by mutableStateOf<org.gribble.browser.DownloadOffer?>(null)
+    internal val pendingDownload get() = engine.blobs.pending?.let { org.gribble.browser.DownloadOffer(it.origin,it.name,it.privateSession) } ?: httpsDownload
     fun dismissDownload() {
         engine.blobs.cancel()
         httpsDownload = null
@@ -149,14 +149,19 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
 
     init {
         engine.bindSettings(settings)
-        engine.handleDownloads { url, name -> if (pendingDownload == null) httpsDownload = url to name }
+        engine.handleMagnet(::offerTorrent)
+        engine.handleDownloads { offer -> if (pendingDownload == null && torrentSource == null) httpsDownload = offer }
         engine.onDocumentTitleUpdate = { id ->
             if (settings.detectTabTitles && id != activeTabId && id !in tiledIds)
                 unread[id] = true
         }
         engine.onTabsChanged = { list ->
             if (list.size < tabs.size) {
-                if (list.none { it.isPrivate }) transientNotes = ""
+                if (list.none { it.isPrivate } && tabs.any { it.isPrivate }) {
+                    transientNotes = ""
+                    if (httpsDownload?.privateSession == true) httpsDownload = null
+                    org.gribble.browser.downloads.DownloadQueue.endPrivateSession()
+                }
                 val remaining = list.map { it.id }.toSet()
                 tiles=tiles?.retain(remaining) as? Tile.Pairing
                 tabControls.removed(remaining)
@@ -226,7 +231,19 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
             "restore" -> restoreSession()
             "home" -> startupAddress(settings.homepage)?.let { newTab(it) }
             "start" -> startupAddress(settings.startPage)?.let { newTab(it) }
-            "pages" -> settings.launchPages.lineSequence().mapNotNull(::startupAddress).take(MAX_STARTUP_PAGES).forEach { newTab(it) }
+            "pages" -> {
+                val pages = settings.launchPages.lineSequence().mapNotNull(::startupAddress).take(MAX_STARTUP_PAGES).toList()
+                pages.forEachIndexed { index, address ->
+                    if (settings.tabLoadPolicy == "on-open") newTab(address)
+                    else {
+                        val target = address.takeIf { it.startsWith("https://",true) || it=="about:blank" }
+                        createPage(target,settings.privateSession,deferred=index != pages.lastIndex && deferBackgroundTab())
+                    }
+                }
+                if (settings.tabLoadPolicy != "on-open") {
+                    tabs.lastOrNull()?.let { selectTab(it.id) }
+                }
+            }
         }
         if (tabs.isEmpty()) newTab("")
     }
@@ -252,6 +269,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
             rows[tab.id] = snapshot.length()+1
             snapshot.put(org.json.JSONObject().put("url",tab.url).put("gribble",tab.native).put("active",tab.id == activeTabId)
                 .put("muted",engine.audio.muted(tab.id))
+                .put("deferred",tab.sleeping && !tab.native && settings.tabLoadPolicy!="on-open")
                 .put("displayTitle",tabControls.alias(tab.id)).put("pinned",tab.id in tabControls.pins).put("lastUsed",tabControls.timestamp(tab.id))
                 .put("stack",tab.stackId).put("name",stack?.name).put("color",stack?.colorIndex)
                 .put("collapsed",stack?.collapsed))
@@ -283,7 +301,9 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
             val gribble = row.optBoolean("gribble")
             if (gribble && (!settings.restoreGribble || !org.gribble.browser.BuildConfig.HAS_RENDERER)) continue
             val url = row.optString("url")
-            if (!url.startsWith("https://") || !engine.restoreTab(url,gribble,settings.lazyRestore,row.optBoolean("muted"))) continue
+            val defer = !row.optBoolean("active") && (deferBackgroundTab() ||
+                (row.optBoolean("deferred") && settings.tabLoadPolicy != "on-open"))
+            if (!url.startsWith("https://") || !engine.restoreTab(url,gribble,settings.lazyRestore || defer,row.optBoolean("muted"))) continue
             restoredIds[i+1] = tabs.last().id
             if (gribble) engine.nativeTabs[tabs.last().id]?.restoreHistory(row.optJSONArray("navigation"))
             val group = row.optInt("stack")
@@ -317,6 +337,13 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // A live WebView reserves a slot immediately, before the first progress callback.
+    private fun deferBackgroundTab() = when (settings.tabLoadPolicy) {
+        "on-focus" -> true
+        "after-threshold" -> engine.residentTabCount() >= settings.effectiveTabThreshold
+        else -> false
+    }
+
     private fun createPage(target: String?, privateTab: Boolean, gribble: Boolean = gribbleDefault,
                            deferred: Boolean = false): Boolean =
         if (gribble) engine.createNativeTab(target.orEmpty(),privateTab)
@@ -326,6 +353,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
                stackId: Int = if (settings.inheritStack || settings.tabPosition=="stack-related") activeTab?.stackId ?: 0 else 0,
                source: Int? = null, duplicate: Boolean = false, gribble: Boolean = gribbleDefault,
                focusNewTab: Boolean = url == null) {
+        if (stackId != 0 && stacks.none { it.id == stackId }) return
         closeSplit()
         val target = (url ?: settings.newTabTarget())?.takeIf {
             it == "about:blank" || it.startsWith("https://", ignoreCase = true)
@@ -404,15 +432,19 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     }
 
     internal fun searchSelection(source: Int, request: SearchRequest.Remote, background: Boolean) {
-        val tab = tabs.firstOrNull { it.id == source } ?: return
         if (!acceptsSearch(request,gribbleDefault)) return
+        // POST requests must go directly to load(), never through the saved URL queue.
+        if (background && request.form == null && deferBackgroundTab()) {
+            openSelectionTab(source,true,request.address)
+            return
+        }
         val id = openSelectionTab(source,background) ?: return
         engine.load(request.address,id,request.form)
     }
 
-    internal fun openSelectionTab(source: Int, background: Boolean): Int? {
+    internal fun openSelectionTab(source: Int, background: Boolean, deferredAddress: String? = null): Int? {
         val tab = tabs.firstOrNull { it.id == source } ?: return null
-        if (!createPage("",tab.isPrivate)) return null
+        if (!createPage(deferredAddress ?: "",tab.isPrivate,deferred = deferredAddress != null)) return null
         val id = tabs.last().id
         if (tab.stackId != 0 && (settings.inheritStack || settings.tabPosition == "stack-related"))
             engine.assignTabToStack(id,tab.stackId)
@@ -426,8 +458,9 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
 
     fun openLink(url: String, privateTab: Boolean, stack: Int, source: Int = activeTabId) {
         val group = if (settings.inheritStack || settings.tabPosition=="stack-related") stack else 0
+        if (group != 0 && stacks.none { it.id == group }) return
         if (!settings.backgroundLinks) return newTab(url,privateTab,group,source)
-        if (!url.startsWith("https://") || !createPage(url,privateTab)) return
+        if (!url.startsWith("https://") || !createPage(url,privateTab,deferred = deferBackgroundTab())) return
         val id = tabs.last().id
         unread[id] = true
         if (group != 0) engine.assignTabToStack(id,group)
@@ -714,6 +747,10 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     fun submitQuery(input: String,address: Boolean=false,choice: Provider?=null,literal: Boolean=false): Boolean {
         val raw=input.trim()
         if (raw.isEmpty()) return false
+        if (raw.startsWith("magnet:", ignoreCase = true)) {
+            offerTorrent(raw)
+            return true
+        }
         if (address && raw.equals("about:downloads",ignoreCase=true)) {
             open(ChromePage.Downloads)
             return true
@@ -839,11 +876,29 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         openBackgroundSettings = true
     }
 
+    internal var torrentSource by mutableStateOf<String?>(null)
+        private set
+
+    internal fun offerTorrent(source: String) {
+        if (torrentSource != null || pendingDownload != null || engine.access.pending != null) return
+        if (source.startsWith("content://") || source.startsWith("magnet:", ignoreCase = true)) {
+            torrentSource = source
+        }
+    }
+
+    internal fun dismissTorrent() { torrentSource = null }
+
+    internal var openDownloadSettings = false
+        private set
     private var settingsSection: String? = null
 
     /** Only browser UI can request the privileged settings document. */
     fun showSettings(section: String = "appearance") {
         open(ChromePage.Settings)
+        if (section == "downloads") {
+            openDownloadSettings = true
+            return
+        }
         if (org.gribble.browser.BuildConfig.HAS_RENDERER) settingsSection = when (section) {
             "force-dark-controls", "dark" -> "dark"
             "mouse", "touch" -> "mouse"
@@ -874,6 +929,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         newTabFocus = null
         if (page != ChromePage.Settings) darkDrafts.clear()
         picking = null
+        openDownloadSettings = false
         openDashboardSettings = false
         localTabMode=null
         localQuery = ""
@@ -1050,6 +1106,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         endFind()
+        org.gribble.browser.downloads.DownloadQueue.endPrivateSession()
         engine.close()
         super.onCleared()
     }

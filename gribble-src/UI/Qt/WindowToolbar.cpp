@@ -8,6 +8,7 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/JsonArray.h>
 #include <AK/GenericShorthands.h>
 #include <AK/kmalloc.h>
 #include <LibURL/InternalURLs.h>
@@ -45,6 +46,7 @@
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/TorrentPicker.h>
 #include <UI/Qt/WebContentView.h>
 #if defined(USE_DIRECTX)
 #    include <UI/Qt/FloatingSurfaceLayer.h>
@@ -57,7 +59,9 @@
 #include <QApplication>
 #include <QCursor>
 #include <QCompleter>
+#include <QDesktopServices>
 #include <QDynamicPropertyChangeEvent>
+#include <QFileInfo>
 #include <QFont>
 #include <QFontMetrics>
 #include <QFrame>
@@ -67,6 +71,7 @@
 #include <QHash>
 #include <QIcon>
 #include <QLineEdit>
+#include <QLocale>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -85,6 +90,7 @@
 #include <QStylePainter>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QVariantAnimation>
 #include <QWidgetAction>
@@ -973,13 +979,44 @@ private:
     QString m_extension;
 };
 
+static QString compact_download_status(JsonObject const& job, WebView::IsPrivate is_private)
+{
+    auto state = job.get_string("state"sv);
+    if (state == "queued"sv)
+        return QObject::tr("Queued");
+    if (state == "checking"sv)
+        return QObject::tr("Verifying files…");
+    if (state == "resolving"sv)
+        return QObject::tr("Getting torrent metadata…");
+    if (state == "seeding"sv)
+        return QObject::tr("Seeding · %1 uploaded").arg(QLocale().formattedDataSize(job.get_integer<qint64>("uploadedSize"sv).value_or(0)));
+    if (auto id = job.get_integer<u64>("downloadId"sv); id.has_value()) {
+        if (auto download = RemoteDownloads::the().download(*id); download.has_value() && download->is_private == is_private)
+            return qstring_from_ak_string(download_status_text(*download));
+    }
+    if (state == "failed"sv)
+        return QObject::tr("Failed");
+    if (state == "canceled"sv)
+        return QObject::tr("Canceled");
+    auto size = QLocale().formattedDataSize(job.get_integer<qint64>("downloadedSize"sv).value_or(0));
+    if (state == "paused"sv)
+        return QObject::tr("Paused · %1").arg(size);
+    if (state == "complete"sv)
+        return QObject::tr("Completed · %1").arg(size);
+    if (auto speed = job.get_integer<qint64>("bytesPerSecond"sv); speed.value_or(0) > 0)
+        return QObject::tr("%1 · %2/s").arg(size, QLocale().formattedDataSize(*speed));
+    return size;
+}
+
 class DownloadRow final : public QFrame {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit DownloadRow(WebView::FileDownloader::Download const& download, QWidget* parent)
+    DownloadRow(JsonObject const& job, WebView::IsPrivate is_private, bool tooltips, Function<void(StringView, String const&)>& act, QWidget* parent)
         : QFrame(parent)
-        , m_download_id(download.id)
+        , m_is_private(is_private)
+        , m_download_id(job.get_string("id"sv).value())
+        , m_act(act)
     {
         setObjectName("LadybirdDownloadRow");
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -997,6 +1034,7 @@ public:
 
         m_file_name_label = new ElidedLabel({}, Qt::ElideMiddle, this);
         m_file_name_label->setObjectName("LadybirdDownloadFileName");
+        m_file_name_label->setTextFormat(Qt::PlainText);
         details_layout->addWidget(m_file_name_label);
 
         m_progress_bar = new QProgressBar(this);
@@ -1007,6 +1045,7 @@ public:
 
         m_status_label = new ElidedLabel({}, Qt::ElideRight, this);
         m_status_label->setObjectName("LadybirdDownloadStatus");
+        m_status_label->setTextFormat(Qt::PlainText);
         details_layout->addWidget(m_status_label);
 
         row_layout->addLayout(details_layout, 1);
@@ -1027,16 +1066,16 @@ public:
         };
 
         m_pause_button = make_action(ChromeIcon::Pause, QObject::tr("Pause"), [](DownloadRow& row) {
-            if (row.m_is_paused)
-                RemoteDownloads::the().resume_download(row.m_download_id);
-            else
-                RemoteDownloads::the().pause_download(row.m_download_id);
+            row.m_act(row.m_is_paused ? "resume"sv : "pause"sv, row.m_download_id);
         });
         m_cancel_button = make_action(ChromeIcon::Close, QObject::tr("Cancel"), [](DownloadRow& row) {
-            RemoteDownloads::the().cancel_download(row.m_download_id);
+            row.m_act("cancel"sv, row.m_download_id);
         });
         m_retry_button = make_action(ChromeIcon::Reload, QObject::tr("Retry"), [](DownloadRow& row) {
-            RemoteDownloads::the().retry_download(row.m_download_id);
+            row.m_act("retry"sv, row.m_download_id);
+        });
+        m_torrent_button = make_action(ChromeIcon::Download, QObject::tr("Open torrent…"), [](DownloadRow& row) {
+            row.m_act("torrent"sv, row.m_download_id);
         });
 #if defined(AK_OS_MACOS)
         auto show_in_folder_name = QObject::tr("Show in Finder");
@@ -1046,29 +1085,32 @@ public:
         auto show_in_folder_name = QObject::tr("Show in Files");
 #endif
         m_show_in_folder_button = make_action(ChromeIcon::Folder, show_in_folder_name, [](DownloadRow& row) {
-            RemoteDownloads::the().show_in_folder(row.m_download_id);
+            row.m_act("folder"sv, row.m_download_id);
         });
 
-        (void)update_download(download);
+        (void)update_download(job, tooltips);
     }
 
-    u64 id() const { return m_download_id; }
+    String const& id() const { return m_download_id; }
 
-    bool update_download(WebView::FileDownloader::Download const& download)
+    bool update_download(JsonObject const& job, bool tooltips)
     {
-        VERIFY(download.id == m_download_id);
+        VERIFY(job.get_string("id"sv) == m_download_id);
+        auto path = qstring_from_ak_string(job.get_string("destination"sv).value_or(String {}));
+        auto filename = qstring_from_ak_string(job.get_string("filename"sv).value_or(String {}));
+        auto state = job.get_string("state"sv);
+        auto complete = state == "complete"sv || state == "seeding"sv;
+        m_file_name_label->setText(filename);
+        m_file_name_label->setToolTip(tooltips ? path : QString {});
+        m_drag_path = complete ? path : QString {};
+        m_file_icon->set_extension(QFileInfo(filename).suffix());
 
-        auto basename = qstring_from_ak_string(download.destination.basename());
-        m_file_name_label->setText(basename);
-        auto path = qstring_from_ak_string(download.destination.string());
-        m_file_name_label->setToolTip(path);
-        m_drag_path = download.status == WebView::FileDownloader::DownloadStatus::Completed ? path : QString {};
-        m_file_icon->set_extension(qstring_from_ak_string(download.destination.extension()));
-
-        auto status_text = qstring_from_ak_string(download_status_text(download));
+        auto status_text = compact_download_status(job, m_is_private);
+        if (job.get_string("kind"sv) == "torrent"sv)
+            status_text = QObject::tr("Torrent · %1").arg(status_text);
         m_status_label->setText(status_text);
-        m_status_label->setToolTip(status_text);
-        auto failed = download.status == WebView::FileDownloader::DownloadStatus::Failed;
+        m_status_label->setToolTip(tooltips ? status_text : QString {});
+        auto failed = state == "failed"sv;
         if (m_status_label->property("failed").toBool() != failed) {
             m_status_label->setProperty("failed", failed);
             m_status_label->style()->unpolish(m_status_label);
@@ -1083,21 +1125,27 @@ public:
             }
         };
 
-        auto is_active = WebView::FileDownloader::status_is_active(download.status);
-        auto progress = download.progress();
-        set_visible(*m_progress_bar, is_active && progress.has_value());
-        if (progress.has_value())
-            m_progress_bar->setValue(static_cast<int>(*progress * 1000.0));
+        auto is_active = !finished_download(job);
+        auto total = job.get_integer<u64>("totalSize"sv).value_or(0);
+        set_visible(*m_progress_bar, is_active && !complete && total > 0);
+        if (total > 0) {
+            auto received = min(total, job.get_integer<u64>("downloadedSize"sv).value_or(0));
+            m_progress_bar->setValue(static_cast<int>(1000.0 * received / total));
+        }
 
-        m_is_paused = download.status == WebView::FileDownloader::DownloadStatus::Paused;
+        m_is_paused = state == "paused"sv;
         m_pause_button->setIcon(create_chrome_icon(m_is_paused ? ChromeIcon::Download : ChromeIcon::Pause, Theme::chrome_palette(*this)));
         m_pause_button->setToolTip(m_is_paused ? QObject::tr("Resume") : QObject::tr("Pause"));
         m_pause_button->setAccessibleName(m_pause_button->toolTip());
 
-        set_visible(*m_pause_button, download.can_resume && is_active);
+        auto can_toggle = m_is_paused ? job.get_bool("canResume"sv).value_or(!job.has("downloadId"sv)) : job.get_bool("canPause"sv).value_or(state == "queued"sv);
+        set_visible(*m_pause_button, can_toggle && is_active);
+        m_cancel_button->setToolTip(state == "seeding"sv ? QObject::tr("Stop seeding") : QObject::tr("Cancel"));
+        m_cancel_button->setAccessibleName(m_cancel_button->toolTip());
         set_visible(*m_cancel_button, is_active);
-        set_visible(*m_retry_button, download.can_retry);
-        set_visible(*m_show_in_folder_button, download.status == WebView::FileDownloader::DownloadStatus::Completed);
+        set_visible(*m_retry_button, !is_active && job.get_bool("canRetry"sv).value_or((failed || state == "canceled"sv) && m_download_id.bytes_as_string_view().starts_with("queue:"sv)));
+        set_visible(*m_torrent_button, complete && !job.get_bool("isDirectory"sv).value_or(false) && filename.endsWith(".torrent", Qt::CaseInsensitive));
+        set_visible(*m_show_in_folder_button, complete && !path.isEmpty());
 
         return geometry_changed;
     }
@@ -1133,7 +1181,9 @@ private:
 
     Optional<QPoint> m_drag_origin;
     QString m_drag_path;
-    u64 m_download_id { 0 };
+    WebView::IsPrivate m_is_private;
+    String m_download_id;
+    Function<void(StringView, String const&)>& m_act;
     bool m_is_paused { false };
     DownloadFileIcon* m_file_icon { nullptr };
     ElidedLabel* m_file_name_label { nullptr };
@@ -1142,6 +1192,7 @@ private:
     QToolButton* m_pause_button { nullptr };
     QToolButton* m_cancel_button { nullptr };
     QToolButton* m_retry_button { nullptr };
+    QToolButton* m_torrent_button { nullptr };
     QToolButton* m_show_in_folder_button { nullptr };
 };
 
@@ -1219,8 +1270,9 @@ class DownloadsPopover final : public Popover {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit DownloadsPopover(QWidget* parent)
+    DownloadsPopover(WebView::IsPrivate is_private, QWidget* parent)
         : Popover(parent)
+        , m_is_private(is_private)
     {
         m_close_timer.setSingleShot(true);
         m_close_timer.setInterval(DOWNLOAD_LINK_CLICK_GRACE_PERIOD_MS);
@@ -1333,7 +1385,6 @@ public:
         setStyleSheet(ChromeStyle::downloads_popover_style_sheet(palette));
     }
 
-    void set_user_height(int height) { m_user_height = height; }
 
     void collapse() { m_expand_button->setChecked(false); }
 
@@ -1354,12 +1405,23 @@ public:
     void defer_close() { m_close_timer.start(); }
     void cancel_deferred_close() { m_close_timer.stop(); }
 
-    bool set_downloads(ReadonlySpan<WebView::FileDownloader::Download> downloads)
+    bool set_downloads(JsonObject const& snapshot)
     {
+        auto preferences = snapshot.get_object("preferences"sv);
+        auto tooltips = !preferences.has_value() || preferences->get_bool("showTooltips"sv).value_or(true);
+        if (preferences.has_value() && !m_drag_height.has_value()) {
+            auto height = preferences->get_integer<int>("toolbarPopoverHeight"sv).value_or(0);
+            if (height > 0)
+                m_user_height = height;
+            else
+                m_user_height.clear();
+        }
+        auto const& downloads = snapshot.get_array("jobs"sv).value();
         bool geometry_changed = false;
-        m_clear_button->setEnabled(any_of(downloads, [](auto const& download) {
-            return !WebView::FileDownloader::status_is_active(download.status);
+        m_clear_button->setEnabled(any_of(downloads.values(), [](auto const& entry) {
+            return finished_download(entry.as_object());
         }));
+
         bool can_expand = downloads.size() > compact_download_count;
         if (!can_expand)
             collapse();
@@ -1374,13 +1436,12 @@ public:
                                               : QObject::tr("Show latest %1 downloads").arg(min(downloads.size(), expanded_download_count)));
         }
         auto visible_downloads = recent_downloads_for_popover(downloads, expanded || manually_sized ? expanded_download_count : compact_download_count);
-
         if (!rows_match(visible_downloads)) {
-            rebuild_rows(visible_downloads);
+            rebuild_rows(visible_downloads, tooltips);
             geometry_changed = true;
         } else {
             for (size_t i = 0; i < visible_downloads.size(); ++i) {
-                if (m_download_rows[i]->update_download(*visible_downloads[i]))
+                if (m_download_rows[i]->update_download(*visible_downloads[i], tooltips))
                     geometry_changed = true;
             }
         }
@@ -1439,6 +1500,7 @@ public:
             m_scroll_area->setFixedHeight(max(height - overflow, 0));
     }
 
+    Function<void(StringView, String const&)> on_action;
     Function<void()> on_clear_finished;
     Function<void()> on_open_all_downloads;
     Function<void()> on_count_changed;
@@ -1491,26 +1553,26 @@ private:
         return Popover::eventFilter(watched, event);
     }
 
-    bool rows_match(Vector<WebView::FileDownloader::Download const*> const& downloads) const
+    bool rows_match(Vector<JsonObject const*> const& downloads) const
     {
         if (m_download_rows.size() != downloads.size())
             return false;
 
         for (size_t i = 0; i < downloads.size(); ++i) {
-            if (m_download_rows[i]->id() != downloads[i]->id)
+            if (downloads[i]->get_string("id"sv) != m_download_rows[i]->id())
                 return false;
         }
 
         return true;
     }
 
-    void rebuild_rows(Vector<WebView::FileDownloader::Download const*> const& downloads)
+    void rebuild_rows(Vector<JsonObject const*> const& downloads, bool tooltips)
     {
         clear_rows();
         m_download_rows.ensure_capacity(downloads.size());
 
         for (auto* download : downloads) {
-            auto* row = new DownloadRow(*download, m_rows_widget);
+            auto* row = new DownloadRow(*download, m_is_private, tooltips, on_action, m_rows_widget);
             m_rows_layout->addWidget(row);
             // The popover measures the rows before Qt processes queued show events.
             row->show();
@@ -1528,6 +1590,7 @@ private:
         m_download_rows.clear();
     }
 
+    WebView::IsPrivate m_is_private;
     QTimer m_close_timer;
     QPushButton* m_clear_button { nullptr };
     QPushButton* m_expand_button { nullptr };
@@ -1585,6 +1648,32 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     QObject::connect(m_identity_button, &QToolButton::clicked, this, &WindowToolbar::show_identity_menu);
 
     m_downloads_button = new DownloadsButton(m_toolbar);
+    m_download_refresh_timer = new QTimer(this);
+    m_download_refresh_timer->setSingleShot(true);
+    m_download_refresh_timer->setInterval(100);
+    QObject::connect(m_download_refresh_timer, &QTimer::timeout, this, [this] {
+        // Never perform a synchronous Hub request inside a transfer notification.
+        if (m_queue_summary.is_empty()) {
+            auto ids = browser_window().loaded_download_view_ids();
+            if (!ids.is_empty()) {
+                JsonObject request;
+                request.set("operation"sv, "toolbarSummary"sv);
+                request.set("viewId"sv, ids.first());
+                auto result = RemoteDownloadCenter::the().request(request);
+                if (result.is_object() && result.as_object().get_bool("ok"sv).value_or(false))
+                    m_queue_summary = result.as_object();
+            }
+        }
+        update_downloads_button();
+        update_downloads_popover();
+    });
+    m_download_center_observer = RemoteDownloadCenter::the().add_observer([this] {
+        auto event = RemoteDownloadCenter::the().last_change();
+        if (!event.is_object() || event.as_object().get_bool("isPrivate"sv) != (m_is_private == WebView::IsPrivate::Yes))
+            return;
+        m_queue_summary = event.as_object().get_object("toolbarSummary"sv).value_or(JsonObject {});
+        schedule_downloads_refresh();
+    });
     QObject::connect(m_downloads_button, &QToolButton::clicked, this, [this] {
         if (m_downloads_popover && m_downloads_popover->isVisible()) {
             m_downloads_popover->close();
@@ -1885,6 +1974,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
 //     as it is in a row. A window that was never shown deletes the panel first, and the container with it.
 WindowToolbar::~WindowToolbar()
 {
+    RemoteDownloadCenter::the().remove_observer(m_download_center_observer);
     qApp->removeEventFilter(this);
     if (!m_field_panel)
         return;
@@ -2369,6 +2459,8 @@ void WindowToolbar::bind(Tab* tab)
 
 void WindowToolbar::show_tab(Tab& tab)
 {
+    if (m_queue_summary.is_empty())
+        schedule_downloads_refresh();
     m_identity_button->setEnabled(true);
     auto& location_edit = tab.location_edit();
     if (m_location_edit_layout->indexOf(&location_edit) == -1)
@@ -2984,7 +3076,7 @@ void WindowToolbar::recreate_icons()
 void WindowToolbar::update_downloads_button()
 {
     auto downloads = RemoteDownloads::the().downloads_of_session(m_is_private);
-    auto button_state = downloads_button_state(downloads);
+    auto button_state = downloads_button_state(downloads, m_queue_summary);
 
     if (button_state.completed_download_count > m_completed_download_count)
         m_downloads_button->play_icon_motion(ToolbarButton::IconMotion::Bob);
@@ -3000,12 +3092,98 @@ void WindowToolbar::update_downloads_button()
     }
 }
 
+void WindowToolbar::schedule_downloads_refresh()
+{
+    if (!m_download_refresh_timer->isActive())
+        m_download_refresh_timer->start();
+}
+
+JsonValue WindowToolbar::compact_downloads_snapshot()
+{
+    auto ids = browser_window().loaded_download_view_ids();
+    if (ids.is_empty())
+        return {};
+    JsonObject request;
+    request.set("operation"sv, "snapshot"sv);
+    request.set("compact"sv, true);
+    request.set("viewId"sv, ids.first());
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false) || !result.as_object().get_array("jobs"sv).has_value())
+        return {};
+    return result;
+}
+
+void WindowToolbar::download_action(StringView action, String const& id)
+{
+    auto views = browser_window().loaded_download_view_ids();
+    if (views.is_empty())
+        return;
+
+    JsonArray ids;
+    if (action == "clear"sv || action == "torrent"sv || action == "folder"sv) {
+        // Resolve the current target by stable manager ID, never by the row index.
+        auto snapshot = compact_downloads_snapshot();
+        if (!snapshot.is_object())
+            return;
+        auto const& jobs = snapshot.as_object().get_array("jobs"sv).value();
+        for (auto const& entry : jobs.values()) {
+            auto const& job = entry.as_object();
+            auto key = job.get_string("id"sv);
+            if (!key.has_value())
+                continue;
+            if (action == "clear"sv) {
+                if (finished_download(job))
+                    ids.must_append(*key);
+                continue;
+            }
+            if (*key != id)
+                continue;
+            auto state = job.get_string("state"sv);
+            if (state != "complete"sv && state != "seeding"sv)
+                return;
+            QFileInfo file(qstring_from_ak_string(job.get_string("destination"sv).value_or(String {})));
+            if (!file.isAbsolute() || !file.exists()) {
+                browser_window().statusBar()->showMessage(QObject::tr("The downloaded file is no longer available."), 8000);
+                return;
+            }
+            if (m_downloads_popover)
+                m_downloads_popover->close();
+            if (action == "torrent"sv) {
+                if (file.isFile() && file.suffix().compare("torrent", Qt::CaseInsensitive) == 0)
+                    open_torrent_picker(browser_window(), views.first(), m_is_private, file.absoluteFilePath());
+            } else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(file.isDir() ? file.absoluteFilePath() : file.absolutePath()))) {
+                browser_window().statusBar()->showMessage(QObject::tr("Unable to open the download folder."), 8000);
+            }
+            return;
+        }
+        if (ids.is_empty())
+            return;
+        action = "remove"sv;
+    } else {
+        ids.must_append(id);
+    }
+    JsonObject request;
+    request.set("operation"sv, "action"sv);
+    request.set("viewId"sv, views.first());
+    request.set("action"sv, action);
+    request.set("ids"sv, AK::move(ids));
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false))
+        browser_window().statusBar()->showMessage(QObject::tr("Unable to update downloads."), 8000);
+    schedule_downloads_refresh();
+}
+
 void WindowToolbar::update_downloads_popover()
 {
     if (!m_downloads_popover || !m_downloads_popover->isVisible())
         return;
 
-    if (m_downloads_popover->set_downloads(RemoteDownloads::the().downloads_of_session(m_is_private)))
+    auto snapshot = compact_downloads_snapshot();
+    if (!snapshot.is_object()) {
+        m_downloads_popover->close();
+        return;
+    }
+    if (m_downloads_popover->set_downloads(snapshot.as_object()))
         position_downloads_popover();
 }
 
@@ -3448,22 +3626,20 @@ void WindowToolbar::show_feedback_popover()
 // The downloads hang from the downloads button. Without any, the downloads page opens instead.
 void WindowToolbar::show_downloads_popover(TakesKeyboard takes_keyboard)
 {
-    auto downloads = RemoteDownloads::the().downloads_of_session(m_is_private);
-    if (downloads.is_empty()) {
+    auto snapshot = compact_downloads_snapshot();
+    if (!snapshot.is_object()) {
         Application::the().open_downloads_action()->trigger();
         return;
     }
     browser_window().acknowledge_failed_downloads();
 
     if (!m_downloads_popover) {
-        m_downloads_popover = new DownloadsPopover(this);
+        m_downloads_popover = new DownloadsPopover(m_is_private, this);
         m_downloads_popover->on_visibility_change = [this](bool visible) {
             m_downloads_button->setChecked(visible);
         };
-        m_downloads_popover->on_clear_finished = [this] {
-            RemoteDownloads::the().prune_inactive_downloads(m_is_private);
-            update_downloads_popover();
-        };
+        m_downloads_popover->on_action = [this](StringView action, String const& id) { download_action(action, id); };
+        m_downloads_popover->on_clear_finished = [this] { download_action("clear"sv); };
         m_downloads_popover->on_count_changed = [this] { update_downloads_popover(); };
         m_downloads_popover->on_open_all_downloads = [this] {
             if (m_downloads_popover)
@@ -3486,18 +3662,6 @@ void WindowToolbar::show_downloads_popover(TakesKeyboard takes_keyboard)
             request.set("preferences"sv, AK::move(preferences));
             (void)RemoteDownloadCenter::the().request(request);
         };
-        if (auto view_ids = browser_window().loaded_download_view_ids(); !view_ids.is_empty()) {
-            JsonObject request;
-            request.set("operation"sv, "getPreferences"sv);
-            request.set("viewId"sv, view_ids.first());
-            auto result = RemoteDownloadCenter::the().request(request);
-            if (result.is_object()) {
-                if (auto preferences = result.as_object().get_object("preferences"sv); preferences.has_value()) {
-                    if (auto height = preferences->get_integer<u32>("toolbarPopoverHeight"sv); height.has_value() && *height > 0)
-                        m_downloads_popover->set_user_height(static_cast<int>(*height));
-                }
-            }
-        }
         m_downloads_popover->on_window_geometry_change = [this] {
             position_downloads_popover();
         };
@@ -3520,7 +3684,7 @@ void WindowToolbar::show_downloads_popover(TakesKeyboard takes_keyboard)
     if (!m_downloads_popover->isVisible())
         m_downloads_popover->collapse();
     m_downloads_popover->update_chrome_style(palette());
-    (void)m_downloads_popover->set_downloads(RemoteDownloads::the().downloads_of_session(m_is_private));
+    (void)m_downloads_popover->set_downloads(snapshot.as_object());
     if (!m_downloads_popover->isVisible())
         m_downloads_popover->set_takes_keyboard(takes_keyboard == TakesKeyboard::Yes);
     position_downloads_popover();
@@ -3673,16 +3837,14 @@ void WindowToolbar::download_updated(WebView::FileDownloader::Download const& do
 {
     if (download.is_private != m_is_private)
         return;
-    update_downloads_button();
-    update_downloads_popover();
+    schedule_downloads_refresh();
 }
 
 void WindowToolbar::download_removed(u64, WebView::IsPrivate is_private)
 {
     if (is_private != m_is_private)
         return;
-    update_downloads_button();
-    update_downloads_popover();
+    schedule_downloads_refresh();
 }
 
 }

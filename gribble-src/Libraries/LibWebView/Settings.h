@@ -246,6 +246,13 @@ enum class TabCycleOrder : u8 {
 enum class TabCyclerPresentation : u8 {
     List,
     Thumbnails,
+    AlbumCover,
+};
+
+enum class TabLoadPolicy : u8 {
+    OnOpen,
+    OnFocus,
+    AfterThreshold,
 };
 
 enum class TabLoadProgressMode : u8 {
@@ -293,6 +300,8 @@ struct TabSettings {
     NewTabPosition new_tab_position { NewTabPosition::AfterRelated };
     DuplicateTabPosition duplicate_tab_position { DuplicateTabPosition::NextToOriginal };
     bool open_links_in_background { false };
+    TabLoadPolicy tab_load_policy { TabLoadPolicy::OnOpen };
+    u16 tab_load_threshold { 10 };
     bool keep_window_open_on_last_tab { true };
     bool confirm_close_tabs { true };
     u16 confirm_close_tab_threshold { 10 };
@@ -874,7 +883,7 @@ private:
     void reset_to_defaults();
     void load_from_json(JsonValue const&);
 
-    struct Transport {
+    struct WEBVIEW_API Transport {
         AK_ALLOC_WITH_KMALLOC;
 
         explicit Transport(FFI::Settings* settings)

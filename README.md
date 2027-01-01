@@ -1,18 +1,20 @@
 # Gribble
 
-![gribble — alpha 0.1.1.1](gribble-src/Documentation/Images/gribble-keycaps-alpha-0.1.1.1.jpg)
+![Gribble](gribble-src/Documentation/Images/gribble-keycaps-banner.jpg)
 
 Gribble is a [Ladybird](https://ladybird.org/) fork for desktop. [Gribble for Android](gribble-src/Meta/Android/README.md) uses Android System WebView.
 
-**[Download alpha 0.1.1.1](https://github.com/Plaer1/gribble/releases/tag/v0.1.1.1)** · Windows x64 · Linux x86-64 · macOS Intel and Apple silicon · Android 15+ ARM64
+**[Download alpha 0.1.1.2](https://github.com/Plaer1/gribble/releases/tag/v0.1.1.2)** · Windows x64 and ARM64 · Linux x86-64 · macOS Intel and Apple silicon · Android 15+ ARM64
 
 Regular builds include the Emoji Drift artwork. Choose `-without-emojis` for system emoji. The release also includes the artwork separately and SHA-256 checksums.
 
-On Android, tabs sit above the bottom address bar. Hold text to select it, then hold the selection for more actions.
+On Android, tap the tab count to search your tabs or switch between previews. Hold text to select it, then hold the selection for more actions.
 
 ## Tab stacks
 
 Name, color and pin a stack. Open it inline, in a list or in a second tab strip.
+
+In **Settings → Tabs**, try **Album Cover** for the tab cycler. Load background tabs immediately, when selected, or on selection once you reach a limit.
 
 ![A colored tab stack expanded into a second row above the dashboard](gribble-src/Documentation/Images/gribble-features/tab-stacks.webp)
 
@@ -59,7 +61,7 @@ Update filter lists between browser releases. Check blocked requests, add your o
 
 ## Downloads
 
-Open `about:downloads` to search the queue, pause transfers or retry failed downloads. Drag finished files into other apps.
+Open `about:downloads` to search the queue, pause transfers or retry failed downloads. Torrents and magnet links share the same queue. Choose save locations and transfer limits in **Settings → Downloads**.
 
 ![Downloads manager showing six sample files, their sizes, destinations and source URLs](gribble-src/Documentation/Images/gribble-features/downloads.webp)
 

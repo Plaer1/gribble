@@ -39,6 +39,8 @@ ApplicationWebUI* ApplicationWebUI::find(u64 id)
 
 ApplicationWebUI::~ApplicationWebUI()
 {
+    if (!m_id)
+        return;
     web_uis().remove(m_id);
     if (callbacks().on_close)
         callbacks().on_close(m_id);
@@ -46,6 +48,8 @@ ApplicationWebUI::~ApplicationWebUI()
 
 void ApplicationWebUI::register_interfaces()
 {
+    if (!callbacks().on_open || !callbacks().on_message)
+        return;
     m_id = s_next_id++;
     web_uis().set(m_id, this);
     if (callbacks().on_open) {

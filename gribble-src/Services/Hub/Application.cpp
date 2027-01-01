@@ -973,6 +973,21 @@ NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path
     return promise;
 }
 
+ByteString Application::configured_download_directory(WebView::IsPrivate privacy) const
+{
+    return DownloadCenter::the().preferences_for(privacy).save_directory.to_byte_string();
+}
+
+bool Application::ask_where_to_save(WebView::IsPrivate privacy) const
+{
+    return DownloadCenter::the().preferences_for(privacy).ask_where_to_save;
+}
+
+void Application::remember_download_directory(WebView::IsPrivate privacy, String path) const
+{
+    DownloadCenter::the().remember_save_directory(privacy, move(path));
+}
+
 bool Application::is_download_destination_reserved(StringView path) const
 {
     return DownloadCenter::the().reserves_destination(path);
@@ -996,7 +1011,10 @@ ErrorOr<bool> Application::enqueue_managed_download(u64 source_view_id, URL::URL
         directory = user_chosen_destination->dirname();
         relative_path = user_chosen_destination->basename();
     } else {
-        directory = Core::StandardPaths::downloads_directory();
+        // The streaming caller can wait for an asynchronous destination.
+        if (should_prompt_for_download(view->is_private()))
+            return false;
+        directory = TRY(download_directory(view->is_private()));
         relative_path = Web::sanitize_suggested_download_filename(suggested_filename).to_byte_string();
     }
     if (directory.is_empty() || relative_path.is_empty())

@@ -11,6 +11,7 @@
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/Appearance/EmojiPack.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
 
 #include <stdlib.h>
@@ -142,6 +143,26 @@ ErrorOr<LocalResource, ByteString> load_resource(URL::URL const& url)
     if (!resource_uri.has_value())
         return ByteString::formatted("No such resource: {}", url);
 
+    // Virtual sprite files reference individual indexed entries, never the complete pack.
+    constexpr auto pack_prefix = "resource://ladybird/about-pages/newtab/emoji-assets/pack/"sv;
+    StringView uri = *resource_uri;
+    if (uri.starts_with(pack_prefix)) {
+        auto name = uri.substring_view(pack_prefix.length());
+        if (name.length() > 5 && name.ends_with(".webp"sv)) {
+            auto index = name.substring_view(0, name.length() - 5).to_number<u32>(TrimWhitespace::No);
+            if (index.has_value() && *index < Appearance::bundled_emoji_pack_count()) {
+                auto bytes = Appearance::bundled_emoji_pack_image(*index);
+                if (!bytes.is_empty()) {
+                    return LocalResource {
+                        .data = TRY(copy_bytes(bytes)),
+                        .response_headers = HTTP::HeaderList::create({ { "Content-Type"sv, "image/webp"sv } }),
+                    };
+                }
+            }
+        }
+        return ByteString::formatted("No such emoji: {}", url);
+    }
+
     auto resource = Core::Resource::load_from_uri(*resource_uri);
     if (resource.is_error())
         return ByteString::formatted("{}", resource.error());
@@ -158,7 +179,13 @@ ErrorOr<LocalResource, ByteString> load_resource(URL::URL const& url)
         };
     }
 
-    auto data = TRY(copy_bytes(resource_value->data()));
+    auto bytes = resource_value->data();
+    ByteString effects;
+    if (uri == "resource://ladybird/about-pages/newtab/effects.js"sv) {
+        effects = StringView(bytes).replace("/* GRIBBLE_PACK_COUNT */ 0"sv, ByteString::number(Appearance::bundled_emoji_pack_count()), ReplaceMode::FirstOnly);
+        bytes = effects.bytes();
+    }
+    auto data = TRY(copy_bytes(bytes));
     auto response_headers = response_headers_for_resource(url.file_path(), data.size(), resource_value->modified_time());
     return LocalResource {
         .data = move(data),

@@ -30,6 +30,7 @@
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/TabModelSnapshot.h>
 #include <LibWebView/URL.h>
+#include <UI/Qt/AlbumCoverSwitcher.h>
 #include <UI/Qt/BookmarkStackImport.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/PairingClient.h>
@@ -136,6 +137,21 @@ static StringView hibernation_reason_for_user(WebView::TabHibernationPolicy::Rea
     if (reason == WebView::TabHibernationPolicy::Reason::IncompleteSignals || reason == WebView::TabHibernationPolicy::Reason::CaptureUnavailable)
         return "page has activity or state that cannot yet be saved safely"sv;
     return WebView::TabHibernationPolicy::reason_description(reason);
+}
+
+static bool stack_membership_matches(WebView::TabModelStackSnapshot const& snapshot, ReadonlySpan<WebView::LogicalTabIdentity> identities)
+{
+    if (snapshot.tabs.size() != identities.size())
+        return false;
+    HashMap<SessionTabId, WebView::LogicalTabIdentity> live;
+    for (auto const& identity : identities)
+        live.set(identity.tab_id, identity);
+    for (auto const& tab : snapshot.tabs) {
+        auto it = live.find(tab.identity.tab_id);
+        if (it == live.end() || it->value != tab.identity)
+            return false;
+    }
+    return true;
 }
 
 static bool normalize_root_pinned_tab_order(WebView::TabModelStackSnapshot& snapshot, Vector<RestoredSessionTab> const& native_tabs)
@@ -567,6 +583,14 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
             }
             if (delta.inserted.is_empty() && delta.removed.is_empty() && delta.moved.is_empty())
                 return;
+            if (m_tab_cycler_active && (!delta.removed.is_empty() || !delta.moved.is_empty())) {
+                // Keep the original order. Never admit newly opened tabs into this cycle.
+                m_tab_cycler_all_tabs.remove_all_matching([&](auto id) {
+                    auto const* record = session().tab_model().tab(id);
+                    return !record || record->window_id != m_logical_window_id;
+                });
+                refresh_tab_cycler_filter(m_tab_cycler_inactive_only);
+            }
             sync_session_tab_order();
         });
         if (observer.is_error())
@@ -1022,7 +1046,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         move_tab(from, to);
         // NB: The tab widget moved the tab before this, as it connected first.
         auto* tab = m_tabs_container->tab(to);
-        report_window_to_hub(tab && tab->is_loaded() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
+        report_window_to_hub(tab && tab->is_loaded() && tab->view().view_id() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
     });
     QObject::connect(m_tabs_container, &TabWidget::tabs_changed, this, [this] {
         report_window_to_hub();
@@ -1035,6 +1059,9 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
             create_new_tab((i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, TabLocation::end());
     }
     m_tabs_container->set_new_tab_action(Application::the().new_tab_action());
+    connect(m_tabs_container, &TabWidget::root_new_tab_requested, this, [this] {
+        open_new_tab(TabLocation::root_row());
+    });
     apply_tab_presentation_settings();
 
     auto* main_widget = new QWidget(this);
@@ -1230,10 +1257,7 @@ void BrowserWindow::initialize_ladybird_menu()
 
     m_ladybird_menu->addMenu(application.history_menu());
     m_ladybird_menu->addMenu(application.bookmarks_menu());
-    auto* downloads_action = add_menu_action(*m_ladybird_menu, "Downloads"sv, [this] {
-        toolbar().show_downloads_popover();
-    });
-    set_shortcut_hint(*downloads_action, *application.open_downloads_action());
+    m_ladybird_menu->addAction(application.open_downloads_action());
     m_ladybird_menu->addAction(application.open_extensions_action());
     m_ladybird_menu->addSeparator();
 
@@ -2043,6 +2067,11 @@ Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab
 
 Tab* BrowserWindow::try_new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab activate_tab, TabLocation location)
 {
+    // Hub-owned windows and non-replayable navigations take the live-view path.
+    // Explicit DevTools panels must also exist before they can be tiled.
+    if (activate_tab == Web::HTML::ActivateTab::No && url.scheme().is_one_of("http"sv, "https"sv, "file"sv)
+        && Application::background_tab_loader().should_defer(*this))
+        return try_create_deferred_tab(url, location);
     auto* tab = try_create_new_tab(activate_tab, location);
     if (!tab)
         return nullptr;
@@ -2054,6 +2083,34 @@ Tab* BrowserWindow::try_create_new_tab(Web::HTML::ActivateTab activate_tab, TabL
 {
     auto& tab = create_new_tab(activate_tab, location);
     return &tab;
+}
+
+// A strip button names a model parent. Project the active leaf onto this row,
+// so a nested selection anchors the insertion after its containing stack.
+size_t BrowserWindow::new_tab_row_index(Optional<WebView::StackId> parent) const
+{
+    auto const& model = session().tab_model();
+    auto siblings = model.children(m_logical_window_id, parent);
+    auto position = Application::settings().tab_settings().new_tab_position;
+    if (!m_current_tab || position == WebView::NewTabPosition::Last || position == WebView::NewTabPosition::StackRelated)
+        return siblings.size();
+
+    auto const* active = model.tab(m_current_tab->logical_tab_id());
+    if (!active || active->window_id != m_logical_window_id)
+        return siblings.size();
+    auto anchor = WebView::ModelItemId::tab(active->id);
+    for (auto ancestor : stack_ancestors(active->parent_stack)) {
+        if (parent == ancestor)
+            break;
+        anchor = WebView::ModelItemId::stack(ancestor);
+    }
+    auto index = siblings.find_first_index(anchor);
+    if (!index.has_value())
+        return siblings.size();
+    auto insertion = index.value() + 1;
+    while (insertion < siblings.size() && model.is_pinned(siblings[insertion]))
+        ++insertion;
+    return insertion;
 }
 
 BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placement(TabLocation location, Web::HTML::ActivateTab activate_tab)
@@ -2068,6 +2125,10 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
         .created_stack = {},
     };
 
+    if (location.kind() == TabLocation::Kind::RootRow) {
+        placement.sibling_index = new_tab_row_index({});
+        return placement;
+    }
     auto source_id = location.related_tab_id();
     if (!source_id.has_value() && location.kind() == TabLocation::Kind::AfterCurrentTab && m_current_tab)
         source_id = m_current_tab->logical_tab_id();
@@ -2148,7 +2209,9 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
             auto root_position = root_children.find_first_index(WebView::ModelItemId::stack(root_stack));
             if (root_position.has_value())
                 placement.sibling_index = root_position.value() + 1;
-            return placement;
+            // Continue through the same ordered burst and pinned-prefix rules
+            // as a related link opened inside its source stack.
+            return finish_related_tab_placement(placement, root_children, location, activate_tab);
         }
     }
 
@@ -2157,27 +2220,26 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
     auto source_position = siblings.find_first_index(WebView::ModelItemId::tab(source->id));
     if (source_position.has_value()) {
         placement.sibling_index = source_position.value() + 1;
-        // Keep a rapidly opened background burst in the order it was issued, even if another tab
-        // becomes selected before its next prepared navigation arrives.
-        if (activate_tab == Web::HTML::ActivateTab::No && location.kind() == TabLocation::Kind::RelatedTab) {
-            auto burst = placement.source_tab.has_value() ? m_background_tabs_from_related_tab.find(placement.source_tab.value()) : m_background_tabs_from_related_tab.end();
-            while (burst != m_background_tabs_from_related_tab.end() && !burst->value.is_empty()) {
-                auto last = burst->value.last();
-                if (model.tab(last)) {
-                    auto burst_position = siblings.find_first_index(WebView::ModelItemId::tab(last));
-                    if (burst_position.has_value())
-                        placement.sibling_index = burst_position.value() + 1;
-                    break;
-                }
-                burst->value.take_last();
+    }
+    return finish_related_tab_placement(placement, siblings, location, activate_tab);
+}
+
+BrowserWindow::TabInsertionPlacement BrowserWindow::finish_related_tab_placement(TabInsertionPlacement placement, Vector<WebView::ModelItemId> const& siblings, TabLocation location, Web::HTML::ActivateTab activate_tab)
+{
+    if (activate_tab == Web::HTML::ActivateTab::No && location.kind() == TabLocation::Kind::RelatedTab && placement.source_tab.has_value()) {
+        auto burst = m_background_tabs_from_related_tab.find(*placement.source_tab);
+        while (burst != m_background_tabs_from_related_tab.end() && !burst->value.is_empty()) {
+            auto index = siblings.find_first_index(WebView::ModelItemId::tab(burst->value.last()));
+            if (index.has_value() && index.value() >= placement.sibling_index) {
+                placement.sibling_index = index.value() + 1;
+                break;
             }
+            burst->value.take_last();
         }
     }
-
-    // New tabs belong after the pinned siblings, even in a sub-strip.
     size_t pinned_prefix = 0;
-    for (auto item : model.children(m_logical_window_id, placement.parent_stack)) {
-        if (!model.is_pinned(item))
+    for (auto item : siblings) {
+        if (!session().tab_model().is_pinned(item))
             break;
         ++pinned_prefix;
     }
@@ -2322,6 +2384,11 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
     auto location = Application::settings().tab_settings().duplicate_tab_position == WebView::DuplicateTabPosition::Last
         ? TabLocation::end()
         : TabLocation::after_related_tab(source_tab.logical_tab_id());
+    if (activate_tab == Web::HTML::ActivateTab::No && m_current_tab && fallback_url.scheme().is_one_of("http"sv, "https"sv, "file"sv)
+        && Application::background_tab_loader().should_defer(*this)) {
+        (void)try_create_deferred_tab(fallback_url, location, AK::move(history));
+        return;
+    }
     auto& duplicate = create_new_tab(activate_tab, location);
     duplicate.restore_native_session_history(AK::move(history), fallback_url);
 }
@@ -2411,6 +2478,7 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
 
     Optional<WebView::TabModelSnapshot> topology_snapshot;
     Optional<WebView::TabModelStackSnapshotTiling> restored_tiling;
+    bool stale_membership = false;
     bool protection_metadata_available = all_identities_available;
     if (all_identities_available && m_session_window_id.has_value()) {
         auto serialized = session().load_tab_model_stack_snapshot(*m_session_window_id);
@@ -2424,25 +2492,18 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
                 dbgln("Saved stack metadata is malformed or belongs to another native window");
             } else {
                 auto stack_snapshot = decoded.release_value();
-                auto matches_native_order = [&](WebView::TabModelStackSnapshot const& candidate) {
-                    auto saved_order = candidate.ordered_tab_ids();
-                    if (saved_order.is_error() || saved_order.value().size() != tabs.size())
-                        return false;
-                    for (size_t i = 0; i < tabs.size(); ++i) {
-                        if (saved_order.value()[i] != tabs[i].tab_id)
-                            return false;
-                    }
-                    return true;
-                };
-                auto original_saved_order = stack_snapshot.ordered_tab_ids();
-                bool original_snapshot_is_structurally_complete = !original_saved_order.is_error() && original_saved_order.value().size() == tabs.size();
-                bool exact_native_order = original_snapshot_is_structurally_complete && matches_native_order(stack_snapshot);
-                if (!exact_native_order && original_snapshot_is_structurally_complete && normalize_root_pinned_tab_order(stack_snapshot, tabs))
-                    exact_native_order = matches_native_order(stack_snapshot);
-                if (!exact_native_order) {
+                if (stack_snapshot.ordered_tab_ids().is_error()) {
                     protection_metadata_available = false;
-                    dbgln("Saved stack order does not match the native session tab order");
+                    dbgln("Saved stack tree is incomplete");
+                } else if (!stack_membership_matches(stack_snapshot, identities)) {
+                    // A stale tree must neither replace newer tabs nor disable all future saves.
+                    // Start from the native window and write its validated model after insertion.
+                    stale_membership = true;
                 } else {
+                    // An order-only difference is safe. sync_session_tab_order aligns the hosts.
+                    normalize_root_pinned_tab_order(stack_snapshot, tabs);
+                    if (stack_snapshot.tiling.has_value() && stack_snapshot.tiling->focused_tab != tabs[active_index].tab_id)
+                        stack_snapshot.tiling.clear();
 
                 // Stack IDs are model-global even though their persisted DTO is scoped to one window.
                 // Remap only collisions with stacks already restored in this process.
@@ -2559,6 +2620,7 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
     }
     auto inserted = model.insert_tree(tree.release_value());
     if (inserted.is_error() && topology_snapshot.has_value()) {
+        m_stack_protection_metadata_available = false;
         dbgln("Unable to restore saved stack metadata; restoring native tabs flat: {}", inserted.error());
         tree = make_tree(native_snapshot);
         if (tree.is_error()) {
@@ -2625,6 +2687,8 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
             }
         }
     }
+    if (stale_membership && m_stack_protection_metadata_available)
+        persist_tab_model_snapshot();
     if (!m_background_restore_queue.is_empty())
         schedule_background_restore_batch();
 }
@@ -2647,8 +2711,14 @@ void BrowserWindow::materialize_next_background_restore_batch()
         && m_background_restore_queue_cursor < m_background_restore_queue.size()) {
         auto tab_id = m_background_restore_queue[m_background_restore_queue_cursor++];
         auto* tab = tab_host_for_id(tab_id);
-        if (!tab)
+        if (!tab || tab->is_loaded())
             continue;
+        // Explicit lazy restore already bypasses this queue. Never schedule the
+        // remaining placeholders later just because capacity becomes available.
+        if (Application::background_tab_loader().should_defer(*this)) {
+            m_background_restore_queue_cursor = m_background_restore_queue.size();
+            break;
+        }
 
         m_background_restore_in_flight.set(tab_id, QPointer<Tab>(tab));
         QObject::connect(tab, &Tab::loaded, this, [this, tab_id] {
@@ -3035,12 +3105,21 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocat
 
 Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, TabNavigation> first_load, TabLocation location)
 {
+    auto* tab = try_create_deferred_tab(AK::move(first_load), location);
+    VERIFY(tab);
+    return *tab;
+}
+
+Tab* BrowserWindow::try_create_deferred_tab(Variant<URL::URL, TabNavigation> first_load, TabLocation location, Optional<WebView::SessionHistorySnapshot> history)
+{
     // NB: The first tab of a window becomes its current tab, which loads at once.
     if (!m_current_tab) {
-        auto& tab = create_new_tab(Web::HTML::ActivateTab::Yes, location);
+        auto* tab = try_create_new_tab(Web::HTML::ActivateTab::Yes, location);
+        if (!tab)
+            return nullptr;
         first_load.visit(
-            [&](URL::URL const& url) { tab.navigate(url); },
-            [&](TabNavigation& navigation) { tab.view().load(AK::move(navigation)); });
+            [&](URL::URL const& url) { tab->navigate(url); },
+            [&](TabNavigation& navigation) { tab->view().load(AK::move(navigation)); });
         return tab;
     }
 
@@ -3054,7 +3133,8 @@ Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, TabNavigation> first_l
     auto entry = history_entry_for_url(url);
     auto placement = resolve_tab_insertion_placement(location, Web::HTML::ActivateTab::No);
     auto id = create_logical_tab_record(url, url.serialize(), false, false, {}, nullptr, placement.parent_stack);
-    VERIFY(id.has_value());
+    if (!id.has_value())
+        return nullptr;
     complete_tab_insertion_placement(placement, *id);
     auto const& siblings = session().tab_model().children(m_logical_window_id, placement.parent_stack);
     MUST(session().tab_model().reorder(WebView::ModelItemId::tab(*id), min(placement.sibling_index, siblings.size() - 1)));
@@ -3067,6 +3147,11 @@ Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, TabNavigation> first_l
         .discarded_tab_state_id = {},
         .first_load = AK::move(first_load),
     };
+    if (history.has_value()) {
+        // A background history jump restores the chosen step, including after restart.
+        session().update_tab_state({ .tab_id = *id, .history = AK::move(history), .url = url });
+        deferred_tab.first_load = Empty {};
+    }
     auto& tab = *new Tab(this, AK::move(deferred_tab));
     m_logical_id_by_tab.set(&tab, *id);
     tab.set_logical_tab_id(*id);
@@ -3083,7 +3168,7 @@ Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, TabNavigation> first_l
     sync_session_tab_order();
     tab_title_changed(m_tabs_container->index_of(&tab), tab.title());
     tab_favicon_changed(m_tabs_container->index_of(&tab), tab.favicon());
-    return tab;
+    return &tab;
 }
 
 void BrowserWindow::initialize_tab(Tab* tab)
@@ -3890,10 +3975,11 @@ ErrorOr<WebView::SessionTabId> BrowserWindow::create_tab_in_stack(WebView::Stack
     if (!stack || stack->window_id != m_logical_window_id)
         return Error::from_string_literal("The stack is no longer available in this window");
     auto url = Application::settings().new_tab_page_url();
-    auto id = create_logical_tab_record(url, "New Tab"_string, false, false);
+    auto insertion = new_tab_row_index(stack_id);
+    auto id = create_logical_tab_record(url, "New Tab"_string, false, false, {}, nullptr, stack_id);
     if (!id.has_value())
         return Error::from_string_literal("Unable to add a tab to this stack");
-    auto moved = m_session->tab_model().move_items({ WebView::ModelItemId::tab(id.value()) }, m_logical_window_id, stack_id, m_session->tab_model().children(m_logical_window_id, stack_id).size());
+    auto moved = m_session->tab_model().reorder(WebView::ModelItemId::tab(id.value()), insertion);
     if (moved.is_error()) {
         Vector<WebView::SessionTabId> to_remove { id.value() };
         (void)m_session->tab_model().close_snapshot(to_remove);
@@ -3908,6 +3994,8 @@ ErrorOr<WebView::SessionTabId> BrowserWindow::create_tab_in_stack(WebView::Stack
     }
     (void)materialize_tab(id.value());
     persist_stack_mutation();
+    if (!activate && Application::background_tab_loader().should_defer(*this))
+        return id.value();
     auto* tab = try_materialize_tab(id.value());
     if (!tab)
         return Error::from_string_literal("Unable to create the new tab host");
@@ -5218,6 +5306,7 @@ Tab* BrowserWindow::try_materialize_tab(WebView::SessionTabId id)
         if (record->lifecycle == WebView::TabLifecycle::Failed)
             return nullptr;
         tab = &materialize_tab(id);
+        sync_session_tab_order();
     }
     if (!tab->is_loaded()) {
         if (!begin_tab_host_materialization(id))
@@ -6330,12 +6419,17 @@ void BrowserWindow::activate_tab(int index)
 bool BrowserWindow::activate_logical_tab(WebView::SessionTabId id)
 {
     auto const* record = session().tab_model().tab(id);
-    if (!record || record->window_id != m_logical_window_id)
+    if (!record || record->window_id != m_logical_window_id || !m_session_window_id.has_value() || hibernation_tab_is_blocked(id))
         return false;
 
-    auto* tab = try_materialize_tab(id);
-    if (!tab)
-        return false;
+    // Keep deferred loading inside set_current_tab's Hub reporting batch.
+    auto* tab = tab_host_for_id(id);
+    if (!tab) {
+        if (record->lifecycle == WebView::TabLifecycle::Failed)
+            return false;
+        tab = &materialize_tab(id);
+        sync_session_tab_order();
+    }
     set_current_tab(tab);
     return m_current_tab == tab;
 }
@@ -6409,62 +6503,12 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         return false;
     auto batch = batch_reports_to_hub();
     bool was_current = tab == m_current_tab;
-    Optional<WebView::SessionTabId> stack_sibling_activation;
-    auto const& model = session().tab_model();
-    auto const* closing_record = model.tab(*id);
+    auto const* closing_record = session().tab_model().tab(*id);
     auto affected_stack_ancestors = stack_ancestors(closing_record ? closing_record->parent_stack : Optional<WebView::StackId> {});
-    auto can_activate_candidate = [&](WebView::SessionTabId candidate) {
-        auto const* record = model.tab(candidate);
-        return candidate != *id && record && record->window_id == m_logical_window_id
-            && m_tabs_container->index_of(candidate).has_value() && !hibernation_tab_is_blocked(candidate);
-    };
-    Optional<WebView::SessionTabId> successor_activation;
-    if (was_current && tab->is_loaded() && tab->view().tab_successor().has_value()) {
-        auto successor = *tab->view().tab_successor();
-        for (int i = 0; i < tab_count(); ++i) {
-            if (auto* next = tab_at(i); next && next->last_view_id() == successor && can_activate_candidate(next->logical_tab_id())) {
-                successor_activation = next->logical_tab_id();
-                break;
-            }
-        }
-    }
-    Optional<WebView::SessionTabId> opener_activation;
-    if (was_current && Application::settings().tab_settings().activate_related_tab_on_close) {
-        if (auto opener = m_opener_by_tab.get(*id); opener.has_value() && can_activate_candidate(opener.value()))
-            opener_activation = opener.value();
-    }
-    if (was_current && Application::settings().tab_settings().activate_related_tab_on_close && closing_record && closing_record->parent_stack.has_value()) {
-        auto siblings = model.children(m_logical_window_id, closing_record->parent_stack);
-        auto closing_position = siblings.find_first_index(WebView::ModelItemId::tab(*id));
-        if (closing_position.has_value()) {
-            auto resolve_sibling = [&](WebView::ModelItemId sibling) -> Optional<WebView::SessionTabId> {
-                Optional<WebView::SessionTabId> candidate;
-                if (sibling.kind == WebView::ModelItemId::Kind::Tab) {
-                    candidate = sibling.value;
-                } else {
-                    auto preferred = model.preferred_descendant(WebView::StackId { sibling.value }, model.tab_count() + model.stack_count());
-                    if (!preferred.is_error() && preferred.value().has_value())
-                        candidate = preferred.value().value();
-                }
-                if (!candidate.has_value() || candidate.value() == *id)
-                    return {};
-                auto const* record = model.tab(candidate.value());
-                if (!record || record->window_id != m_logical_window_id || hibernation_tab_is_blocked(candidate.value()))
-                    return {};
-                return candidate;
-            };
-
-            // Stay in the selected stack when closing its active tail item. Try later siblings first,
-            // then earlier siblings; unusable/empty nested stacks do not pull selection out of scope.
-            for (size_t position = closing_position.value() + 1; position < siblings.size(); ++position) {
-                stack_sibling_activation = resolve_sibling(siblings[position]);
-                if (stack_sibling_activation.has_value())
-                    break;
-            }
-            for (size_t position = closing_position.value(); !stack_sibling_activation.has_value() && position > 0; --position)
-                stack_sibling_activation = resolve_sibling(siblings[position - 1]);
-        }
-    }
+    // Resolve the successor while the original stack and its ancestors still exist.
+    Optional<WebView::SessionTabId> return_target;
+    if (was_current)
+        return_target = close_return_target(*tab, affected_stack_ancestors);
     if (auto result = session().tab_closed({
             .tab_id = *id,
             .closed_at = UnixDateTime::now(),
@@ -6507,49 +6551,12 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
         hub->async_closed_tabs_changed();
 
-    if (was_current && tab_count() > 0) {
-        Optional<WebView::SessionTabId> fallback_activation;
-        auto const& tab_settings = Application::settings().tab_settings();
-        if (tab_settings.close_tab_activation_policy == WebView::CloseTabActivationPolicy::RecentlyUsed) {
-            for (auto it = m_recently_used_tab_ids.rbegin(); it != m_recently_used_tab_ids.rend(); ++it) {
-                if (can_activate_candidate(*it)) {
-                    fallback_activation = *it;
-                    break;
-                }
-            }
-        } else {
-            auto scan_direction = tab_settings.close_tab_activation_policy == WebView::CloseTabActivationPolicy::RightInTabOrder ? 1 : -1;
-            auto start = clamp(index, 0, tab_count());
-            for (int step = 0; step < tab_count() && !fallback_activation.has_value(); ++step) {
-                auto candidate_index = scan_direction > 0 ? start + step : start - 1 - step;
-                if (candidate_index < 0 || candidate_index >= tab_count())
-                    continue;
-                auto candidate_id = tab_id_at_index(candidate_index);
-                if (candidate_id.has_value() && can_activate_candidate(candidate_id.value()))
-                    fallback_activation = candidate_id.value();
-            }
-            if (!fallback_activation.has_value()) {
-                for (int step = 0; step < tab_count(); ++step) {
-                    auto candidate_index = scan_direction > 0 ? index - 1 - step : index + step;
-                    if (candidate_index < 0 || candidate_index >= tab_count())
-                        continue;
-                    auto candidate_id = tab_id_at_index(candidate_index);
-                    if (candidate_id.has_value() && can_activate_candidate(candidate_id.value())) {
-                        fallback_activation = candidate_id.value();
-                        break;
-                    }
-                }
-            }
-        }
-        auto chosen = successor_activation.has_value() ? successor_activation : opener_activation.has_value() ? opener_activation : stack_sibling_activation.has_value() ? stack_sibling_activation
-                                                                                                               : fallback_activation;
-        auto replacement_index = chosen.has_value() ? m_tabs_container->index_of(chosen.value()) : Optional<int> {};
-        if (replacement_index.has_value())
-            activate_tab(replacement_index.value());
-        else
-            this->activate_tab(min(index, tab_count() - 1));
+    if (was_current && (tab_count() > 0 || return_target.has_value())) {
+        if (return_target.has_value() && can_switch_to_tab(*return_target))
+            activate_logical_tab(*return_target);
+        if (!m_current_tab)
+            activate_previous_usable_tab();
     }
-
     m_opener_by_tab.remove(*id);
     m_background_tabs_from_related_tab.remove(*id);
     m_recently_used_tab_ids.remove_all_matching([&](auto candidate) { return candidate == *id; });
@@ -6820,12 +6827,9 @@ void BrowserWindow::register_window_with_session_store()
     m_logical_window_id = session_window_id.release_value();
 }
 
-void BrowserWindow::sync_session_tab_order()
+Vector<WebView::SessionTabId> BrowserWindow::model_tab_order() const
 {
-    if (!m_session_window_id.has_value())
-        return;
-
-    auto& model = session().tab_model();
+    auto const& model = session().tab_model();
     Vector<SessionTabId> modeled_order;
     modeled_order.ensure_capacity(tab_count());
     auto append_children = [&](auto&& self, Optional<WebView::StackId> parent_stack) -> void {
@@ -6838,6 +6842,14 @@ void BrowserWindow::sync_session_tab_order()
         }
     };
     append_children(append_children, {});
+    return modeled_order;
+}
+
+void BrowserWindow::sync_session_tab_order()
+{
+    if (!m_session_window_id.has_value())
+        return;
+    auto modeled_order = model_tab_order();
     if (modeled_order.size() != static_cast<size_t>(tab_count()))
         return;
 
@@ -6891,7 +6903,7 @@ void BrowserWindow::report_window_to_hub(Optional<u64> moved_view_id)
     report.view_ids.ensure_capacity(count);
     for (size_t i = 0; i < count; ++i) {
         auto* tab = m_tabs_container->tab(static_cast<int>(i));
-        report.view_ids.unchecked_append(tab && tab->is_loaded() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
+        report.view_ids.unchecked_append(tab && tab->is_loaded() && tab->view().view_id() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
     }
     if (auto index = m_current_tab ? m_tabs_container->index_of(m_current_tab) : -1; index >= 0 && static_cast<size_t>(index) < count)
         report.current_index = static_cast<u32>(index);
@@ -8195,9 +8207,6 @@ void BrowserWindow::move_focus_between_chrome_and_page()
 
 void BrowserWindow::open_next_tab()
 {
-    if (tab_count() <= 1)
-        return;
-
     if (m_tab_cycler_active) {
         advance_tab_cycler(1);
         return;
@@ -8213,9 +8222,6 @@ void BrowserWindow::open_next_tab()
 
 void BrowserWindow::open_previous_tab()
 {
-    if (tab_count() <= 1)
-        return;
-
     if (m_tab_cycler_active) {
         advance_tab_cycler(-1);
         return;
@@ -8229,89 +8235,144 @@ void BrowserWindow::open_previous_tab()
     cycle_tab(-1);
 }
 
-void BrowserWindow::cycle_tab(int direction)
+bool BrowserWindow::can_switch_to_tab(Tab const& tab) const
 {
-    auto current_index = current_tab_index();
-    if (current_index < 0 || tab_count() <= 1)
-        return;
-    if (Application::settings().tab_settings().cycle_order != WebView::TabCycleOrder::RecentlyUsed) {
-        auto next_index = current_index + direction;
-        if (next_index < 0)
-            next_index = tab_count() - 1;
-        else if (next_index >= tab_count())
-            next_index = 0;
-        activate_tab(next_index);
-        return;
+    auto id = tab.session_tab_id();
+    if (!id.has_value() || tab.has_pending_close_request())
+        return false;
+    auto const* record = session().tab_model().tab(*id);
+    if (!record || record->window_id != m_logical_window_id || record->lifecycle == WebView::TabLifecycle::Failed || record->lifecycle == WebView::TabLifecycle::Hibernating)
+        return false;
+    if (m_hibernation_operation_pending && m_hibernation_operation_tab_id == *id)
+        return false;
+    return !tab.is_loaded() || tab.view().hibernation_status() == Hub::HibernationStatus::Idle;
+}
+
+bool BrowserWindow::can_switch_to_tab(WebView::SessionTabId id) const
+{
+    if (auto* tab = tab_host_for_id(id))
+        return can_switch_to_tab(*tab);
+    auto const* record = session().tab_model().tab(id);
+    return record && record->window_id == m_logical_window_id && (record->lifecycle == WebView::TabLifecycle::Dormant || record->lifecycle == WebView::TabLifecycle::Hibernated);
+}
+
+Vector<WebView::SessionTabId> BrowserWindow::ordered_tab_ids(bool recently_used, Optional<WebView::SessionTabId> anchor) const
+{
+    // A restored row need not have a QWidget yet. Scan the hosts just once,
+    // then filter the model order without materializing any missing rows.
+    HashTable<WebView::SessionTabId> blocked;
+    for (int index = 0; index < tab_count(); ++index) {
+        auto* tab = tab_at(index);
+        if (tab && !can_switch_to_tab(*tab))
+            blocked.set(tab->logical_tab_id());
+    }
+    auto const& model = session().tab_model();
+    auto ids = model_tab_order();
+    ids.remove_all_matching([&](auto id) {
+        auto const* record = model.tab(id);
+        return anchor != id && (blocked.contains(id) || !record || record->lifecycle == WebView::TabLifecycle::Failed || record->lifecycle == WebView::TabLifecycle::Hibernating);
+    });
+    if (!recently_used)
+        return ids;
+
+    HashMap<WebView::SessionTabId, size_t> positions;
+    for (size_t i = 0; i < ids.size(); ++i)
+        positions.set(ids[i], i);
+
+    // Committed activations have an exact order even when several share a
+    // timestamp. Use the saved time and then strip order for restored tabs.
+    HashMap<WebView::SessionTabId, size_t> recency;
+    for (size_t i = 0; i < m_recently_used_tab_ids.size(); ++i)
+        recency.set(m_recently_used_tab_ids[i], i + 1);
+    quick_sort(ids, [&](auto left, auto right) {
+        auto left_rank = recency.get(left).value_or(0);
+        auto right_rank = recency.get(right).value_or(0);
+        if (left_rank != right_rank)
+            return left_rank > right_rank;
+        auto left_time = model.tab(left)->last_active;
+        auto right_time = model.tab(right)->last_active;
+        if (left_time != right_time)
+            return left_time > right_time;
+        return positions.get(left).value() < positions.get(right).value();
+    });
+    return ids;
+}
+
+Optional<WebView::SessionTabId> BrowserWindow::close_return_target(Tab const& closing, Vector<WebView::StackId> const& ancestors) const
+{
+    if (closing.is_loaded() && closing.view().tab_successor().has_value()) {
+        auto successor = *closing.view().tab_successor();
+        for (int i = 0; i < tab_count(); ++i) {
+            auto* tab = tab_at(i);
+            if (tab && tab != &closing && tab->last_view_id() == successor && can_switch_to_tab(*tab))
+                return tab->logical_tab_id();
+        }
     }
 
-    Vector<WebView::SessionTabId> ids;
-    for (int index = 0; index < tab_count(); ++index) {
-        if (auto id = tab_id_at_index(index); id.has_value())
-            ids.append(id.value());
-    }
-    if (ids.is_empty())
-        return;
-    quick_sort(ids, [this](auto left, auto right) {
-        auto const* left_record = session().tab_model().tab(left);
-        auto const* right_record = session().tab_model().tab(right);
-        if (!left_record || !right_record)
-            return left < right;
-        if (left_record->last_active == right_record->last_active)
-            return left < right;
-        return left_record->last_active > right_record->last_active;
-    });
-    auto current_id = tab_id_at_index(current_index);
-    if (!current_id.has_value())
-        return;
-    auto current = ids.find_first_index(current_id.value());
-    if (!current.has_value())
-        return;
-    auto next = direction > 0
-        ? (current.value() + 1) % ids.size()
-        : (current.value() == 0 ? ids.size() - 1 : current.value() - 1);
-    for (size_t attempt = 0; attempt < ids.size(); ++attempt) {
-        if (auto index = m_tabs_container->index_of(ids[next]); index.has_value()) {
-            activate_tab(*index);
+    auto const& settings = Application::settings().tab_settings();
+    auto const& model = session().tab_model();
+    auto related = settings.activate_related_tab_on_close;
+    auto opener = m_opener_by_tab.get(closing.logical_tab_id());
+    auto policy = settings.close_tab_activation_policy;
+
+    // The first candidate in policy order wins within its scope. An opener
+    // can override that order, but never a nearer group. Resolve collapsed
+    // stacks by logical descendants without loading them.
+    Optional<WebView::SessionTabId> best;
+    auto best_scope = ancestors.size() + 1;
+    auto consider = [&](WebView::SessionTabId id) {
+        if (id == closing.logical_tab_id())
             return;
+        size_t scope = ancestors.size();
+        if (related && !ancestors.is_empty()) {
+            for (auto parent : stack_ancestors(model.tab(id)->parent_stack)) {
+                if (auto common = ancestors.find_first_index(parent); common.has_value()) {
+                    scope = common.value();
+                    break;
+                }
+            }
         }
-        next = direction > 0 ? (next + 1) % ids.size() : (next == 0 ? ids.size() - 1 : next - 1);
+        if (scope < best_scope || (scope == best_scope && related && opener == id)) {
+            best_scope = scope;
+            best = id;
+        }
+    };
+
+    if (policy == WebView::CloseTabActivationPolicy::RecentlyUsed) {
+        for (auto id : ordered_tab_ids(true))
+            consider(id);
+    } else {
+        auto ids = ordered_tab_ids(false, closing.logical_tab_id());
+        auto index = ids.find_first_index(closing.logical_tab_id());
+        if (!index.has_value())
+            return {};
+        auto direction = policy == WebView::CloseTabActivationPolicy::RightInTabOrder ? 1 : -1;
+        for (auto step : { direction, -direction }) {
+            for (int i = static_cast<int>(*index) + step; i >= 0 && static_cast<size_t>(i) < ids.size(); i += step)
+                consider(ids[i]);
+        }
     }
+    return best;
+}
+
+void BrowserWindow::cycle_tab(int direction)
+{
+    auto ids = ordered_tab_ids(Application::settings().tab_settings().cycle_order == WebView::TabCycleOrder::RecentlyUsed);
+    if (!m_current_tab || ids.is_empty())
+        return;
+    auto current = ids.find_first_index(m_current_tab->logical_tab_id());
+    auto index = current.value_or(direction > 0 ? ids.size() - 1 : 0);
+    auto next = direction > 0 ? (index + 1) % ids.size() : (index == 0 ? ids.size() - 1 : index - 1);
+    if (ids[next] != m_current_tab->logical_tab_id())
+        activate_logical_tab(ids[next]);
 }
 
 void BrowserWindow::activate_previous_usable_tab()
 {
-    auto current_id = m_current_tab ? Optional<WebView::SessionTabId> { m_current_tab->logical_tab_id() } : Optional<WebView::SessionTabId> {};
-    auto try_activate = [&](WebView::SessionTabId id) {
-        if (current_id.has_value() && id == current_id.value())
-            return false;
-        auto const* record = session().tab_model().tab(id);
-        auto index = m_tabs_container->index_of(id);
-        if (!record || record->window_id != m_logical_window_id || record->lifecycle == WebView::TabLifecycle::Failed
-            || !index.has_value() || hibernation_tab_is_blocked(id))
-            return false;
-        activate_tab(*index);
-        return m_current_tab && m_current_tab->logical_tab_id() == id;
-    };
-    for (size_t index = m_recently_used_tab_ids.size(); index > 0; --index) {
-        if (try_activate(m_recently_used_tab_ids[index - 1]))
-            return;
-    }
-    Vector<WebView::SessionTabId> candidates;
-    for (int index = 0; index < tab_count(); ++index) {
-        if (auto id = tab_id_at_index(index); id.has_value())
-            candidates.append(id.value());
-    }
-    quick_sort(candidates, [this](auto left, auto right) {
-        auto const* left_record = session().tab_model().tab(left);
-        auto const* right_record = session().tab_model().tab(right);
-        if (!left_record || !right_record)
-            return left < right;
-        if (left_record->last_active == right_record->last_active)
-            return left < right;
-        return left_record->last_active > right_record->last_active;
-    });
-    for (auto id : candidates) {
-        if (try_activate(id))
+    for (auto id : ordered_tab_ids(true)) {
+        if (m_current_tab && m_current_tab->logical_tab_id() == id)
+            continue;
+        if (activate_logical_tab(id))
             return;
     }
 }
@@ -8320,25 +8381,9 @@ void BrowserWindow::begin_tab_cycler(int direction)
 {
     auto const& settings = Application::settings().tab_settings();
     m_tab_cycler_snapshot.clear();
-    m_tab_cycler_all_tabs.clear();
-    for (int index = 0; index < tab_count(); ++index) {
-        if (auto id = tab_id_at_index(index); id.has_value())
-            m_tab_cycler_all_tabs.append(id.value());
-    }
+    m_tab_cycler_all_tabs = ordered_tab_ids(settings.cycle_order == WebView::TabCycleOrder::RecentlyUsed);
     if (m_tab_cycler_all_tabs.size() < 2)
         return;
-
-    if (settings.cycle_order == WebView::TabCycleOrder::RecentlyUsed) {
-        quick_sort(m_tab_cycler_all_tabs, [this](auto left, auto right) {
-            auto const* left_record = session().tab_model().tab(left);
-            auto const* right_record = session().tab_model().tab(right);
-            if (!left_record || !right_record)
-                return left < right;
-            if (left_record->last_active == right_record->last_active)
-                return left < right;
-            return left_record->last_active > right_record->last_active;
-        });
-    }
 
     auto modifiers = QGuiApplication::keyboardModifiers();
     m_tab_cycler_modifier = modifiers.testFlag(Qt::MetaModifier) ? Qt::MetaModifier : Qt::ControlModifier;
@@ -8397,6 +8442,24 @@ void BrowserWindow::begin_tab_cycler(int direction)
         inactive_only->setAccessibleDescription(QObject::tr("Filters by saved last-active time. Sleeping tabs are not loaded."));
         layout->addWidget(inactive_only);
         layout->addWidget(list);
+        auto* covers = new AlbumCoverSwitcher(popup);
+        covers->hide();
+        covers->loaded_view = [this](WebView::SessionTabId id) -> WebContentView* {
+            auto* tab = tab_host_for_id(id);
+            return tab && tab->is_loaded() ? &tab->view() : nullptr;
+        };
+        covers->on_step = [this](int step) {
+            if (m_tab_cycler_active && !m_tab_cycler_snapshot.is_empty())
+                advance_tab_cycler(step);
+        };
+        covers->on_choose = [this](WebView::SessionTabId id) {
+            if (!m_tab_cycler_active || !m_tab_cycler_snapshot.contains_slow(id) || !can_switch_to_tab(id))
+                return;
+            m_tab_cycler_current = id;
+            finish_tab_cycler(true);
+        };
+        layout->addWidget(covers, 1);
+        m_tab_cycler_covers = covers;
         auto* status = new QLabel(popup);
         status->setObjectName("TabCyclerStatus");
         status->setWordWrap(true);
@@ -8525,12 +8588,13 @@ void BrowserWindow::position_tab_cycler_popup()
     if (bounds.isEmpty())
         return;
 
-    auto max_width = min(640, bounds.width());
+    bool album = m_tab_cycler_covers && !m_tab_cycler_covers->isHidden();
+    auto max_width = min(album ? 880 : 640, bounds.width());
     auto max_height = min(max(260, height() * 2 / 3), bounds.height());
     m_tab_cycler_popup->setMinimumSize(min(360, max_width), min(200, max_height));
     m_tab_cycler_popup->setMaximumSize(max_width, max_height);
     m_tab_cycler_popup->adjustSize();
-    auto popup_size = m_tab_cycler_popup->size().boundedTo(bounds.size());
+    auto popup_size = album ? QSize(max_width, min(max_height, 470)) : m_tab_cycler_popup->size().boundedTo(bounds.size());
     popup_size = popup_size.expandedTo(QSize(min(360, bounds.width()), min(200, bounds.height())));
     m_tab_cycler_popup->resize(popup_size);
     m_tab_cycler_popup->move(bounds.center() - QPoint { popup_size.width() / 2, popup_size.height() / 2 });
@@ -8540,6 +8604,7 @@ void BrowserWindow::refresh_tab_cycler_filter(bool only_inactive)
 {
     m_tab_cycler_inactive_only = only_inactive;
     auto previous = m_tab_cycler_current;
+    auto old_index = previous.has_value() ? m_tab_cycler_snapshot.find_first_index(*previous) : Optional<size_t> {};
     m_tab_cycler_snapshot.clear();
     auto now_ms = UnixDateTime::now().milliseconds_since_epoch();
     auto inactive_threshold_ms = static_cast<i64>(Application::settings().tab_settings().inactive_tab_days) * 24 * 60 * 60 * 1000;
@@ -8555,7 +8620,7 @@ void BrowserWindow::refresh_tab_cycler_filter(bool only_inactive)
     if (previous.has_value() && m_tab_cycler_snapshot.contains_slow(previous.value())) {
         m_tab_cycler_current = previous;
     } else if (!m_tab_cycler_snapshot.is_empty()) {
-        m_tab_cycler_current = m_tab_cycler_snapshot.first();
+        m_tab_cycler_current = m_tab_cycler_snapshot[min(old_index.value_or(0), m_tab_cycler_snapshot.size() - 1)];
     } else {
         m_tab_cycler_current.clear();
     }
@@ -8576,8 +8641,7 @@ void BrowserWindow::advance_tab_cycler(int direction)
         else
             index = index == 0 ? m_tab_cycler_snapshot.size() - 1 : index - 1;
         auto id = m_tab_cycler_snapshot[index];
-        auto const* record = session().tab_model().tab(id);
-        if (record && record->window_id == m_logical_window_id) {
+        if (can_switch_to_tab(id)) {
             m_tab_cycler_current = id;
             update_tab_cycler();
             return;
@@ -8594,6 +8658,10 @@ void BrowserWindow::rebuild_tab_cycler_list()
     m_tab_cycler_list->clear();
     m_tab_cycler_row_by_id.clear();
     auto const& settings = Application::settings().tab_settings();
+    if (settings.cycler_presentation == WebView::TabCyclerPresentation::AlbumCover) {
+        update_tab_cycler();
+        return;
+    }
     auto now_ms = UnixDateTime::now().milliseconds_since_epoch();
     auto inactive_threshold_ms = static_cast<i64>(settings.inactive_tab_days) * 24 * 60 * 60 * 1000;
     for (auto id : m_tab_cycler_snapshot) {
@@ -8649,11 +8717,59 @@ void BrowserWindow::update_tab_cycler()
         return;
     QSignalBlocker block_list_signals(m_tab_cycler_list);
     auto const& settings = Application::settings().tab_settings();
+    if (!settings.show_tab_cycler)
+        return;
     bool no_results = m_tab_cycler_snapshot.is_empty();
     m_tab_cycler_status->setText(no_results
             ? QObject::tr("No tabs have been inactive for at least %1 days.").arg(static_cast<int>(settings.inactive_tab_days))
             : QObject::tr("%1 tabs in this window").arg(static_cast<qulonglong>(m_tab_cycler_snapshot.size())));
     m_tab_cycler_status->setVisible(no_results);
+    bool album = settings.cycler_presentation == WebView::TabCyclerPresentation::AlbumCover;
+    m_tab_cycler_list->setVisible(!album);
+    m_tab_cycler_covers->setVisible(album && !no_results);
+    if (album) {
+        m_tab_cycler_preview->hide();
+        auto index = m_tab_cycler_current.has_value() ? m_tab_cycler_snapshot.find_first_index(*m_tab_cycler_current) : Optional<size_t> {};
+        if (!index.has_value()) {
+            m_tab_cycler_covers->clear();
+            return;
+        }
+        int selected = static_cast<int>(*index);
+        int count = static_cast<int>(m_tab_cycler_snapshot.size());
+        QList<AlbumCoverSwitcher::Cover> covers;
+        // Reserve the extra slot on the right for even counts, avoiding duplicate IDs.
+        for (int offset = -min(2, (count - 1) / 2); offset <= min(2, count / 2); ++offset) {
+            auto id = m_tab_cycler_snapshot[(selected + count + offset) % count];
+            auto const* record = session().tab_model().tab(id);
+            if (!record || record->window_id != m_logical_window_id)
+                continue;
+            auto title = qstring_from_ak_string(record->display_title_override.value_or(record->title));
+            QStringList details;
+            if (record->url.host().has_value())
+                details.append(qstring_from_ak_string(record->url.serialized_host()));
+            if (record->parent_stack.has_value()) {
+                if (auto const* stack = session().tab_model().stack(*record->parent_stack))
+                    details.append(stack->name.is_empty() ? tr("Unnamed stack") : qstring_from_ak_string(stack->name));
+            }
+            auto* tab = tab_host_for_id(id);
+            bool loaded = tab && tab->is_loaded();
+            if (record->muted || (loaded && (tab->view().audio_policy_suppressed() || tab->view().page_mute_state() == Web::HTML::MuteState::Muted)))
+                details.append(tr("Muted"));
+            else if (loaded && tab->view().is_playing_audio())
+                details.append(tr("Playing audio"));
+            if (!loaded)
+                details.append(tr("Unloaded"));
+            covers.append(AlbumCoverSwitcher::Cover {
+                .id = id,
+                .offset = offset,
+                .icon = m_tab_favicons.get(id).value_or(m_tab_favicon_fallback),
+                .title = title.isEmpty() ? tr("Untitled tab") : title,
+                .detail = details.join(QStringLiteral(" · ")),
+            });
+        }
+        m_tab_cycler_covers->set_covers(AK::move(covers), selected + 1, count);
+        return;
+    }
     Optional<int> selected_row;
     if (m_tab_cycler_current.has_value()) {
         if (auto row = m_tab_cycler_row_by_id.get(m_tab_cycler_current.value()); row.has_value())
@@ -8702,15 +8818,10 @@ void BrowserWindow::finish_tab_cycler(bool commit)
         m_tab_cycler_popup->hide();
     if (m_tab_cycler_list)
         m_tab_cycler_list->clear();
-    if (!commit || !target.has_value())
-        return;
-    for (int index = 0; index < tab_count(); ++index) {
-        auto id = tab_id_at_index(index);
-        if (id.has_value() && id.value() == target.value()) {
-            activate_tab(index);
-            return;
-        }
-    }
+    if (m_tab_cycler_covers)
+        m_tab_cycler_covers->clear();
+    if (commit && target.has_value() && can_switch_to_tab(*target))
+        activate_logical_tab(*target);
 }
 
 void BrowserWindow::show_find_in_page()
@@ -8864,10 +8975,29 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);
     if (m_tab_cycler_active) {
+        // Keep cycler navigation ahead of page and window shortcuts while Ctrl is held.
+        if (event->type() == QEvent::ShortcutOverride) {
+            auto key = static_cast<QKeyEvent const&>(*event).key();
+            if (key == Qt::Key_Escape || (m_tab_cycler_covers && m_tab_cycler_covers->isVisible()
+                    && (key == Qt::Key_Left || key == Qt::Key_Right || key == Qt::Key_Return || key == Qt::Key_Enter))) {
+                event->accept();
+                return true;
+            }
+        }
         if (event->type() == QEvent::WindowDeactivate && widget == this) {
             finish_tab_cycler(false);
         } else if (event->type() == QEvent::KeyRelease || event->type() == QEvent::KeyPress) {
             auto const& key = static_cast<QKeyEvent const&>(*event);
+            if (event->type() == QEvent::KeyPress && m_tab_cycler_covers && m_tab_cycler_covers->isVisible()) {
+                if (key.key() == Qt::Key_Left || key.key() == Qt::Key_Right) {
+                    advance_tab_cycler(key.key() == Qt::Key_Left ? -1 : 1);
+                    return true;
+                }
+                if (key.key() == Qt::Key_Return || key.key() == Qt::Key_Enter) {
+                    finish_tab_cycler(true);
+                    return true;
+                }
+            }
             auto modifier_key = m_tab_cycler_modifier == Qt::MetaModifier ? Qt::Key_Meta : Qt::Key_Control;
             if (event->type() == QEvent::KeyRelease && key.key() == modifier_key && !key.isAutoRepeat()) {
                 finish_tab_cycler(true);

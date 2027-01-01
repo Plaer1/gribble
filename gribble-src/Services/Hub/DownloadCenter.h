@@ -7,14 +7,17 @@
 #pragma once
 
 #include <AK/Function.h>
-#include <AK/RefPtr.h>
-#include <LibCore/Timer.h>
-#include <AK/JsonObject.h>
-#include <AK/JsonArray.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
+#include <AK/OwnPtr.h>
+#include <AK/RefPtr.h>
 #include <AK/Vector.h>
+#include <Hub/DownloadPreferences.h>
+#include <LibCore/Timer.h>
+#include <LibTorrent/TorrentEngine.h>
 #include <LibWebView/FileDownloader.h>
 
 namespace Hub {
@@ -30,6 +33,8 @@ public:
     static DownloadCenter& the();
 
     void initialize_after_connection();
+    DownloadPreferences const& preferences_for(WebView::IsPrivate) const;
+    void remember_save_directory(WebView::IsPrivate, String);
     void flush_before_shutdown();
     JsonValue request(JsonObject const&, View const&);
     void did_download_change(WebView::FileDownloader::Download const&);
@@ -41,7 +46,7 @@ public:
 private:
     DownloadCenter();
 
-    struct Preferences {
+    struct Preferences : DownloadPreferences {
         u32 global_limit { 4 };
         u32 per_host_limit { 2 };
         bool start_paused { false };
@@ -76,7 +81,23 @@ private:
         u32 toolbar_popover_height { 0 };
     };
 
+    struct Torrent {
+        AK_ALLOC_WITH_KMALLOC;
+        // The source may contain tracker credentials. Never include it in UI snapshots or exports.
+        String source;
+        JsonArray selection;
+        JsonObject details;
+        String token;
+        bool did_notify { false };
+        bool can_recheck { false };
+        bool paused_in_engine { false };
+        MonotonicTime next_checkpoint;
+    };
     struct Job {
+        OwnPtr<Torrent> torrent;
+        bool transferring() const { return state == "running"sv || state == "checking"sv || state == "resolving"sv; }
+        bool active() const { return transferring() || state == "seeding"sv; }
+        bool completed() const { return state == "complete"sv || state == "seeding"sv; }
         String id;
         WebView::IsPrivate is_private { WebView::IsPrivate::No };
         URL::URL url;
@@ -96,7 +117,39 @@ private:
         bool may_replace_destination { false };
     };
 
-    JsonValue make_snapshot(WebView::IsPrivate) const;
+    struct Preview {
+        u64 view_id;
+        String source;
+        MonotonicTime expires;
+    };
+    struct TorrentSession {
+        GribbleTorrentEngine* engine { nullptr };
+        HashMap<String, Preview> previews;
+        ~TorrentSession();
+        void reset();
+        JsonObject call(StringView op, String const& token, JsonObject options = {});
+        void release(Torrent&);
+    };
+    static bool valid_torrent_source(StringView);
+    static bool valid_torrent_identity(JsonObject const&);
+    static bool is_absolute_download_path(StringView);
+    static ErrorOr<ByteString> canonical_download_directory(StringView);
+    static bool is_safe_relative_path(StringView);
+    static bool is_job_destination_still_safe(StringView root, StringView relative_path, StringView expected_destination);
+    JsonObject torrent_request(String const& operation, JsonObject const&, View const&);
+    TorrentSession& torrents(WebView::IsPrivate);
+    void update_torrent_settings(WebView::IsPrivate);
+    void start_torrent(Job&);
+    void tick_torrents();
+    void checkpoint_torrents_before_shutdown();
+    void ensure_torrent_timer();
+    bool stop_torrent(Job&, StringView action);
+    void fail_torrent(Job&, String const&);
+    void transfer_torrent(Job&);
+
+    Vector<size_t> ordered_job_indexes(WebView::IsPrivate) const;
+    JsonObject toolbar_summary(WebView::IsPrivate) const;
+    JsonValue make_snapshot(WebView::IsPrivate, bool compact = false) const;
     ErrorOr<void> load_persistent_state();
     ErrorOr<void> persist_normal_state() const;
     void pump(WebView::IsPrivate);
@@ -119,6 +172,9 @@ private:
     Optional<u64> m_private_session_id;
     String m_state_path;
     ChangeCallback m_on_change;
+    TorrentSession m_normal_torrents;
+    TorrentSession m_private_torrents;
+    RefPtr<Core::Timer> m_torrent_timer;
     RefPtr<Core::Timer> m_change_timer;
     RefPtr<Core::Timer> m_persist_timer;
     bool m_normal_persist_pending { false };

@@ -5,7 +5,7 @@
 
 // The browser loads this entry point with the background modules in an isolated world.
 // The asset callback reads only bundled emoji artwork and is scoped to this controller.
-function createWebsiteBackground(loadEmojiAsset) {
+function createWebsiteBackground(loadEmojiAsset, emojiPackCount) {
     let host = null;
     let surface = null;
     let effect = null;
@@ -80,7 +80,7 @@ function createWebsiteBackground(loadEmojiAsset) {
                 effect.syncActivity();
             } else {
                 effect = createDashboardEffect({
-                    host: surface, preferences, loadEmojiImage, useWidgetObstacles: false,
+                    host: surface, preferences, loadEmojiImage, emojiPackCount, useWidgetObstacles: false,
                     matchMedia: query => query === "(prefers-reduced-motion: reduce)" ? reducedMotion : window.matchMedia(query),
                 });
             }

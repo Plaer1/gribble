@@ -12,7 +12,7 @@ Type=Application
 Categories=Network;WebBrowser;
 Keywords=Gribble;Qt;KDE;
 StartupNotify=false
-MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;application/x-bittorrent;x-scheme-handler/magnet;
 Actions=new-window;new-private-window;
 X-Purism-FormFactor=Workstation;
 

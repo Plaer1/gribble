@@ -59,6 +59,9 @@ ExternalURLAction ExternalURLRequestPolicy::decide(URL::URL const& url, bool has
         && m_request_allowance->expected_url != url)
         return ExternalURLAction::Block;
 
+    if (url.scheme() == "magnet"sv && !has_transient_activation && m_request_allowance->source == ExternalURLRequestSource::Page)
+        return ExternalURLAction::Block;
+
     // Don't prompt when the user activated a mailto: link. This matches other browsers.
     if (url.scheme() == "mailto"sv
         && (has_transient_activation || m_request_allowance->source == ExternalURLRequestSource::BrowserUI))

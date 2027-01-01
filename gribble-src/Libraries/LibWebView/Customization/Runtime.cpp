@@ -17,7 +17,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/EventLoop.h>
-#include <LibCore/StandardPaths.h>
+#include <LibCore/Promise.h>
 #include <LibCore/Timer.h>
 #include <LibCrypto/Hash/Hash.h>
 #include <LibUserCSSCompilerClient/CompilerIdentity.h>
@@ -186,6 +186,8 @@ struct Runtime::DownloadRequest : public RefCounted<DownloadRequest> {
     NonnullRefPtr<WebContentPage> page;
     String token;
     u64 request_id { 0 };
+
+    bool canceled { false };
 
     explicit DownloadRequest(NonnullRefPtr<WebContentPage> page)
         : page(move(page))
@@ -2486,6 +2488,12 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
     }
 
     if (operation == "downloadAbort"sv) {
+        for (auto const& pending : m_pending_download_choosers) {
+            if (!pending->canceled && pending->token == token_hex && pending->request_id == payload.get_u64("requestId"sv).value_or(0)) {
+                pending->canceled = true;
+                send_response(page, token_hex, pending->request_id, Error::from_string_literal("Download was canceled"));
+            }
+        }
         Vector<u64> download_ids;
         for (auto const& download : m_downloads) {
             if (download.value->token == token_hex && download.value->request_id == payload.get_u64("requestId"sv).value_or(0))
@@ -2517,7 +2525,11 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
         auto filename = Web::sanitize_suggested_download_filename(LexicalPath::basename(requested_name));
         if (filename.is_empty())
             filename = "download"_string;
-        auto destination = LexicalPath::join(Core::StandardPaths::downloads_directory(), filename);
+        auto session = m_session.strong_ref();
+        if (!session || !session->may_start_download()) {
+            fail("The browsing session has ended"sv);
+            return;
+        }
         if (!m_download_watcher)
             m_download_watcher = make<DownloadWatcher>(*this);
         auto redirect_policy = [connects = record.connects, source_url = Optional<URL::URL> { page.view().url() }](URL::URL const& target) {
@@ -2526,10 +2538,54 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
         auto download = adopt_ref(*new DownloadRequest(page));
         download->token = token_hex;
         download->request_id = request_id;
-        auto download_id = Application::the().file_downloader().download_file(m_is_private, *url, destination, FileDownloader::MayReplaceDestination::No, move(redirect_policy), [this, download](u64 id) {
-            m_downloads.set(id, download);
+        auto start = [download, url = url.release_value(), redirect_policy = move(redirect_policy)](Runtime& runtime, BrowsingSession& session, LexicalPath const& destination) mutable {
+            // A userscript never gains overwrite permission or sees a native path.
+            Application::the().file_downloader().download_file(session, url, destination, FileDownloader::MayReplaceDestination::No, move(redirect_policy), [&runtime, download](u64 id) {
+                runtime.m_downloads.set(id, download);
+            });
+        };
+        if (!Application::the().should_prompt_for_download(m_is_private)) {
+            auto destination = Application::the().default_path_for_downloaded_file(filename.to_byte_string(), m_is_private);
+            if (destination.is_error()) {
+                fail("The download folder is unavailable"sv);
+                return;
+            }
+            start(*this, *session, destination.value());
+            return;
+        }
+
+        if (m_pending_download_choosers.size() >= 8) {
+            fail("Too many pending download dialogs"sv);
+            return;
+        }
+        m_pending_download_choosers.append(download);
+        // A dialog can outlive the private session, document or script grant.
+        auto take_pending = [weak_session = m_session, download]() -> Runtime* {
+            auto session = weak_session.strong_ref();
+            if (!session || !session->may_start_download())
+                return nullptr;
+            auto* manager = session->customization_manager_if_initialized();
+            auto* runtime = manager ? manager->runtime_if_exists() : nullptr;
+            if (!runtime || !runtime->m_pending_download_choosers.remove_first_matching([&](auto const& entry) { return entry.ptr() == download.ptr(); }))
+                return nullptr;
+            if (download->canceled || !download->page->is_open() || !runtime->is_token_current(download->token))
+                return nullptr;
+            auto const& record = runtime->m_tokens.find(download->token)->value;
+            if (record.page.ptr() != download->page.ptr() || runtime->m_registry.validate(record.token, *record.owner, Capability::Download).is_error())
+                return nullptr;
+            return runtime;
+        };
+        auto chooser = Application::the().path_for_downloaded_file(filename.to_byte_string(), session.ptr());
+        chooser->when_resolved([take_pending, start = move(start)](auto const& destination) mutable {
+            if (auto* runtime = take_pending()) {
+                if (auto session = runtime->m_session.strong_ref())
+                    start(*runtime, *session, destination);
+            }
         });
-        (void)download_id;
+        chooser->when_rejected([take_pending, download](Error const&) {
+            if (auto* runtime = take_pending())
+                runtime->send_response(*download->page, download->token, download->request_id, Error::from_string_literal("Download was canceled"));
+        });
         return;
     }
 

@@ -86,7 +86,8 @@ enum class CompletionType : u8 {
     Signal,
 };
 
-struct CompletionPacket {
+// Odd completion keys identify processes. Even static one-byte packets must leave bit zero clear.
+struct alignas(2) CompletionPacket {
     AK_ALLOC_WITH_KMALLOC;
 
     CompletionType type;

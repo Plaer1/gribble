@@ -1567,7 +1567,13 @@ Optional<String> Application::system_font_family() const
 
 BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<TabNavigation> initial_navigation, Function<void(BrowserWindow&)> const& arrange)
 {
-    auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id);
+    // The constructor eagerly creates blank views. When loading on demand, open
+    // later URLs through the normal background path so no blank renderer is needed.
+    bool open_background_separately = initial_urls.size() > 1 && !hub_view_id.has_value() && !arrange
+        && !configuration.allow_scripts_to_close_initial_tabs && settings().tab_settings().tab_load_policy != WebView::TabLoadPolicy::OnOpen;
+    auto* window = open_background_separately
+        ? new BrowserWindow({ initial_urls.first() }, is_popup_window, is_private)
+        : new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id);
     // NB: The Hub hears of the window once, as it shows, with its tabs and its frame as arrange() left them.
     auto batch = window->batch_reports_to_hub();
 
@@ -1591,6 +1597,10 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
         else
             tab.navigate(initial_urls[initial_url_index - 1]);
     });
+    if (open_background_separately) {
+        for (size_t index = 1; index < initial_urls.size(); ++index)
+            window->new_tab_from_url(initial_urls[index], Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    }
     if (arrange)
         arrange(*window);
 
@@ -2382,7 +2392,10 @@ void Application::open_file()
 {
     if (!m_active_window) {
         choose_file_to_open(nullptr, WebView::IsPrivate::No, [this](URL::URL url) {
-            new_window({ move(url) });
+            if (on_open_file)
+                on_open_file(move(url));
+            else
+                new_window({ move(url) });
         });
         return;
     }
@@ -3492,6 +3505,25 @@ void Application::open_file(String const& path) const
 }
 
 void Application::resolve_external_url_handler(URL::URL const& url, WebView::ExternalURLHandlerCallback callback) const
+{
+    if (url.scheme() == "magnet"sv) {
+        // The Hub gates the request and asks the originating view for confirmation.
+        // PageDialogs opens the picker instead of consenting to a system launch.
+        class MagnetHandler final : public WebView::ExternalURLHandler {
+        public:
+            MagnetHandler()
+                : ExternalURLHandler("Gribble Downloads"_string, false)
+            {
+            }
+            void launch(URL::URL const&, LaunchCallback callback) const override { callback(false); }
+        };
+        callback(adopt_ref(*new MagnetHandler));
+        return;
+    }
+    resolve_system_url_handler(url, move(callback));
+}
+
+void Application::resolve_system_url_handler(URL::URL const& url, WebView::ExternalURLHandlerCallback callback) const
 {
     if (external_url_handler_resolver_for_testing) {
         external_url_handler_resolver_for_testing(url, move(callback));

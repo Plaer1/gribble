@@ -24,6 +24,13 @@ static NonnullRefPtr<HTTP::HeaderList> headers(StringView value)
     return HTTP::HeaderList::create({ { "Content-Disposition"sv, value } });
 }
 
+TEST_CASE(bittorrent_response_keeps_metadata_extension)
+{
+    auto metadata = HTTP::HeaderList::create({ { "Content-Type"sv, "Application/X-Bittorrent; charset=binary"sv } });
+    EXPECT_EQ(Web::HTML::suggested_download_filename(parse_url("https://example.org/get?id=123"sv), *metadata, {}, {}), "get.torrent"sv);
+    EXPECT_EQ(Web::HTML::suggested_download_filename(parse_url("https://example.org/file.TORRENT"sv), *metadata, {}, {}), "file.TORRENT"sv);
+}
+
 TEST_CASE(content_disposition_attachment_and_inline)
 {
     auto attachment = Web::HTML::parse_content_disposition(*headers("attachment; filename=report.txt"sv));

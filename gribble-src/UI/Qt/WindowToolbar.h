@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/JsonObject.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
@@ -163,6 +164,9 @@ private:
     QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction&, int direction);
     void recreate_icons();
     void update_chrome_style();
+    JsonValue compact_downloads_snapshot();
+    void schedule_downloads_refresh();
+    void download_action(StringView, String const& id = {});
     void update_downloads_popover();
     void position_downloads_popover();
     void show_feedback_popover();
@@ -255,6 +259,9 @@ private:
     DownloadsButton* m_downloads_button { nullptr };
     QPointer<DownloadsPopover> m_downloads_popover;
     size_t m_completed_download_count { 0 };
+    u64 m_download_center_observer { 0 };
+    JsonObject m_queue_summary;
+    QTimer* m_download_refresh_timer { nullptr };
 
     FeedbackButton* m_feedback_button { nullptr };
     bool m_feedback_button_enabled { false };

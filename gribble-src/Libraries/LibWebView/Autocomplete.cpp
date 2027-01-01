@@ -195,7 +195,7 @@ URL::URL search_settings_url()
 
 static Optional<AutocompleteSuggestion> search_for_query_suggestion(Optional<SearchEngine> const& search_engine, StringView query)
 {
-    if (query.is_empty())
+    if (query.is_empty() || query.trim_whitespace().starts_with("magnet:"sv, CaseSensitivity::CaseInsensitive))
         return {};
 
     auto query_string = MUST(String::from_utf8(query));
@@ -453,6 +453,14 @@ void Autocomplete::query_autocomplete_engine(AutocompleteQueryID query_id, Strin
         m_remote_suggestions.clear();
         m_remote_query_complete = true;
         dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Skipping remote autocomplete for empty query");
+        return;
+    }
+
+    // Magnet tracker URLs can carry private passkeys.
+    if (m_trimmed_query.bytes_as_string_view().starts_with("magnet:"sv, CaseSensitivity::CaseInsensitive)
+        || m_search_query.bytes_as_string_view().starts_with("magnet:"sv, CaseSensitivity::CaseInsensitive)) {
+        m_remote_suggestions.clear();
+        m_remote_query_complete = true;
         return;
     }
 

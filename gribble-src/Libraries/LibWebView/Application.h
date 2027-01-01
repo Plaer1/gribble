@@ -561,8 +561,13 @@ public:
 
     virtual bool is_download_destination_reserved(StringView) const { return false; }
     virtual ErrorOr<ByteString> default_download_directory() const;
-    ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
-    NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
+    virtual ByteString configured_download_directory(IsPrivate) const { return {}; }
+    virtual bool ask_where_to_save(IsPrivate) const { return false; }
+    virtual void remember_download_directory(IsPrivate, String) const { }
+    bool should_prompt_for_download(IsPrivate) const;
+    ErrorOr<ByteString> download_directory(IsPrivate) const;
+    ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file, IsPrivate) const;
+    NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file, BrowsingSession* = nullptr) const;
 
     // Routes a user-initiated single-file download through the download manager pipeline when one is
     // available. An empty user_chosen_destination means "the downloads folder"; a set one is the exact

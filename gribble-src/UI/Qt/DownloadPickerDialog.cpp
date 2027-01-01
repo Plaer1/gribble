@@ -10,6 +10,7 @@
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/TorrentPicker.h>
 #include <UI/Qt/DownloadCenterWindow.h>
 #include <UI/Qt/DownloadPickerDialog.h>
 #include <UI/Qt/DownloadHeaderView.h>
@@ -313,7 +314,7 @@ private:
     Qt::SortOrder m_sort_order { Qt::AscendingOrder };
 };
 
-DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private, bool quick_download)
+DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private, bool quick_download, Optional<QString> torrent)
     : QDialog(&window)
     , WebView::SettingsObserver(Application::settings())
     , m_browser_window(&window)
@@ -323,6 +324,11 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
 {
     setObjectName(QStringLiteral("LadybirdDownloadPickerDialog"));
     setWindowTitle(tr("Choose downloads"));
+    if (torrent.has_value()) {
+        setup_torrent_picker(torrent.release_value());
+        refresh_theme();
+        return;
+    }
     setMinimumSize(640, 480);
     resize(1040, 760);
 
@@ -584,6 +590,9 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
     root->addWidget(status_row);
 
     auto* footer = new QHBoxLayout;
+    auto* torrent_button = new QPushButton(tr("Torrent file or magnet…"), this);
+    QObject::connect(torrent_button, &QPushButton::clicked, this, [this] { begin_torrent(); });
+    footer->addWidget(torrent_button);
     footer->addStretch(1);
     auto* enqueue = new QPushButton(tr("Enqueue selected"), this);
     enqueue->setObjectName(QStringLiteral("DownloadPickerEnqueue"));
@@ -665,9 +674,19 @@ void DownloadPickerDialog::open_for_candidate(BrowserWindow& window, u64 view_id
     dialog.finish_modal(window_guard.data(), result);
 }
 
+void DownloadPickerDialog::begin_torrent(QString source)
+{
+    m_pending_torrent = AK::move(source);
+    reject();
+}
+
 void DownloadPickerDialog::finish_modal(BrowserWindow* window, int result)
 {
     QPointer<BrowserWindow> window_guard(window);
+    if (m_pending_torrent.has_value() && window_guard && rebind_view_id()) {
+        open_torrent_picker(*window_guard, m_view_id, m_is_private, m_pending_torrent.release_value());
+        return;
+    }
     if (!persist_preferences() && window_guard)
         QMessageBox::warning(window_guard.data(), tr("Picker settings not saved"), tr("The picker settings could not be saved to this browser session."));
     if (result == QDialog::Accepted && window_guard && m_saved_preferences.get_bool("openManagerOnQueue"sv).value_or(true))
@@ -790,7 +809,8 @@ void DownloadPickerDialog::load_catalog_and_preferences()
     auto saved_mask = get_string(m_saved_preferences, "mask"sv);
     m_mask->setText(saved_mask.isEmpty() ? QStringLiteral("*name*.*ext*") : saved_mask);
     m_subfolder->setText(get_string(m_saved_preferences, "subfolder"sv));
-    m_directory->setText(get_string(m_saved_preferences, "directory"sv));
+    auto directory = get_string(m_saved_preferences, "directory"sv);
+    m_directory->setText(directory.isEmpty() ? get_string(m_saved_preferences, "saveDirectory"sv) : directory);
     m_start_paused->setChecked(m_saved_preferences.get_bool("startPaused"sv).value_or(false));
     auto conflict = get_string(m_saved_preferences, "conflict"sv);
     if (!conflict.isEmpty()) {
@@ -1034,6 +1054,14 @@ void DownloadPickerDialog::import_pasted_text()
         return;
     }
 
+    auto trimmed = text.trimmed();
+    if (trimmed.startsWith(QStringLiteral("magnet:"), Qt::CaseInsensitive)) {
+        if (trimmed.contains('\n'))
+            show_error(tr("Review one magnet link at a time. Paste other URLs separately."));
+        else
+            begin_torrent(trimmed);
+        return;
+    }
     JsonObject expand_request;
     expand_request.set("operation"sv, "expand"_string);
     expand_request.set("text"sv, ak_string_from_qstring(text));

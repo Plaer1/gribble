@@ -64,9 +64,10 @@ class AndroidWebEngine : AutoCloseable {
     var onHistoryChanged: ((Int, HistoryState) -> Unit)? = null
     var onTabsChanged: ((List<Tab>) -> Unit)? = null
     var onStacksChanged: ((List<Stack>) -> Unit)? = null
+    var onMagnet: ((String) -> Unit)? = null
     var onPageMessage: ((Int, Int, String) -> Unit)? = null
 
-    var onDownload: ((String, String) -> Unit)? = null
+    internal var onDownload: ((org.gribble.browser.DownloadOffer) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
     private val privacySignals = mutableMapOf<WebView,PrivacySignal>()
     private val mediaPoliciesByView = mutableMapOf<WebView,MediaPolicy>()
@@ -90,6 +91,8 @@ class AndroidWebEngine : AutoCloseable {
     private var storage = true
     private var thirdParty = false
     private val failed = mutableSetOf<Int>()
+    internal fun residentTabCount() = webViews.keys.count { it !in failed } +
+        pages.values.count { !it.deferred && !it.sleeping && (it.ready || it.loading) && it.problem.isNullOrEmpty() }
     @Volatile private var contentBlocking = true
     private val paintScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
     internal val blobs = BlobDownloads(paintScope)
@@ -963,10 +966,17 @@ class AndroidWebEngine : AutoCloseable {
         }
         applyUserAgent(view)
         applyViewPreferences(view)
-        view.setDownloadListener { url, _, disposition, mime, _ ->
-            if (url.startsWith("https://")) {
+        view.setDownloadListener { url, agent, disposition, mime, _ ->
+            if (url.startsWith("https://") && webViews[tabId] === view && selectedTabId == tabId && access.foreground()) {
                 val name = downloadName(android.webkit.URLUtil.guessFileName(url, disposition, mime))
-                onDownload?.invoke(url, name)
+                val source = android.net.Uri.parse(view.url.orEmpty())
+                val target = android.net.Uri.parse(url)
+                val sameOrigin = source.scheme == "https" && source.host != null && source.host == target.host &&
+                    source.port == target.port
+                val cookie = if (sameOrigin) sessions.downloadCookie(url, isPrivate) else null
+                onDownload?.invoke(org.gribble.browser.DownloadOffer(url,
+                    if (mime == "application/x-bittorrent" && !name.endsWith(".torrent",true)) "$name.torrent" else name,
+                    isPrivate,cookie,agent))
             }
         }
         // Progress can reach 100 before the document finish callback.
@@ -974,7 +984,7 @@ class AndroidWebEngine : AutoCloseable {
         var finishedDocument = false
         val tracker = PageRequests()
         requests[view] = tracker
-        blobs.install(view, tracker, { access.foreground() && access.pending == null }) {
+        blobs.install(view, tracker, isPrivate, { access.foreground() && access.pending == null }) {
             webViews[tabId] === view && selectedTabId == tabId && !closed
         }
         view.webViewClient = object : WebViewClient() {
@@ -992,6 +1002,13 @@ class AndroidWebEngine : AutoCloseable {
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (request.url.scheme.equals("magnet", true)) {
+                    if (request.isForMainFrame && request.hasGesture() && !request.isRedirect &&
+                        webViews[tabId] === view && selectedTabId == tabId && !closed &&
+                        access.foreground() && access.pending == null
+                    ) onMagnet?.invoke(request.url.toString())
+                    return true
+                }
                 if (request.url.scheme != "https") return true
                 if (request.isForMainFrame) applyMedia(view,request.url.toString())
                 return false

@@ -396,6 +396,9 @@ class UserSettings(context: Context) {
     var blockContent by flag("blockContent", true)
     var requestDesktopSite by flag("requestDesktopSite")
     var showBookmarksOnNewTab by flag("showBookmarksOnNewTab", true)
+    var tabLoadPolicy by text("tabLoadPolicy","on-open")
+    var tabLoadThreshold by text("tabLoadThreshold","10")
+    val effectiveTabThreshold get() = tabLoadThreshold.toIntOrNull()?.takeIf { it in 1..65535 } ?: 10
     var tabPosition by text("tabPosition","after-related")
     var duplicatePosition by text("duplicatePosition","next-to-original")
     var relatedOnClose by flag("relatedOnClose",true)
@@ -469,7 +472,13 @@ class UserSettings(context: Context) {
     var hoverPreview by flag("showTabPreviewPopup",true)
     var previewMemory by flag("showTabMemoryUsage")
     var wheelSwitch by flag("switchTabsByScrolling")
-    val keepSnapshots get() = hoverPreview || thumbnails || cyclePreview
+    var albumCover by flag("albumCover")
+    val cycleStyle get() = when {
+        albumCover -> "album-cover"
+        cyclePreview -> "thumbnails"
+        else -> "list"
+    }
+    val keepSnapshots get() = hoverPreview || thumbnails || cyclePreview || albumCover
     var cyclePreview by flag("cyclePreview")
     var thumbnails by flag("thumbnails")
     var thumbnailHeight by text("thumbnailHeight","32")

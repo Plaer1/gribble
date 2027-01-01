@@ -132,7 +132,7 @@ static ErrorOr<Utf16String> load_renderer_source()
         if (!module.import_path.is_empty())
             available_imports.append(TRY(String::formatted("import {{ {} }} from '{}';", module.exports, module.import_path)));
     }
-    source.append("gribbleWebsiteController = createWebsiteBackground(loadEmojiAsset);\n}"sv);
+    source.appendff("gribbleWebsiteController = createWebsiteBackground(loadEmojiAsset, {});\n}}"sv, Appearance::bundled_emoji_pack_count());
     return Utf16String::from_utf8(source.string_view());
 }
 

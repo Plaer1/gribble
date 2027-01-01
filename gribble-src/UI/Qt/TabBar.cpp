@@ -16,6 +16,7 @@
 #include <LibCompositing/Scrolling/SmoothScrollAnimation.h>
 #include <LibCore/EventLoop.h>
 #include <LibWebView/HistoryStore.h>
+#include <UI/Qt/TorrentPicker.h>
 #include <UI/Qt/AllTabsPopover.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
@@ -2120,6 +2121,8 @@ void TabBar::contextMenuEvent(QContextMenuEvent* event)
 
 void TabBar::dragEnterEvent(QDragEnterEvent* event)
 {
+    if (handle_torrent_drop(*this, *event))
+        return;
     if (!m_tab_widget || !target_can_accept_tab_drop(*m_tab_widget, *event)) {
         event->ignore();
         return;
@@ -2137,6 +2140,8 @@ void TabBar::dragLeaveEvent(QDragLeaveEvent* event)
 
 void TabBar::dragMoveEvent(QDragMoveEvent* event)
 {
+    if (handle_torrent_drop(*this, *event))
+        return;
     if (!m_tab_widget || !target_can_accept_tab_drop(*m_tab_widget, *event)) {
         hide_drop_preview();
         event->ignore();
@@ -2150,6 +2155,8 @@ void TabBar::dragMoveEvent(QDragMoveEvent* event)
 
 void TabBar::dropEvent(QDropEvent* event)
 {
+    if (handle_torrent_drop(*this, *event))
+        return;
     if (!m_tab_widget || !target_can_accept_tab_drop(*m_tab_widget, *event)) {
         hide_drop_preview();
         event->ignore();
@@ -5305,7 +5312,7 @@ void TabWidget::set_new_tab_action(QAction* action)
         return;
 
     m_new_tab_button->setToolTip(qformatted("New Tab  {}", action->shortcut().toString(QKeySequence::NativeText)));
-    connect(m_new_tab_button, &QToolButton::clicked, action, &QAction::trigger);
+    connect(m_new_tab_button, &QToolButton::clicked, this, &TabWidget::root_new_tab_requested);
 }
 
 void TabWidget::set_tab_bar_visible(bool visible)

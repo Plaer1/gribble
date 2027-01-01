@@ -57,9 +57,7 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     m_secondary_new_tab_button->setFocusPolicy(Qt::StrongFocus);
     m_secondary_new_tab_button->setFixedSize(child_row_action_maximum_size, child_row_action_maximum_size);
     m_secondary_strip->set_trailing_action_button(m_secondary_new_tab_button);
-    QObject::connect(m_secondary_new_tab_button, &QToolButton::clicked, this, [this] {
-        handle_new_tab_button_clicked(*m_secondary_strip);
-    });
+    connect_new_tab_button(*m_secondary_new_tab_button, *m_secondary_strip);
     m_drag_ghost = new QLabel(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
     m_drag_ghost->setObjectName(QStringLiteral("tabStackDragGhost"));
     m_drag_ghost->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -215,10 +213,24 @@ void TabStackStrip::set_presentation_options(TabStripView::PresentationOptions o
     update_horizontal_row_heights();
 }
 
-void TabStackStrip::handle_new_tab_button_clicked(TabStripView const& row)
+void TabStackStrip::connect_new_tab_button(QToolButton& button, TabStripView& row)
+{
+    // A projection can reuse this row for another stack while the button is down.
+    QObject::connect(&button, &QToolButton::pressed, this, [this, &row] {
+        m_pressed_new_tab_stack = new_tab_target(row);
+    });
+    QObject::connect(&button, &QToolButton::clicked, this, [this, &row] {
+        auto target = m_pressed_new_tab_stack;
+        m_pressed_new_tab_stack.clear();
+        if (target.has_value() && target == new_tab_target(row) && m_on_new_tab_in_stack)
+            m_on_new_tab_in_stack(target.value());
+    });
+}
+
+Optional<WebView::StackId> TabStackStrip::new_tab_target(TabStripView const& row) const
 {
     if (m_mode != Mode::Horizontal || m_stack_presentation != StackPresentation::TwoLevel)
-        return;
+        return {};
 
     Optional<WebView::StackId> target_stack;
     if (&row == m_secondary_strip) {
@@ -233,12 +245,11 @@ void TabStackStrip::handle_new_tab_button_clicked(TabStripView const& row)
         }
     }
     if (!target_stack.has_value() || target_stack->value <= 0)
-        return;
+        return {};
     auto const* record = m_model.stack(target_stack.value());
     if (!record || record->window_id != m_window_id)
-        return;
-    if (m_on_new_tab_in_stack)
-        m_on_new_tab_in_stack(target_stack.value());
+        return {};
+    return target_stack;
 }
 
 void TabStackStrip::set_on_plain_leaf_clicked(PlainLeafClickCallback callback)
@@ -364,11 +375,7 @@ void TabStackStrip::ensure_intermediate_strip_count(size_t count)
         new_tab_button->setFocusPolicy(Qt::StrongFocus);
         new_tab_button->setFixedSize(child_row_action_maximum_size, child_row_action_maximum_size);
         strip->set_trailing_action_button(new_tab_button);
-        QPointer<TabStripView> row(strip);
-        QObject::connect(new_tab_button, &QToolButton::clicked, this, [this, row] {
-            if (row)
-                handle_new_tab_button_clicked(*row);
-        });
+        connect_new_tab_button(*new_tab_button, *strip);
         auto index = m_layout->indexOf(m_secondary_strip);
         m_layout->insertWidget(index < 0 ? m_layout->count() - 1 : index, strip);
         m_intermediate_strips.append(strip);

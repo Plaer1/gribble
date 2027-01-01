@@ -2,13 +2,17 @@
 
 The Compose browser hosts Android System WebView for HTTPS pages. Rust LibFetch handles the network checks in filter.cpp. The APK includes starter rules, desktop list catalogs, local filter imports, automatic subscription updates, dynamic rules, packaged redirect resources, CSS, procedural filters and reviewed scriptlets. Android navigation and storage remain separate from desktop LibWebView. The older GribbleNative and jni_bridge sources are dormant experiments. No renderer stub is linked.
 
+## Native download dependencies
+
+Both Android browser builds use the shared DownThemAll planner and native BitTorrent engine. From Meta/Android, set ANDROID_HOME and VCPKG_ROOT to the SDK and a bootstrapped vcpkg checkout containing the manifest baseline. Run `bash build-torrent-deps.sh` before Gradle and after changing the NDK or dependency versions. It stages ARM64 static libraries and license notices under Build/torrent-deps. To stage elsewhere, pass an output directory and give Gradle `-Pgribble.torrentDeps=/absolute/output/installed/arm64-android`.
+
 ## Integrated browser
 
 For desktop settings and the experimental Gribble tab, configure the native build as described below. From Meta/Android run `./build-android.sh integrated`. Pass `--offline` to reuse cached Gradle dependencies. This builds the browser and its instrumentation APK together. Ordinary tabs still use System WebView. The Gribble tab has temporary storage and routes its mixed audio to Android while the browser is on screen. The standalone preview is silent.
 
 ## WebView preview build
 
-Install Node 22+ with npm, JDK 21, SDK 35, NDK 27.2.12479018, CMake 3.22.1 and the checkout's Rust toolchain. Set JAVA_HOME to a full JDK and ANDROID_HOME to the SDK. Run from Meta/Android/app.
+Install Node 22+ with npm, JDK 21, SDK platforms 35 and 36, NDK 27.2.12479018, CMake 3.22.1 and the checkout's Rust toolchain. Set JAVA_HOME to a full JDK and ANDROID_HOME to the SDK. Run from Meta/Android/app.
 
 ```sh
 rustup target add aarch64-linux-android
@@ -25,9 +29,10 @@ Use a disposable ARM64 API 35+ emulator. Set ANDROID_SERIAL if more than one dev
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell am instrument -w org.gribble.browser.test/org.gribble.browser.BrowserChecks
+adb shell am instrument -w -e only download-queue org.gribble.browser.test/org.gribble.browser.BrowserChecks
 ```
 
-Look for PASS browser checks. The fixture loads synthetic HTML into WebView. Checks cover stack membership, tab selection, storage, cookies, user agent restoration, search, native request filtering, desktop script injection, appearance engines, policy backup, schedules, exceptions, dashboard transfers, per-tab audio, lazy tabs and discarding. Keep the emulator unlocked for media focus.
+The download-queue check exercises native scheduling, rename, retry and a local v2-only metadata preview without joining a swarm. Look for PASS browser checks. The fixture loads synthetic HTML into WebView. Checks cover stack membership, tab selection, storage, cookies, user agent restoration, search, native request filtering, desktop script injection, appearance engines, policy backup, schedules, exceptions, dashboard transfers, per-tab audio, lazy tabs and discarding. Keep the emulator unlocked for media focus.
 
 The browser background runs in a separate offline WebView. Website appearance uses the native policy and local Dark Reader library on HTTPS pages with JavaScript enabled. The six compatibility files ship with the APK. Optional updates use a single upstream revision and native validation. No code is fetched during an update.
 
@@ -42,3 +47,11 @@ WebView exposes only some resource types. Its request callback misses WebSockets
 The integrated browser needs the native dependencies and CMake configuration. The [ARM64 checks](RendererChecks.md) exercise a sandboxed WebContent child and the Gribble IPC transport on an emulator. Use the integrated APK to test service startup, the desktop settings editor, Android input and live website rendering.
 
 Run `./build-android.sh deps --dry-run` from Meta/Android to inspect the package plan. Use a vcpkg Git checkout containing the manifest baseline. The driver derives Android port overrides under Build/vcpkg-android and uses API 35. Run `./build-android.sh deps` once and inspect failures before running `./build-android.sh cmake`. Configuration uses Build/android-renderer. The separate `./build-android.sh apk` command builds the WebView preview.
+
+## Google Play candidate
+
+From Meta/Android/app, run `./gradlew -Pgribble.play=true :app:bundleRelease` for WebView with CC BY Twemoji. Add `-Pgribble.kitchen=/absolute/path/to/kitchen.pack` for the full offline artwork candidate. Verify redistribution rights for the pack and embedded Kitchen sprites before distribution. Omit gribble.runtime in either case. Regular builds retain their artwork options.
+
+Both commands write `app/build/outputs/bundle/release/app-release.aab`. Save each output separately. The full pack must be stored uncompressed in the generated base APK for AssetManager.openFd.
+
+Before submission, verify the version code against Play Console. Sign a copy with the authorized upload key using jarsigner, then use bundletool validate and build-apks. Check generated splits for signing, 16 KiB alignment and installation on ARM64 Android 15 and 16+. Confirm the published privacy policy matches app/src/main/assets/privacy.txt. Never put signing material in the checkout.

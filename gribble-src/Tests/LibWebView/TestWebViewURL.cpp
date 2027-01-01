@@ -514,6 +514,16 @@ TEST_CASE(classify_user_input)
     expect_user_input_classification("javascript:alert(1)"sv, Search);
 }
 
+TEST_CASE(magnets_are_native_launch_requests_and_never_search_fallbacks)
+{
+    auto input = "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"sv;
+    expect_user_input_classification(input, WebView::UserInputClassification::ExternalURL, input);
+    EXPECT(!WebView::sanitize_url(input, s_test_engine).has_value());
+    auto urls = WebView::sanitize_urls(Array { ByteString { input } });
+    EXPECT_EQ(urls.size(), 1u);
+    EXPECT_EQ(urls.first().serialize(), input);
+}
+
 TEST_CASE(only_command_line_arguments_name_files_in_the_working_directory)
 {
     Test::TemporaryDirectory temporary_directory { "TestWebViewURL"sv };

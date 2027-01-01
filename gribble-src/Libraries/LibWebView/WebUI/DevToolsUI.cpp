@@ -273,6 +273,23 @@ void DevToolsUI::register_interfaces()
     register_interface("listTabs"sv, [this](auto const&) { send_tabs(); });
     register_interface("selectTab"sv, [this](auto const& data) { select_tab(data); });
     register_target_interface("refreshDom"sv, [this](auto const&) { refresh_dom({}); });
+    register_target_interface("domLayers"sv, [this](JsonValue const& data) {
+        auto document_id = data.as_object().get_u64("documentId"sv);
+        auto request = data.as_object().get_u64("request"sv);
+        if (!document_id.has_value() || !request.has_value())
+            return;
+        JsonObject options;
+        options.set("domLayers"sv, true);
+        delegate().inspect_dom_node(*m_bound_tab, DOMNodeProperties::Type::Layout, Web::UniqueNodeID { static_cast<i64>(*document_id) }, {}, move(options),
+            [weak = make_weak_ptr<DevToolsUI>(), generation = m_generation, request = *request](DOMNodeProperties properties) {
+                if (!weak || weak->m_generation != generation || weak->m_navigating)
+                    return;
+                JsonObject message;
+                message.set("request"sv, request);
+                message.set("snapshot"sv, move(properties.properties));
+                weak->async_send_message("domLayers"sv, move(message));
+            });
+    });
     register_target_interface("inspectNode"sv, [this](auto const& data) { inspect_node(data); });
     register_target_interface("editAttribute"sv, [this](auto const& data) { edit_dom_node(data, NodeEdit::Attribute); });
     register_target_interface("editText"sv, [this](auto const& data) { edit_dom_node(data, NodeEdit::Text); });

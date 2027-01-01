@@ -165,6 +165,14 @@ sanitize:
     //        executable-macro-capable document), then optionally alter filename to add a known-safe extension
     //        (e.g. ".txt").
 
+    // Preserve the usual save flow. A saved metadata file can subsequently
+    // be opened in the picker even when its URL had no file extension.
+    constexpr auto suffix = ".torrent"sv;
+    if (auto type = headers.get("Content-Type"sv); type.has_value()
+        && type->view().substring_view(0, type->find(';').value_or(type->length())).trim_whitespace().equals_ignoring_ascii_case("application/x-bittorrent"sv)
+        && !filename->ends_with(suffix, CaseSensitivity::CaseInsensitive))
+        return ByteString::formatted("{}{}", truncate_filename_to_byte_length(filename.release_value(), maximum_filename_byte_length - suffix.length()), suffix);
+
     // 20. Return filename as the filename.
     return filename.release_value();
 }

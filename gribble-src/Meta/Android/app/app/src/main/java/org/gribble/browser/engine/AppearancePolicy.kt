@@ -131,6 +131,8 @@ object SceneAssets {
         cache.computeIfAbsent(name) { context.assets.open(it).bufferedReader().use { stream -> stream.readText() } }
 
     fun sprites(context: Context, scene: JSONObject): String =
-        if (scene.optString("pattern") in setOf("clanker-emoji-drift","clanker-emoji-rain","clanker-matrix-rain"))
+        if (scene.optString("pattern") in setOf("clanker-emoji-drift","clanker-emoji-rain","clanker-matrix-rain") ||
+            (scene.optString("pattern") == "clanker-starfield" &&
+                scene.optJSONObject("controls")?.optJSONObject("clanker-starfield")?.optString("headStyle") == "emoji"))
             read(context, "sprites.json") else "null"
 }

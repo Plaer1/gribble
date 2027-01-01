@@ -687,6 +687,14 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
         auto committed_search_target = m_omnibox.search_target_for_last_commit();
         clearFocus();
 
+        // The tab hands magnets to the native picker. Never build a fallback
+        // search URL containing a private tracker passkey, even on Ctrl+Enter.
+        if (input.bytes_as_string_view().trim_whitespace().starts_with("magnet:"sv, CaseSensitivity::CaseInsensitive)) {
+            if (on_navigation)
+                on_navigation(AK::move(input), Empty {});
+            return;
+        }
+
         auto ctrl_held = QApplication::keyboardModifiers() & Qt::ControlModifier;
         auto append_tld = ctrl_held ? WebView::AppendTLD::Yes : WebView::AppendTLD::No;
 

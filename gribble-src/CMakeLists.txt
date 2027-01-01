@@ -19,7 +19,7 @@ if (APPLE AND NOT CMAKE_OSX_SYSROOT)
 endif()
 
 project(ladybird
-    VERSION 0.1.1.1
+    VERSION 0.1.1.2
     LANGUAGES C CXX
     DESCRIPTION "Gribble Web Browser"
     HOMEPAGE_URL "https://github.com/Plaer1/gribble"

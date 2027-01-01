@@ -162,7 +162,7 @@ private fun TabRail(model: BrowserModel, modifier: Modifier = Modifier) {
                 Spacer(modifier = Modifier.weight(1f))
                 org.gribble.browser.ui.shared.CycleButton(model)
                 IconButton(
-                    onClick = { model.newTab() },
+                    onClick = { model.newTab(stackId=0) },
                     modifier = Modifier
                         .size(Design.Size.hitMin)
                         .semantics { contentDescription = newTabLabel },
@@ -301,6 +301,7 @@ private fun TabletTopBar(model: BrowserModel, unified: Boolean = false) {
         if (unified) Spacer(Modifier.weight(1f)) else address()
         org.gribble.browser.ui.shared.SiteThemeButton(model)
         org.gribble.browser.ui.shared.SearchButton(model)
+        org.gribble.browser.ui.pages.DownloadsButton(model)
         org.gribble.browser.ui.shared.FeedbackButton(model)
         IconButton(
             onClick = { model.showMenu = true },

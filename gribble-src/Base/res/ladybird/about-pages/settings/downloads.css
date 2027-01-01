@@ -1,0 +1,43 @@
+/* Keep the commit actions reachable when settings search filters individual rows. */
+#download-settings-bar,
+body.searching #download-settings-bar.search-miss,
+#tab-downloads .download-actions {
+    display: flex !important;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem;
+}
+#download-settings-bar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding-block: .65rem;
+    border-bottom: 1px solid var(--separator-soft);
+    background: var(--page);
+}
+#download-settings-status {
+    flex: 1 1 12rem;
+    overflow-wrap: anywhere;
+}
+#download-settings-status[data-error] { color: var(--error); }
+#tab-downloads .card-group { overflow-wrap: anywhere; }
+#tab-downloads .description { margin-block: .2rem; }
+#tab-downloads .inline-container { flex-wrap: wrap; }
+#tab-downloads .inline-container > label { flex: 1 1 12rem; }
+#tab-downloads :is(input, select, button) {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+#tab-downloads input[type="number"] { width: 8rem; }
+#tab-downloads .download-path { display: block; margin: .35rem 0 .65rem; user-select: all; }
+#tab-downloads .download-actions { margin-block: .4rem; }
+#tab-downloads .download-actions :is(label, span) { flex: 1 1 9rem; }
+#tab-downloads .download-actions label { display:flex; gap:.6rem; align-items:center; }
+#tab-downloads .download-actions input[type="text"] { flex: 1 1 11rem; }
+#tab-downloads details > summary { cursor: pointer; font-weight: 600; }
+#tab-downloads details > .inline-container { margin-block: .65rem; }
+#tab-downloads details + details { border-top: 1px solid var(--separator-soft); }
+#tab-downloads .download-file-type { padding-block: .55rem; }
+#tab-downloads .download-file-type input[type="checkbox"] { margin-inline-end: .65rem; }
+#tab-downloads .download-warning { color: var(--accent-color, var(--text)); }

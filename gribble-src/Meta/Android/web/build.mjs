@@ -24,7 +24,7 @@ const artwork = desktop+'/newtab/emoji-assets/';
 const sprite = (file,type) => 'data:image/'+type+';base64,'+fs.readFileSync(artwork+file).toString('base64');
 const images = {
     twemoji: Object.fromEntries(STANDARD_EMOJI_FILES.map(file => [file,sprite(file,'svg+xml')])),
-    kitchen: fs.readdirSync(artwork+'kitchen').filter(file=>file.endsWith('.webp')).sort()
+    kitchen: process.argv[3] === 'twemoji' ? [] : fs.readdirSync(artwork+'kitchen').filter(file=>file.endsWith('.webp')).sort()
         .map(file => sprite('kitchen/'+file,'webp')),
 };
 fs.writeFileSync(output+'/sprites.json', JSON.stringify(images));

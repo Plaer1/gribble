@@ -373,6 +373,7 @@ private:
     HashMap<u64, u64> m_execution_status_close_listener_ids;
     HashTable<u64> m_incomplete_site_activity_views;
     HashMap<String, NonnullRefPtr<XhrRequest>> m_xhrs;
+    Vector<NonnullRefPtr<DownloadRequest>> m_pending_download_choosers;
     HashMap<u64, NonnullRefPtr<DownloadRequest>> m_downloads;
     HashMap<String, OpenTabHandle> m_open_tab_handles;
     Vector<TabStorageEntry> m_tab_storage;

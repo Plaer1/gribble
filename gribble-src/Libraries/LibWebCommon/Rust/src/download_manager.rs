@@ -2007,7 +2007,11 @@ fn schedule(request: &Value) -> Result<Value, String> {
         .get("perHostLimit")
         .and_then(Value::as_u64)
         .unwrap_or(2);
-    if global_limit > 64 || per_host_limit > 32 {
+    let torrent_limit = request
+        .get("torrentLimit")
+        .and_then(Value::as_u64)
+        .unwrap_or(global_limit);
+    if global_limit > 64 || per_host_limit > 32 || torrent_limit > 64 {
         return Err("Concurrency limits are outside their supported bounds".to_owned());
     }
     let global_limit = global_limit as usize;
@@ -2026,10 +2030,15 @@ fn schedule(request: &Value) -> Result<Value, String> {
         }
     }
     let mut running = 0usize;
+    let mut active_torrents = 0u64;
     let mut running_by_host = HashMap::<String, usize>::new();
     let mut queued = Vec::new();
     for (index, job) in jobs.iter().enumerate() {
         let state = string_field(job, "state").unwrap_or("queued");
+        let torrent = string_field(job, "kind") == Some("torrent");
+        if torrent && state == "seeding" {
+            continue;
+        }
         if !matches!(
             state,
             "queued" | "running" | "paused" | "complete" | "failed" | "canceled"
@@ -2044,7 +2053,11 @@ fn schedule(request: &Value) -> Result<Value, String> {
         }
         if state == "running" {
             running += 1;
-            *running_by_host.entry(host.clone()).or_default() += 1;
+            if torrent {
+                active_torrents += 1;
+            } else {
+                *running_by_host.entry(host.clone()).or_default() += 1;
+            }
         }
         if state == "queued" {
             queued.push((
@@ -2054,24 +2067,35 @@ fn schedule(request: &Value) -> Result<Value, String> {
                 index,
                 string_field(job, "id").unwrap_or_default().to_owned(),
                 host,
+                torrent,
             ));
         }
     }
-    queued.sort_by_key(|(order, index, _, _)| (*order, *index));
+    queued.sort_by_key(|(order, index, ..)| (*order, *index));
     let mut ready = Vec::new();
     let mut seen_ids = HashSet::new();
-    for (_, _, id, host) in queued {
+    for (_, _, id, host, torrent) in queued {
         if id.is_empty() || id.len() > 128 || !seen_ids.insert(id.clone()) {
             continue;
         }
-        let host_limit = host_limits.get(&host).copied().unwrap_or(per_host_limit);
-        let host_running = running_by_host.get(&host).copied().unwrap_or(0);
-        if running >= global_limit || host_running >= host_limit {
-            continue;
+        if running >= global_limit {
+            break;
+        }
+        if torrent {
+            if active_torrents >= torrent_limit {
+                continue;
+            }
+            active_torrents += 1;
+        } else {
+            let limit = host_limits.get(&host).copied().unwrap_or(per_host_limit);
+            let count = running_by_host.entry(host).or_default();
+            if *count >= limit {
+                continue;
+            }
+            *count += 1;
         }
         ready.push(id);
         running += 1;
-        *running_by_host.entry(host.clone()).or_default() += 1;
     }
     Ok(json!({"readyIds":ready,"count":ready.len()}))
 }
@@ -2731,6 +2755,24 @@ mod tests {
             )["count"],
             0
         );
+    }
+
+    #[test]
+    fn mixed_queue_releases_seeds_and_counts_adopted_and_forced_jobs() {
+        let mut request = json!({"operation":"schedule","globalLimit":3,"torrentLimit":1,"jobs":[
+            {"id":"legacy","state":"running","host":"@system"},
+            {"id":"seed","kind":"torrent","state":"seeding"},
+            {"id":"t1","kind":"torrent","state":"queued"},
+            {"id":"t2","kind":"torrent","state":"queued"},
+            {"id":"web","host":"a.test","state":"queued"},
+            {"id":"later","host":"b.test","state":"queued"}
+        ]});
+        assert_eq!(call(request.clone())["readyIds"], json!(["t1", "web"]));
+        // A forced start already owns a slot, even when last in the list.
+        request["jobs"][3]["state"] = json!("running");
+        assert_eq!(call(request.clone())["readyIds"], json!(["web"]));
+        request["jobs"][3]["state"] = json!("seeding");
+        assert_eq!(call(request)["readyIds"], json!(["t1", "web"]));
     }
 
     #[test]

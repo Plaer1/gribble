@@ -5,6 +5,7 @@
  */
 
 #include <LibWebView/WebUI.h>
+#include <UI/Qt/DownloadSettingsPage.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/WebUIPage.h>
 
@@ -33,6 +34,12 @@ void WebUIPages::register_page(String host, String title, Factory factory)
 
 void WebUIPages::page_opened(u64 web_ui_id, String const& host, WebView::IsPrivate is_private, Optional<u64> owner_view_id)
 {
+    // The settings host is registered by LibWebView. Its Downloads section
+    // uses the same authenticated UI bridge as about:downloads.
+    if (host == "settings"sv && owner_view_id.has_value()) {
+        m_pages.set(web_ui_id, make<DownloadSettingsPage>(web_ui_id, is_private, *owner_view_id));
+        return;
+    }
     if (auto factory = m_factories.get(host); factory.has_value())
         m_pages.set(web_ui_id, (*factory)(web_ui_id, is_private, owner_view_id));
 }

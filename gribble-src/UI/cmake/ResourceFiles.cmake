@@ -632,6 +632,8 @@ set(ABOUT_SETTINGS_RESOURCES
     palette-icon.svg
     appearance.js
     blocking.js
+    downloads.js
+    downloads.css
     blocking.css
     browsing-behavior.js
     content.js

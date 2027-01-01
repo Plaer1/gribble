@@ -67,6 +67,23 @@ def run_test(binary, directory):
         wait_for("document.activeElement.localName === 'textarea'")
         script("press('Escape')")
         assert script("return document.activeElement === row()")
+        # The depth view must preserve the tree editor's selection and must not
+        # leave page styles or extra nodes behind when it closes.
+        script("document.getElementById('toggle-layers').click()")
+        wait_for("document.getElementById('layers-readout').textContent.includes('#sample')")
+        script("""
+            const slider = document.getElementById('layers-depth');
+            slider.value = 0;
+            slider.dispatchEvent(new Event('input'));
+            document.getElementById('layers-reset').click();
+            document.getElementById('layers-canvas').focus();
+            press('Escape');
+        """)
+        assert script("return document.getElementById('layers-depth').value === '18'")
+        assert script("return document.getElementById('dom-layers').hidden && row().classList.contains('selected')")
+        command("window", {"handle": original})
+        assert script("return document.body.innerHTML") == target
+        command("window", {"handle": inspector})
         script("action('Rename tag'); edit('aside')")
         wait_for("row()?.querySelector('.dom-tag').textContent.toLowerCase() === '<aside'")
         script("action('Undo')")

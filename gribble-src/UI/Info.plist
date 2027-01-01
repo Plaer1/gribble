@@ -48,6 +48,18 @@
         <array>
             <dict>
                 <key>CFBundleTypeName</key>
+                <string>BitTorrent metadata</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>torrent</string></array>
+                <key>CFBundleTypeMIMETypes</key>
+                <array><string>application/x-bittorrent</string></array>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+            </dict>
+            <dict>
+                <key>CFBundleTypeName</key>
                 <string>Web documents</string>
                 <key>CFBundleTypeRole</key>
                 <string>Viewer</string>
@@ -71,6 +83,16 @@
         </array>
         <key>CFBundleURLTypes</key>
         <array>
+            <dict>
+                <key>CFBundleURLName</key>
+                <string>Magnet link</string>
+                <key>CFBundleURLSchemes</key>
+                <array><string>magnet</string></array>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+            </dict>
             <dict>
                 <key>CFBundleURLName</key>
                 <string>Web site URL</string>

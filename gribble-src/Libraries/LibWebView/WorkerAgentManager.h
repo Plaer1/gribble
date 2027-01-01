@@ -176,7 +176,6 @@ private:
         ExtendedLifetimeEnded,
         AgentTerminated,
     };
-    struct WorkerAgent;
     void remove_agent(Web::HTML::WorkerAgentId, AgentRemovalCause);
     void remove_owner(Web::HTML::WorkerAgentId, Owner const& identity);
 

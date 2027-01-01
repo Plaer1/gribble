@@ -16,6 +16,7 @@ namespace Ladybird {
 class DefaultBrowserWindows final : public WebView::DefaultBrowser {
 public:
     DefaultBrowserWindows();
+    static bool can_handoff_magnet();
 
     virtual void refresh() override;
     virtual void make_default(Function<void(WebView::MakeDefaultBrowserResult const&)> on_complete) override;

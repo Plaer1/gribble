@@ -659,7 +659,7 @@ TEST_CASE(horizontal_stack_strip_virtualizes_large_secondary_row)
         if (reorder_delta.has_value())
             strip.refresh(reorder_delta.value());
     });
-    auto target_global = secondary.viewport()->mapToGlobal(target_position.value() + QPoint { 32, 0 });
+    auto target_global = secondary.viewport()->mapToGlobal(target_position.value() + QPoint { 6, 0 });
     drag_item_to(secondary, source_position.value(), target_global);
     EXPECT(model.children(1, StackId { 10 })[0] == ModelItemId::tab(2));
     EXPECT(model.children(1, StackId { 10 })[1] == ModelItemId::tab(1));
@@ -686,6 +686,7 @@ TEST_CASE(dwell_groups_a_tab_into_a_nested_stack_across_strip_rows)
     strip.show();
     QApplication::processEvents();
     strip.set_current_tab(2);
+    wait_for_qt_timers(240);
     auto& intermediate = *strip.intermediate_strip_at(0);
     auto source_position = position_of_item(intermediate, ModelItemId::tab(20));
     auto target_position = position_of_item(intermediate, ModelItemId::stack({ 11 }));
@@ -1573,6 +1574,7 @@ TEST_CASE(child_row_new_tab_buttons_follow_content_and_remain_reachable_during_o
     strip.show();
     QApplication::processEvents();
     strip.set_current_tab(80);
+    wait_for_qt_timers(240);
     QApplication::processEvents();
 
     Vector<StackId> requested_stacks;
@@ -1662,6 +1664,14 @@ TEST_CASE(child_row_new_tab_buttons_follow_content_and_remain_reachable_during_o
         QApplication::processEvents();
         EXPECT_EQ(button->geometry().left(), row->viewport()->geometry().right() + 1);
     }
+    // A reused secondary row must not silently redirect a held press.
+    secondary_button->pressed();
+    strip.set_current_tab(81);
+    secondary_button->clicked();
+    EXPECT_EQ(requested_stacks.size(), 2 * rows.size());
+    strip.set_current_tab(80);
+    QApplication::processEvents();
+
     strip.set_horizontal_tabs_at_bottom(false);
 
     strip.set_mode(Ladybird::TabStackStrip::Mode::Vertical);

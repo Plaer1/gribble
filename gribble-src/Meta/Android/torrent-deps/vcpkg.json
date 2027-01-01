@@ -1,0 +1,7 @@
+{
+  "builtin-baseline": "50148a28eff131ab790ec49383ac5d27ebb2ea59",
+  "dependencies": [
+    { "name": "libtorrent", "default-features": false, "features": ["deprfun"] },
+    "nlohmann-json"
+  ]
+}

@@ -1282,6 +1282,44 @@ TEST_CASE(tab_state_settings_preserve_legacy_defaults_and_roundtrip_new_modes)
     remove_settings_file();
 }
 
+TEST_CASE(background_tab_loading_and_album_cover_settings)
+{
+    auto defaults = WebView::Settings::parse_tab_settings(JsonValue { JsonObject {} });
+    EXPECT_EQ(defaults.tab_load_policy, WebView::TabLoadPolicy::OnOpen);
+    EXPECT_EQ(defaults.tab_load_threshold, 10);
+
+    JsonObject input;
+    input.set("tabLoadPolicy"sv, "on-focus"sv);
+    input.set("tabLoadThreshold"sv, 1);
+    auto parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
+    EXPECT_EQ(parsed.tab_load_policy, WebView::TabLoadPolicy::OnFocus);
+    EXPECT_EQ(parsed.tab_load_threshold, 1);
+
+    input.set("tabLoadPolicy"sv, "after-threshold"sv);
+    input.set("tabLoadThreshold"sv, 65535);
+    input.set("cyclerPresentation"sv, "album-cover"sv);
+    parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
+    remove_settings_file();
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        settings.set_tab_settings(parsed);
+    }
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT_EQ(reloaded.tab_settings().tab_load_policy, WebView::TabLoadPolicy::AfterThreshold);
+    EXPECT_EQ(reloaded.tab_settings().tab_load_threshold, 65535);
+    EXPECT_EQ(reloaded.tab_settings().cycler_presentation, WebView::TabCyclerPresentation::AlbumCover);
+    remove_settings_file();
+
+    input.set("tabLoadPolicy"sv, "invalid"sv);
+    input.set("tabLoadThreshold"sv, 0);
+    auto invalid = WebView::Settings::parse_tab_settings(JsonValue { input }, parsed);
+    EXPECT_EQ(invalid.tab_load_policy, WebView::TabLoadPolicy::AfterThreshold);
+    EXPECT_EQ(invalid.tab_load_threshold, 65535);
+    input.set("tabLoadThreshold"sv, 65536);
+    invalid = WebView::Settings::parse_tab_settings(JsonValue { input });
+    EXPECT_EQ(invalid.tab_load_threshold, 10);
+}
+
 TEST_CASE(tab_state_settings_reject_unknown_enums_and_bound_inactive_age)
 {
     JsonObject input;

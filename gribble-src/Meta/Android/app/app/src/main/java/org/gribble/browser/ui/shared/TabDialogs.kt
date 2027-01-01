@@ -4,6 +4,19 @@ import org.gribble.browser.uiText
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.flow.drop
+import org.gribble.browser.engine.GribbleEngineBox.Tab
+import org.gribble.browser.ui.FaviconTile
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -72,21 +85,23 @@ internal fun TabDialogs(model: BrowserModel) {
     val state=rememberLazyListState()
     val c=Design.chrome()
     val selected=rows.indexOfFirst { it.id==controls.highlight }
-    LaunchedEffect(selected) { if (selected>=0) state.scrollToItem(selected) }
+    LaunchedEffect(selected) { if (!model.settings.albumCover && selected>=0) state.scrollToItem(selected) }
     @Composable fun body() {
         Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
             Text(uiText("Tab cycler"),style=Design.Font.title)
             if (keyboard) Text(uiText("Release Ctrl to switch · Esc to cancel"))
             else {
                 OutlinedTextField(query,{query=it},Modifier.fillMaxWidth(),singleLine=true,label={Text(uiText("Search tabs"))})
-                if (model.settings.cyclePreview) Text(uiText("Hold a tab to preview it."),style=Design.Font.caption,color=c.muted)
+                if (!model.settings.albumCover && model.settings.cyclePreview) Text(uiText("Hold a tab to preview it."),style=Design.Font.caption,color=c.muted)
                 FilterChip(inactive,{inactive=!inactive},{Text(uiText("Inactive · %1 days", model.settings.inactiveDays))})
             }
             val preview = rows.getOrNull(selected)?.let(controls::preview)
-            if (model.settings.cyclePreview && preview!=null)
+            if (!model.settings.albumCover && model.settings.cyclePreview && preview!=null)
                 Image(preview.asImageBitmap(),uiText("Page preview"),Modifier.fillMaxWidth().height(112.dp))
             if (rows.isEmpty()) Text(uiText("No matching tabs"))
-            LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),state=state) {
+            else if (model.settings.albumCover) {
+                AlbumCovers(model,rows,selected.coerceAtLeast(0),Modifier.weight(1f,fill=false))
+            } else LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),state=state) {
                 items(rows,key={it.id}) { tab ->
                     val highlighted=tab.id==controls.highlight
                     Row(Modifier.fillMaxWidth().background(if (highlighted) c.accent.copy(alpha=.16f)
@@ -115,5 +130,83 @@ internal fun TabDialogs(model: BrowserModel) {
         }
     } else androidx.compose.ui.window.Dialog(onDismissRequest={controls.end()}) {
         Surface(Modifier.heightIn(max=600.dp),shape=MaterialTheme.shapes.large) { body() }
+    }
+}
+
+@Composable
+private fun AlbumCovers(model: BrowserModel, rows: List<Tab>, index: Int, modifier: Modifier) {
+    val controls = model.tabControls
+    val chrome = Design.chrome()
+    val ids = rows.map { it.id }
+    val tilt = android.animation.ValueAnimator.areAnimatorsEnabled()
+    val pager = rememberPagerState(initialPage = index) { rows.size }
+    // Preview changes only. The existing release / tap path commits once.
+    LaunchedEffect(index,ids) {
+        if (pager.currentPage != index) pager.scrollToPage(index)
+        controls.pointAt(ids[index])
+    }
+    LaunchedEffect(pager,ids) {
+        snapshotFlow { pager.settledPage }.drop(1).collect { page ->
+            ids.getOrNull(page)?.let(controls::pointAt)
+        }
+    }
+    BoxWithConstraints(modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+        HorizontalPager(state = pager, key = { ids[it] },
+            contentPadding = PaddingValues(horizontal = maxWidth * .15f),
+            modifier = Modifier.fillMaxSize().pointerInput(ids) {
+                var remainder = 0f
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type != PointerEventType.Scroll) continue
+                        val change = event.changes.firstOrNull() ?: continue
+                        if (change.isConsumed) continue
+                        val delta = change.scrollDelta
+                        remainder += if (kotlin.math.abs(delta.x) > kotlin.math.abs(delta.y)) delta.x else delta.y
+                        val steps = remainder.toInt()
+                        remainder -= steps
+                        if (steps != 0) controls.step(steps,ids)
+                        change.consume()
+                    }
+                }
+            }) { page ->
+            val tab = rows[page]
+            val title = controls.display(tab).ifBlank { uiText("New tab") }
+            val host = remember(tab.url) { android.net.Uri.parse(tab.url).host.orEmpty() }
+            val group = model.stacks.firstOrNull { it.id == tab.stackId }?.name
+            val preview = controls.preview(tab)
+            val highlighted = tab.id == controls.highlight
+            Surface(Modifier.fillMaxSize().graphicsLayer {
+                val offset = (page - pager.currentPage - pager.currentPageOffsetFraction).coerceIn(-1f,1f)
+                rotationY = if (tilt) -28f * offset else 0f
+                cameraDistance = density * 32f
+                scaleY = if (tilt) 1f - kotlin.math.abs(offset) * .18f else 1f
+            }.padding(4.dp).semantics { selected = highlighted },
+                shape = MaterialTheme.shapes.large, color = chrome.sheet,
+                border = BorderStroke(2.dp,if (highlighted) chrome.accent else chrome.divider)) {
+                Column(Modifier.clickable { controls.end(tab.id) }.padding(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FaviconTile(tab.url,title)
+                        Text(title,Modifier.weight(1f).padding(horizontal=6.dp),maxLines=1,
+                            overflow=TextOverflow.Ellipsis,color=chrome.text)
+                        when {
+                            model.engine.audio.muted(tab.id) -> Icon(Icons.AutoMirrored.Filled.VolumeOff,uiText("Muted"),tint=chrome.icon)
+                            model.engine.audio.audible(tab.id) -> Icon(Icons.AutoMirrored.Filled.VolumeUp,uiText("Playing audio"),tint=chrome.icon)
+                        }
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth().padding(vertical=6.dp).background(chrome.hover,MaterialTheme.shapes.medium),
+                        contentAlignment=Alignment.Center) {
+                        when {
+                            tab.isPrivate -> Icon(Icons.Default.Lock,uiText("Private"),tint=chrome.icon)
+                            preview != null -> Image(preview.asImageBitmap(),null,Modifier.fillMaxSize(),
+                                alignment=Alignment.TopCenter,contentScale=ContentScale.Crop)
+                            else -> FaviconTile(tab.url,title)
+                        }
+                    }
+                    Text(listOfNotNull(group?.ifBlank { uiText("Stack") }, host.ifBlank { tab.engineName }).joinToString(" · "),
+                        style=Design.Font.caption,color=chrome.muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }

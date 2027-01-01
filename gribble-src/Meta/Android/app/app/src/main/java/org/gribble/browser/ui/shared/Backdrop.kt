@@ -89,7 +89,7 @@ internal class SceneView(context: Context) : WebView(context) {
                     window.effect?.dispose();
                     window.still = config.lowMotion;
                     host.dataset.theme = document.documentElement.dataset.theme = '$mode';
-                    window.effect = gribbleScene(host,config,window.artwork,true,${pack != null});
+                    window.effect = gribbleScene(host,config,window.artwork,true,${pack?.size() ?: 0});
                 }
             })();
         """.trimIndent(), null)

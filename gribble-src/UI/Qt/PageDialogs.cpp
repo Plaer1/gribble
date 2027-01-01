@@ -8,19 +8,23 @@
 
 #include <AK/ScopeGuard.h>
 #include <LibCore/BrowserVersion.h>
+#include <LibURL/ExtensionScheme.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebUI.h>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/JavaScriptDialog.h>
 #include <UI/Qt/PageCover.h>
 #include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/TorrentPicker.h>
 #include <UI/Qt/WebContentView.h>
 
+#include <QApplication>
 #include <QCalendarWidget>
 #include <QColorDialog>
 #include <QCursor>
@@ -36,6 +40,7 @@
 #include <QPushButton>
 #include <QTextCharFormat>
 #include <QTimeEdit>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -310,6 +315,19 @@ void PageDialogs::connect_questions()
 
     m_view.on_request_external_url_confirmation = [this](auto const& url, auto const& initiator_origin, String const& handler_name, auto on_complete) {
         if (m_javascript_dialog->is_open() || m_color_picker_dialog || m_external_url_confirmation_dialog || !prepare_to_open()) {
+            on_complete(false);
+            return;
+        }
+
+        if (url.scheme() == "magnet"sv) {
+            if (m_popup_extension_name.isEmpty() && initiator_origin.scheme().has_value() && !URL::is_extension_scheme(*initiator_origin.scheme())) {
+                auto id = m_view.view_id();
+                QTimer::singleShot(0, &m_view, [view = &m_view, id, source = torrent_source_from_user_url(url)] {
+                    auto* window = qobject_cast<BrowserWindow*>(view->window());
+                    if (window && view->isVisible() && view->view_id() == id && !QApplication::activeModalWidget())
+                        open_torrent_picker(*window, id, view->is_private(), source);
+                });
+            }
             on_complete(false);
             return;
         }

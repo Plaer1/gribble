@@ -55,8 +55,28 @@ class MainActivity : ComponentActivity() {
     internal val pairingAlarms by lazy { PairingAlarms(this) }
 
     private fun acceptLink(intent: Intent) {
+        if (intent.action == "org.gribble.browser.DOWNLOADS") {
+            model.open(org.gribble.browser.model.ChromePage.Downloads)
+            return
+        }
         if (intent.action != Intent.ACTION_VIEW) return
-        model.newTab(incomingWebLink(intent.dataString) ?: return)
+        val uri = intent.data ?: return
+        when {
+            uri.scheme.equals("magnet", true) -> model.offerTorrent(uri.toString())
+            uri.scheme == "content" && !uri.authority.isNullOrBlank() &&
+                intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 &&
+                checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION) == android.content.pm.PackageManager.PERMISSION_GRANTED -> {
+                // Some document providers let Android resolve the MIME type from the granted URI.
+                lifecycleScope.launch {
+                    val type = intent.type ?: kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        runCatching { contentResolver.getType(uri) }.getOrNull()
+                    }
+                    if (type.equals("application/x-bittorrent",true)) model.offerTorrent(uri.toString())
+                }
+            }
+            else -> model.newTab(incomingWebLink(intent.dataString) ?: return)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -66,10 +86,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        org.gribble.browser.downloads.DownloadQueue.get(this).refresh()
         model.engine.uploads.launch = { filePicker.launch(it) }
         model.engine.access.foreground = {
             model.openPage == org.gribble.browser.model.ChromePage.None &&
-                model.tabControls.cycle.isEmpty() && model.tabControls.pending == null && model.tabControls.previewing == null && !model.showTabsSheet && !model.showMenu && model.pendingDownload == null &&
+                model.tabControls.cycle.isEmpty() && model.tabControls.pending == null && model.tabControls.previewing == null && !model.showTabsSheet && !model.showMenu && model.pendingDownload == null && model.torrentSource == null &&
                 lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
         }
     }
@@ -78,7 +99,7 @@ class MainActivity : ComponentActivity() {
         if (model.tabControls.previewing!=null) return false
         if (model.openPage == org.gribble.browser.model.ChromePage.None && !model.showTabsSheet &&
             !model.showMenu && model.tabControls.pending == null && model.engine.access.pending == null &&
-            model.pendingDownload == null && model.pageFind.available) {
+            model.pendingDownload == null && model.torrentSource == null && model.pageFind.available) {
             val open = event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_F
             val advance = event.keyCode == KeyEvent.KEYCODE_F3 || (event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_G)
             if (open || advance || (model.isFinding && event.keyCode == KeyEvent.KEYCODE_ESCAPE)) {
@@ -101,7 +122,7 @@ class MainActivity : ComponentActivity() {
             return true
         }
         if (event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_TAB && tabs.pending == null &&
-            model.engine.access.pending == null && model.pendingDownload == null) {
+            model.engine.access.pending == null && model.pendingDownload == null && model.torrentSource == null) {
             if (event.action == KeyEvent.ACTION_DOWN) tabs.begin(true,if (event.isShiftPressed) -1 else 1)
             return true
         }
@@ -210,10 +231,17 @@ class MainActivity : ComponentActivity() {
                     color = Design.chrome().page,
                 ) {
                     AdaptiveBrowserRoot(model = browserModel)
-                    org.gribble.browser.ui.shared.TabDialogs(model)
-                    org.gribble.browser.ui.pages.SiteAccessPrompt(model)
-                    model.pendingDownload?.let { (url, name) ->
-                        DownloadPrompt(url, name, model.engine.blobs.pending, model::dismissDownload)
+                    val source = model.torrentSource
+                    if (source != null) {
+                        org.gribble.browser.ui.pages.TorrentConsent(model, source) { model.dismissTorrent() }
+                    } else {
+                        org.gribble.browser.ui.shared.TabDialogs(model)
+                        org.gribble.browser.ui.pages.SiteAccessPrompt(model)
+                        model.pendingDownload?.let { offer ->
+                            DownloadPrompt(offer, model.engine.blobs.pending, model::dismissDownload) {
+                                model.open(org.gribble.browser.model.ChromePage.Downloads)
+                            }
+                        }
                     }
                 }
             }

@@ -678,15 +678,59 @@ def run_bounded_lazy_restore_probe(browser_binary, seed_binary, server):
             devtools_helpers["stop"](process)
 
 
+def run_tab_load_probe(browser_binary, server):
+    # Run under xvfb-run with xdotool. Positional URLs exercise ordinary new
+    # window and background admission, without WebDriver changing startup.
+    paths = [f"/tabs/{index}" for index in range(4)]
+    urls = [f"http://127.0.0.1:{server.server_port}{path}" for path in paths]
+    for policy, threshold, eager in (
+        (None, 0, 4),
+        ("on-focus", 10, 1),
+        ("after-threshold", 1, 1),
+        ("after-threshold", 2, 2),
+        ("after-threshold", 3, 3),
+        ("after-threshold", 4, 4),
+    ):
+        server.begin_restore_probe(delay_background_requests=False)
+        with tempfile.TemporaryDirectory(prefix="gribble-tab-load-") as temporary_directory:
+            profile = Path(temporary_directory)
+            (profile / "config").mkdir()
+            settings = {"firstRunComplete": True, "restorePreviousSession": False}
+            if policy:
+                settings["tabs"] = {"tabLoadPolicy": policy, "tabLoadThreshold": threshold}
+            (profile / "config" / "Settings.json").write_text(json.dumps(settings))
+            process, client, _, _ = start_browser(browser_binary, profile, dict(os.environ, QT_QPA_PLATFORM="xcb"), urls)
+            try:
+                wait_until("eager requests", lambda: len(server.request_snapshot()) >= eager)
+                time.sleep(0.75)
+                requests = server.request_snapshot()
+                assert sorted(requests) == paths[:eager], (policy, threshold, requests)
+                if eager < len(paths):
+                    window = subprocess.check_output(
+                        ["xdotool", "search", "--onlyvisible", "--pid", str(process.pid)], text=True
+                    ).splitlines()[-1]
+                    subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "ctrl+4"], timeout=5, check=True)
+                    wait_until("selected deferred request", lambda: paths[3] in server.request_snapshot())
+                    time.sleep(0.5)
+                    requests = server.request_snapshot()
+                    assert sorted(requests) == paths[:eager] + [paths[3]], (policy, threshold, requests)
+                print(f"PASS: {policy or 'default'} threshold {threshold}, {eager} of 4 pages loaded on open")
+            finally:
+                client.close()
+                devtools_helpers["stop"](process)
+
+
 def main():
     if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--bounded-lazy-restore-probe"):
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} LADYBIRD_BINARY SEED_QT_TAB_SESSION_BINARY [--bounded-lazy-restore-probe]")
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} LADYBIRD_BINARY (--tab-load-probe | SEED_QT_TAB_SESSION_BINARY [--bounded-lazy-restore-probe])")
     browser_binary, seed_binary = sys.argv[1:3]
     bounded_probe = len(sys.argv) == 4
     server = BackgroundRequestServer()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        if bounded_probe:
+        if seed_binary == "--tab-load-probe":
+            run_tab_load_probe(browser_binary, server)
+        elif bounded_probe:
             run_bounded_lazy_restore_probe(browser_binary, seed_binary, server)
         else:
             run_restore_case(browser_binary, seed_binary, server, "flat", TAB_COUNT)

@@ -45,7 +45,11 @@ public:
     static void open_for_candidate(BrowserWindow&, u64 view_id, WebView::IsPrivate, JsonObject candidate);
 
 private:
-    DownloadPickerDialog(BrowserWindow&, u64 view_id, WebView::IsPrivate, bool quick_download = false);
+    friend void open_torrent_picker(BrowserWindow&, u64, WebView::IsPrivate, QString);
+    void begin_torrent(QString source = {});
+    void setup_torrent_picker(QString source);
+
+    DownloadPickerDialog(BrowserWindow&, u64 view_id, WebView::IsPrivate, bool quick_download = false, Optional<QString> torrent = {});
 
     void load_catalog_and_preferences();
     void set_initial_candidate(JsonObject);
@@ -89,6 +93,7 @@ private:
     Vector<u64> m_collection_views;
     u64 m_collection_skipped_candidates { 0 };
     bool m_batch_expansion { false };
+    Optional<QString> m_pending_torrent;
     bool m_quick_download { false };
     bool m_quick_confirmation_accepted { false };
     bool m_collection_selection_only { false };

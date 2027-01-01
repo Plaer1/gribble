@@ -486,9 +486,11 @@ pub struct CallShape {
 #[derive(Clone, Copy)]
 struct ValueShape {
     ty: libwasm_jit::ir::Type,
+    #[cfg_attr(all(windows, target_arch = "aarch64"), allow(dead_code))]
     place: libwasm_jit::convention::Place,
     home: usize,
     slots: usize,
+    #[cfg_attr(all(windows, target_arch = "aarch64"), allow(dead_code))]
     register: usize,
     in_save_area: bool,
     adapter_slot: usize,

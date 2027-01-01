@@ -1,1 +1,8 @@
-{ global: Java_org_gribble_browser_engine_AppearancePolicy_process; Java_org_gribble_browser_engine_AppearancePolicy_validDashboard; local: *; };
+{
+    global:
+        Java_org_gribble_browser_engine_AppearancePolicy_process;
+        Java_org_gribble_browser_engine_AppearancePolicy_validDashboard;
+        Java_org_gribble_browser_downloads_TorrentBridge_nativePlan;
+        Java_org_gribble_browser_downloads_TorrentBridge_nativeRetryDelayMs;
+    local: *;
+};

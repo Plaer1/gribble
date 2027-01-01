@@ -31,7 +31,7 @@ static constexpr StringView prog_id_name = LADYBIRD_WINDOWS_PROG_ID ""sv;
 static constexpr StringView registered_applications_key = "Software\\RegisteredApplications"sv;
 
 static constexpr Array url_schemes { "http"sv, "https"sv };
-static constexpr Array file_extensions { ".htm"sv, ".html"sv, ".xht"sv, ".xhtml"sv };
+static constexpr Array file_extensions { ".htm"sv, ".html"sv, ".xht"sv, ".xhtml"sv, ".torrent"sv };
 
 static ByteString prog_id_key()
 {
@@ -110,19 +110,30 @@ static bool is_registered_in(HKEY root)
     return RegGetValueW(root, key.data(), name.data(), RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
 }
 
-static bool opens_links_with_scheme(IApplicationAssociationRegistration& registration, StringView scheme)
+static Optional<bool> opens_links_with_scheme(IApplicationAssociationRegistration& registration, StringView scheme)
 {
     auto wide_scheme = MUST(to_wide_string(scheme));
 
     LPWSTR handler = nullptr;
-    if (FAILED(registration.QueryCurrentDefault(wide_scheme.data(), AT_URLPROTOCOL, AL_EFFECTIVE, &handler)))
-        return false;
+    if (FAILED(registration.QueryCurrentDefault(wide_scheme.data(), AT_URLPROTOCOL, AL_EFFECTIVE, &handler)) || !handler)
+        return {};
     ScopeGuard free_handler = [&] {
         CoTaskMemFree(handler);
     };
 
     auto handler_name = from_wide_string(handler, wcslen(handler));
-    return handler_name.has_value() && handler_name->equals_ignoring_ascii_case(prog_id_name);
+    if (!handler_name.has_value() || handler_name->is_empty())
+        return {};
+    return handler_name->equals_ignoring_ascii_case(prog_id_name);
+}
+
+bool DefaultBrowserWindows::can_handoff_magnet()
+{
+    ComPtr<IApplicationAssociationRegistration> registration;
+    if (FAILED(CoCreateInstance(CLSID_ApplicationAssociationRegistration, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&registration))))
+        return false;
+    auto ours = opens_links_with_scheme(*registration.Get(), "magnet"sv);
+    return ours.has_value() && !*ours;
 }
 
 static ErrorOr<void> set_value_for_current_user(StringView key, StringView name, StringView value)
@@ -161,6 +172,8 @@ static ErrorOr<void> register_for_current_user(StringView executable_path)
     TRY(set_value_for_current_user(capabilities, "ApplicationIcon"sv, icon));
     for (auto scheme : url_schemes)
         TRY(set_value_for_current_user(ByteString::formatted("{}\\URLAssociations", capabilities), scheme, prog_id_name));
+    // Advertise as an option without including magnet in default-browser checks.
+    TRY(set_value_for_current_user(ByteString::formatted("{}\\URLAssociations", capabilities), "magnet"sv, prog_id_name));
     for (auto extension : file_extensions)
         TRY(set_value_for_current_user(ByteString::formatted("{}\\FileAssociations", capabilities), extension, prog_id_name));
     TRY(set_value_for_current_user(ByteString::formatted("{}\\StartMenu", capabilities), "StartMenuInternet"sv, application_name));
@@ -253,7 +266,7 @@ void DefaultBrowserWindows::refresh()
         return;
     }
 
-    auto opens_links = all_of(url_schemes, [&](auto scheme) { return opens_links_with_scheme(*registration.Get(), scheme); });
+    auto opens_links = all_of(url_schemes, [&](auto scheme) { return opens_links_with_scheme(*registration.Get(), scheme).value_or(false); });
     auto is_default = opens_links && prog_id_opens_this_browser();
     did_read_status(is_default ? DefaultBrowserStatus::Default : DefaultBrowserStatus::NotDefault);
 }

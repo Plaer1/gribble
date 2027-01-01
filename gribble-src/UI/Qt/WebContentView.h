@@ -106,6 +106,7 @@ struct WebContentViewInitialState {
     // The page host that the Hub makes the view in, which is the one that the view is added to afterwards.
     Optional<u64> id_of_page_host_in_hub;
     bool is_tab { true };
+    bool open_asynchronously { false };
     bool is_restoring_deferred_tab { false };
     Optional<WebView::LogicalTabIdentity> logical_tab_identity {};
     Optional<WebView::SessionWindowId> logical_window_id {};

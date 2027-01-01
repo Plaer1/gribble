@@ -107,6 +107,17 @@ internal fun tabChecks(app: Application) {
         controls.groupSelected()
         val group=model.activeTab!!.stackId
         check(group!=0 && model.tabsInStack(group).size==2)
+        val original=model.activeTabId
+        val outsider=fresh()
+        model.newTab("",false,group)
+        val member=model.activeTabId
+        check(model.activeTab!!.stackId==group)
+        model.selectTab(outsider)
+        model.selectTab(member)
+        model.closeActiveTab()
+        check(model.activeTabId==original)
+        model.closeTab(outsider)
+        check(model.activeTabId==original)
         settings.confirmTabs=true
         settings.confirmCount="2"
         model.closeStack(group,false)
@@ -117,6 +128,22 @@ internal fun tabChecks(app: Application) {
         controls.resolveClose(true)
         check(model.tabs.size==1 && model.activeTab!!.url.isEmpty() && controls.pins.isEmpty())
         val dashboard=model.activeTabId
+        settings.tabLoadPolicy="after-threshold"
+        settings.tabLoadThreshold="1"
+        settings.albumCover=true
+        val links=listOf("https://related.invalid/one","https://related.invalid/two")
+        links.forEach { model.openLink(it,false,0) }
+        val deferred=model.tabs.filter { it.id!=dashboard }
+        check(deferred.map { it.url }==links)
+        check(deferred.all { it.sleeping && model.engine.webViewForTab(it.id)==null })
+        controls.begin(false)
+        controls.pointAt(deferred.first().id)
+        controls.end()
+        check(model.activeTabId==dashboard && deferred.all { model.engine.webViewForTab(it.id)==null })
+        deferred.forEach { model.closeTab(it.id) }
+        settings.tabLoadPolicy="on-open"
+        settings.tabLoadThreshold="10"
+        settings.albumCover=false
         check(model.engine.newTab("https://restore.invalid/",false,true))
         val sleeping=model.tabs.last().id
         controls.pin(sleeping,true)

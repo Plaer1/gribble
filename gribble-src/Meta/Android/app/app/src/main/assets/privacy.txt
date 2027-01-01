@@ -1,0 +1,17 @@
+Gribble for Android privacy policy
+
+Gribble stores your settings, bookmarks, tabs, browsing history, site permissions, cookies, site data and download records on your device. Websites and services you use have their own privacy policies. They receive network information such as your IP address, browser details, requested addresses and any information you submit.
+
+Search and page tools
+Your search provider receives submitted searches and, when suggestions are enabled, may receive text as you type. When you translate a page, Google Translate receives its address. Sharing, opening files, uploading files and sending selected text to other apps can disclose the content you choose to the destination. Only grant camera, microphone and approximate location access to sites you trust. You can revoke permissions in Gribble or Android settings.
+
+Automatic connections
+Weather requests can send a place name or location coordinates to Open-Meteo. Gribble checks enabled filter providers and GitHub for filter and Dark Reader updates. These services can see network details like your IP address and request time. Turn off automatic connections in Privacy and security to disable these background checks. Manual requests and ordinary browsing still work.
+
+Retention and controls
+No-history tabs skip history and session restore. On WebView versions without isolated profiles, these tabs can share cookies and storage with ordinary tabs. No-history mode does not hide activity from websites or network operators. Saved downloads and bookmarks remain. Use Privacy and security to clear browsing data. Remove bookmarks separately and delete downloaded files with your file manager. Clearing app storage in Android removes local app data. It cannot erase information already sent to another service.
+
+Security
+Gribble uses Android app storage for browser data and disables Android app backup. Browser service requests such as weather and translation use HTTPS. Files saved outside the app can be accessible to other apps. Third-party services apply their own retention and deletion rules.
+
+Contact the Gribble project about privacy at https://github.com/Plaer1/gribble/issues. This is public. Do not include private information.

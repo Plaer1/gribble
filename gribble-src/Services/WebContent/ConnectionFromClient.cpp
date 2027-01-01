@@ -63,6 +63,7 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/DOM/ShadowRootInlines.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
 #include <LibWeb/Editing/EditingHistory.h>
@@ -1950,11 +1951,65 @@ void ConnectionFromClient::indexed_db_events(u64 client_id, ByteBuffer events)
     Web::IndexedDB::indexed_db_did_receive_events(client_id, events);
 }
 
+// A single read of committed geometry for the Inspector. Stay in the inspected
+// document's coordinate space: a frame is a box, not a second walk into its page.
+static JsonObject inspect_dom_layers(Web::DOM::Document& document)
+{
+    Web::Layout::ForcedReadScope read { document };
+    document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
+    auto navigable = document.navigable();
+    if (!navigable || !document.layout_is_up_to_date())
+        return {};
+
+    auto viewport = navigable->viewport_size();
+    Web::CSSPixelRect bounds { {}, viewport };
+    auto mapping = Web::Painting::viewport_mapping(document);
+    JsonObject snapshot;
+    JsonArray boxes;
+    size_t visited = 0;
+    document.for_each_shadow_including_inclusive_descendant([&](Web::DOM::Node& node) {
+        if (++visited > 25000 || boxes.size() >= 1500) {
+            snapshot.set("truncated"sv, true);
+            return Web::TraversalDecision::Break;
+        }
+        if (!node.is_element())
+            return Web::TraversalDecision::Continue;
+        auto const* layout = node.layout_node(read);
+        if (!layout || !Web::Painting::has_committed_box(*layout) || !Web::Painting::is_visible(*layout))
+            return Web::TraversalDecision::Continue;
+        auto rect = Web::Painting::bounding_client_rect(*layout, mapping).intersected(bounds);
+        if (rect.is_empty())
+            return Web::TraversalDecision::Continue;
+        JsonArray box;
+        box.must_append(node.unique_id().value());
+        box.must_append(rect.x().to_double());
+        box.must_append(rect.y().to_double());
+        box.must_append(rect.width().to_double());
+        box.must_append(rect.height().to_double());
+        boxes.must_append(move(box));
+        return Web::TraversalDecision::Continue;
+    });
+    snapshot.set("width"sv, viewport.width().to_double());
+    snapshot.set("height"sv, viewport.height().to_double());
+    snapshot.set("boxes"sv, move(boxes));
+    return snapshot;
+}
+
 void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options_value, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
+
+    // A geometry refresh must not change the selected element or its pseudo state.
+    if (property_type == WebView::DOMNodeProperties::Type::Layout && options_value.is_object() && options_value.as_object().get_bool("domLayers"sv).value_or(false)) {
+        auto document = page->page().local_top_level_document();
+        if (document && document->unique_id() == node_id)
+            reply(inspect_dom_layers(*document));
+        else
+            reply({});
+        return;
+    }
 
     clear_inspected_dom_node(page_id);
 
@@ -3846,7 +3901,7 @@ void ConnectionFromClient::pairing_page(Web::PageId page_id, u64 request_id, Web
             return fail("stale_target"sv);
         auto* node = Web::DOM::Node::from_unique_id(Web::UniqueNodeID(*number));
         auto* element = as_if<Web::HTML::HTMLElement>(node);
-        if (!element || &element->document() != document.ptr() || !document->contains(*element))
+        if (!element || &element->document() != document.ptr() || &element->root() != document.ptr())
             return fail("stale_target"sv);
         auto role = pairing_role(*element);
         // Reuse the exact hit-tested point. The first pass only locates the

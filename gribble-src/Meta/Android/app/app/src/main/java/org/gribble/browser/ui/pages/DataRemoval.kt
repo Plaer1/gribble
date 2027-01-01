@@ -57,7 +57,10 @@ internal fun RemovalReview(model: BrowserModel, selection: DataRemoval, dismiss:
             confirmButton={TextButton(enabled=canClear,onClick={
                 val since = range.start()
                 if (history) model.clearHistory(since)
-                if (downloads) model.library.clearDownloads(since)
+                if (downloads) {
+                    model.library.clearDownloads(since)
+                    org.gribble.browser.downloads.DownloadQueue.get(context).clearHistory(since)
+                }
                 if ((storage || cache) && (!timed || running)) model.engine.clearBrowsingData(storage,cache,since) { failed ->
                     if (failed > 0) android.widget.Toast.makeText(context,
                         uiText("Some Gribble tabs didn’t confirm clearing. Try again or close those tabs."),

@@ -142,7 +142,8 @@ private:
     };
 
     void handle_user_activation(WebView::ModelItemId);
-    void handle_new_tab_button_clicked(TabStripView const&);
+    void connect_new_tab_button(QToolButton&, TabStripView&);
+    Optional<WebView::StackId> new_tab_target(TabStripView const&) const;
     void navigate_to_stack(WebView::StackId, bool preserve_current_tab);
     Optional<WebView::SessionTabId> preferred_descendant(WebView::StackId) const;
     bool is_descendant_of(WebView::SessionTabId, WebView::StackId) const;
@@ -216,6 +217,7 @@ private:
     DoubleClickCallback m_on_leaf_double_clicked;
     PlainLeafClickCallback m_on_plain_leaf_clicked;
     GeometryChangeCallback m_on_geometry_changed;
+    Optional<WebView::StackId> m_pressed_new_tab_stack;
     NewTabInStackCallback m_on_new_tab_in_stack;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;

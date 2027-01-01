@@ -84,7 +84,11 @@ class GribbleEngineBox : AutoCloseable {
         }
     }
 
-    fun handleDownloads(handler: (String, String) -> Unit) {
+    internal fun handleMagnet(handler: (String) -> Unit) {
+        backend.onMagnet = handler
+    }
+
+    internal fun handleDownloads(handler: (org.gribble.browser.DownloadOffer) -> Unit) {
         backend.onDownload = handler
     }
     internal fun refreshElementStyles() = backend.refreshElementStyles().also { nativeTabs.values.forEach { it.refresh() } }
@@ -180,6 +184,7 @@ class GribbleEngineBox : AutoCloseable {
         backend.newTab(url, deferred = lazy && !gribble, gribble = gribble, muted = muted)
 
     fun wake(id: Int) = backend.wake(id)
+    internal fun residentTabCount() = backend.residentTabCount()
     fun checkBeforeDiscard(id: Int, stillIdle: () -> Boolean) = backend.checkBeforeDiscard(id,stillIdle)
     fun discard(id: Int) = backend.discard(id)
     fun newTab(url: String? = null, isPrivate: Boolean = false, deferred: Boolean = false): Boolean =

@@ -204,6 +204,16 @@ function renderBackgroundControls({ preserveFocused = true } = {})
     newTabBackgroundControlList.replaceChildren();
     let count = 0;
     for (const definition of definitions) {
+        // Keep old mix preferences intact when saving unrelated settings.
+        if (definition.key === "useOneEmojiPool") {
+            const hint = document.createElement("small");
+            hint.className = "description";
+            hint.textContent = uiText("Emoji Kitchen artwork is used exclusively when available. Otherwise, standard emojis appear.");
+            newTabBackgroundControlList.append(hint);
+            continue;
+        }
+        if (definition.key === "emojiKitchenLikelihood")
+            continue;
         // advancedSettings is the disclosure's persisted open state, not an individual control.
         if (definition.key === "advancedSettings" || definition.hidden === true)
             continue;

@@ -1,10 +1,9 @@
 package org.gribble.browser.engine
 
-import android.content.ContentValues
+import org.gribble.browser.downloads.DownloadDestination
+import org.gribble.browser.downloads.DownloadQueue
 import android.net.Uri
-import android.os.Environment
 import android.os.SystemClock
-import android.provider.MediaStore
 import android.view.MotionEvent
 import android.webkit.WebView
 import android.widget.Toast
@@ -28,7 +27,7 @@ internal class BlobDownloads(private val scope: CoroutineScope) {
     var pending by mutableStateOf<Transfer?>(null)
         private set
 
-    fun install(view: WebView, tracker: PageRequests, foreground: () -> Boolean, active: () -> Boolean) {
+    fun install(view: WebView, tracker: PageRequests, privateSession: Boolean, foreground: () -> Boolean, active: () -> Boolean) {
         if (!listOf(WebViewFeature.WEB_MESSAGE_LISTENER, WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER,
                 WebViewFeature.DOCUMENT_START_SCRIPT).all(WebViewFeature::isFeatureSupported)) return
         var gesture: PageRequests.Document? = null
@@ -67,7 +66,7 @@ internal class BlobDownloads(private val scope: CoroutineScope) {
             val document = tracker.current
             gesture = null
             val name = downloadName(offer.optString("name"))
-            pending = Transfer(view, port, id, origin.toString(), name, length) {
+            pending = Transfer(view, port, id, origin.toString(), name, length, privateSession) {
                 active() && tracker.current === document && view.url == page.toString()
             }.also { it.expire() }
         }
@@ -80,7 +79,7 @@ internal class BlobDownloads(private val scope: CoroutineScope) {
 
     inner class Transfer(
         val view: WebView, val port: JavaScriptReplyProxy, private val id: String,
-        val origin: String, val name: String, val size: Long, private val current: () -> Boolean,
+        val origin: String, val name: String, val size: Long, val privateSession: Boolean, private val current: () -> Boolean,
     ) {
         var progress by mutableStateOf<Float?>(null)
             private set
@@ -107,21 +106,28 @@ internal class BlobDownloads(private val scope: CoroutineScope) {
             job?.cancel()
             release()
         }
-        fun start() {
+        fun start(directory: String) {
             if (pending !== this || progress != null) return
             if (!current()) return cancel()
             job?.cancel()
             progress = 0f
             job = scope.launch {
+                val queue = DownloadQueue.get(view.context,privateSession)
+                val transferId = queue.startBlob(name,size,directory,::cancel)
+                var uri: Uri? = null
+                var failed = false
                 try {
-                    save()
+                    uri = save(directory,queue,transferId)
                     Toast.makeText(view.context,uiText("Downloads") + " · " + name,Toast.LENGTH_SHORT).show()
                 } catch (error: CancellationException) {
                     if (error !is TimeoutCancellationException) throw error
+                    failed = true
                     Toast.makeText(view.context,uiText("Could not start download"),Toast.LENGTH_LONG).show()
                 } catch (_: Exception) {
+                    failed = true
                     Toast.makeText(view.context,uiText("Could not start download"),Toast.LENGTH_LONG).show()
                 } finally {
+                    queue.blobDone(transferId,uri,failed)
                     release()
                 }
             }
@@ -141,42 +147,29 @@ internal class BlobDownloads(private val scope: CoroutineScope) {
             }
         }
 
-        private suspend fun save() {
-            val resolver = view.context.contentResolver
-            withContext(Dispatchers.IO) {
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    val extension = name.substringAfterLast('.', "").lowercase()
-                    val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
-                    put(MediaStore.MediaColumns.MIME_TYPE, type ?: "application/octet-stream")
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
-                var published = false
-                try {
-                    checkNotNull(resolver.openOutputStream(uri)).use { output ->
-                        var offset = 0L
-                        while (size < 0 || offset < size) {
-                            val count = if (size < 0) 128 * 1024 else minOf(size - offset, 128L * 1024).toInt()
-                            val bytes = withContext(Dispatchers.Main.immediate) {
-                                if (size > 0) progress = offset.toFloat() / size
-                                read(offset, count)
-                            }
-                            if (bytes.isEmpty()) break
-                            check(offset + bytes.size <= MAX_DOWNLOAD)
-                            output.write(bytes)
-                            offset += bytes.size
+        private suspend fun save(directory: String, queue: DownloadQueue, transferId: String): Uri {
+            val destination = DownloadDestination(view.context,directory,privateSession)
+            return destination.write(listOf(name)) { output ->
+                var offset = 0L
+                var last = 0L
+                while (size < 0 || offset < size) {
+                    val count = if (size < 0) 128 * 1024 else minOf(size - offset, 128L * 1024).toInt()
+                    val bytes = withContext(Dispatchers.Main.immediate) {
+                        if (size > 0) progress = offset.toFloat() / size
+                        if (SystemClock.uptimeMillis() - last >= 500) {
+                            last = SystemClock.uptimeMillis()
+                            queue.blobProgress(transferId,offset)
                         }
+                        read(offset, count)
                     }
-                    withContext(Dispatchers.Main.immediate) { check(current() && pending === this@Transfer) }
-                    ensureActive()
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    check(resolver.update(uri, values, null, null) == 1)
-                    published = true
-                } finally {
-                    if (!published) resolver.delete(uri, null, null)
+                    if (bytes.isEmpty()) break
+                    check(offset + bytes.size <= MAX_DOWNLOAD)
+                    output.write(bytes)
+                    offset += bytes.size
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    check(current() && pending === this@Transfer)
+                    queue.blobProgress(transferId,offset)
                 }
             }
         }

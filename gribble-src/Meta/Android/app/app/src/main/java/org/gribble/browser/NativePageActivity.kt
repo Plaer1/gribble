@@ -41,14 +41,11 @@ internal fun UserSettings.configureWebsiteScripts(launch: ProcessBuilder) {
     if (!javaScriptEnabled) launch.command().add(1, "--disable-scripting")
 }
 
-internal fun Context.configureWebsiteLaunch(launch: ProcessBuilder, home: File) {
-    check(launch.command().last() == "about:blank")
-    UserSettings(this).configureWebsiteScripts(launch)
+internal fun writeTrustRoots(pem: File) {
     val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
     factory.init(null as KeyStore?)
     val roots = factory.trustManagers.filterIsInstance<X509TrustManager>().first().acceptedIssuers
     check(roots.isNotEmpty())
-    val pem = home.resolve("issuers.pem")
     val encoder = Base64.getMimeEncoder(64,byteArrayOf(10))
     pem.bufferedWriter().use { out ->
         for (issuer in roots) {
@@ -57,6 +54,13 @@ internal fun Context.configureWebsiteLaunch(launch: ProcessBuilder, home: File) 
             out.appendLine("-----END CERTIFICATE-----")
         }
     }
+}
+
+internal fun Context.configureWebsiteLaunch(launch: ProcessBuilder, home: File) {
+    check(launch.command().last() == "about:blank")
+    UserSettings(this).configureWebsiteScripts(launch)
+    val pem = home.resolve("issuers.pem")
+    writeTrustRoots(pem)
     launch.command().add(1,"--certificate=${pem.absolutePath}")
     launch.environment()["GRIBBLE_ANDROID_WEBSITE"] = "1"
 }

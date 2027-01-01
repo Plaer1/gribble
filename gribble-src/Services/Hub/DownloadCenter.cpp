@@ -38,6 +38,10 @@
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
 
+#ifdef AK_OS_WINDOWS
+#    include <filesystem>
+#endif
+
 namespace Hub {
 
 static constexpr size_t maximum_persisted_queue_bytes = 32 * 1024 * 1024;
@@ -94,7 +98,41 @@ static bool is_http_url(URL::URL const& url)
         && url.password().is_empty();
 }
 
-static bool is_safe_relative_path(StringView path)
+bool DownloadCenter::is_absolute_download_path(StringView path)
+{
+#ifdef AK_OS_WINDOWS
+    return path.length() >= 3 && is_ascii_alpha(path[0]) && path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+#else
+    return LexicalPath::is_absolute_path(path);
+#endif
+}
+
+ErrorOr<ByteString> DownloadCenter::canonical_download_directory(StringView path)
+{
+    if (path.contains('\0'))
+        return Error::from_string_literal("Invalid download directory");
+#ifdef AK_OS_WINDOWS
+    // LexicalPath interprets drive paths as relative. Resolve junctions first
+    // and preserve the drive prefix in the slash-separated queue paths.
+    if (!is_absolute_download_path(path))
+        return Error::from_string_literal("Choose a folder on a local drive");
+    std::error_code error;
+    auto input = std::u8string_view { reinterpret_cast<char8_t const*>(path.characters_without_null_termination()), path.length() };
+    auto canonical = std::filesystem::canonical(input, error);
+    if (error)
+        return Error::from_string_literal("Cannot resolve download directory");
+    auto encoded = canonical.generic_u8string();
+    auto result = StringView { reinterpret_cast<char const*>(encoded.data()), encoded.size() };
+    // A bare C:/ would become drive-relative C: when joined by LexicalPath.
+    if (!is_absolute_download_path(result) || result.length() <= 3)
+        return Error::from_string_literal("Choose a subfolder on a local drive");
+    return ByteString { result };
+#else
+    return FileSystem::real_path(path);
+#endif
+}
+
+bool DownloadCenter::is_safe_relative_path(StringView path)
 {
     if (path.is_empty() || path.bytes().size() > 4096 || path.starts_with('/') || path.starts_with('\\') || path.contains('\0'))
         return false;
@@ -103,6 +141,10 @@ static bool is_safe_relative_path(StringView path)
         auto part = slash.has_value() ? path.substring_view(0, *slash) : path;
         if (part.is_empty() || part == "."sv || part == ".."sv || part.ends_with(':'))
             return false;
+#ifdef AK_OS_WINDOWS
+        if (part.contains(':') || part.ends_with('.') || part.ends_with(' '))
+            return false;
+#endif
         for (auto ch : part.bytes()) {
             if (ch < 0x20 || ch == 0x7f || ch == '\\')
                 return false;
@@ -123,18 +165,18 @@ static bool is_destination_within_root(StringView root, StringView candidate)
     return candidate.starts_with(root) && candidate.length() > root.length() && candidate[root.length()] == '/';
 }
 
-static bool is_job_destination_still_safe(StringView root, StringView relative_path, StringView expected_destination)
+bool DownloadCenter::is_job_destination_still_safe(StringView root, StringView relative_path, StringView expected_destination)
 {
     if (!is_safe_relative_path(relative_path))
         return false;
-    auto canonical_root = FileSystem::real_path(root);
+    auto canonical_root = canonical_download_directory(root);
     if (canonical_root.is_error() || !FileSystem::is_directory(canonical_root.value()))
         return false;
     auto expected = LexicalPath::join(canonical_root.value(), relative_path).string();
     if (expected != expected_destination)
         return false;
     auto parent = lexical_path(expected.view()).parent();
-    auto canonical_parent = FileSystem::real_path(parent.string());
+    auto canonical_parent = canonical_download_directory(parent.string());
     return !canonical_parent.is_error() && is_destination_within_root(canonical_root.value().view(), canonical_parent.value().view());
 }
 
@@ -411,9 +453,19 @@ static String download_host_group(URL::URL const& url)
 static ErrorOr<void> write_atomically(StringView path, StringView contents)
 {
 #if defined(AK_OS_WINDOWS)
-    (void)path;
-    (void)contents;
-    return Error::from_string_literal("Atomic queue persistence is unavailable on this platform");
+    auto parent = LexicalPath { path }.parent();
+    if (!FileSystem::is_directory(parent.string()))
+        TRY(Core::Directory::create(parent, Core::Directory::CreateDirectories::Yes));
+    auto temporary = TRY(Core::File::create_temporary(parent.string(), "DownloadCenter-"sv, ".tmp"sv, Core::File::OpenMode::Write));
+    ArmedScopeGuard cleanup = [&] {
+        temporary.file->close();
+        (void)FileSystem::remove(temporary.path, FileSystem::RecursionMode::Disallowed);
+    };
+    TRY(temporary.file->write_until_depleted(contents.bytes()));
+    temporary.file->close();
+    TRY(FileSystem::move_file(path, temporary.path));
+    cleanup.disarm();
+    return {};
 #else
     auto parent = LexicalPath { path }.parent();
     TRY(Core::Directory::create(parent, Core::Directory::CreateDirectories::Yes));
@@ -459,6 +511,20 @@ DownloadCenter::DownloadCenter()
     rebuild_job_indexes();
 }
 
+DownloadPreferences const& DownloadCenter::preferences_for(WebView::IsPrivate is_private) const
+{
+    return is_private == WebView::IsPrivate::Yes ? m_private_preferences : m_normal_preferences;
+}
+
+void DownloadCenter::remember_save_directory(WebView::IsPrivate is_private, String directory)
+{
+    auto& prefs = is_private == WebView::IsPrivate::Yes ? m_private_preferences : m_normal_preferences;
+    if (!prefs.remember_directory || directory == prefs.save_directory || !bounded_text(directory, 4096) || !is_absolute_download_path(directory) || !FileSystem::is_directory(directory))
+        return;
+    prefs.save_directory = move(directory);
+    changed(is_private, true);
+}
+
 ErrorOr<void> DownloadCenter::load_persistent_state()
 {
     auto file = Core::File::open(m_state_path, Core::File::OpenMode::Read | Core::File::OpenMode::Nonblocking);
@@ -482,7 +548,8 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
     if (!parsed.is_object())
         return Error::from_string_literal("Download Center queue has invalid JSON");
     auto const& root = parsed.as_object();
-    if (root.get_integer<u32>("version"sv) != 1u)
+    auto version = root.get_integer<u32>("version"sv);
+    if (version != 1u && version != 2u)
         return Error::from_string_literal("Download Center queue version is unsupported");
     auto jobs = root.get_array("jobs"sv);
     if (!jobs.has_value() || jobs->size() > maximum_queue_jobs)
@@ -494,47 +561,71 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
         auto const& object = value.as_object();
         auto id = object.get_string("id"sv);
         auto url_text = object.get_string("url"sv);
+        auto torrent = version == 2u && object.get_string("kind"sv) == "torrent"sv;
         auto destination = object.get_string("destination"sv);
         auto destination_root = object.get_string("destinationRoot"sv);
         auto relative_path = object.get_string("relativePath"sv);
         auto order = object.get_integer<u64>("order"sv);
         auto candidate = object.get_object("candidate"sv);
-        if (!id.has_value() || id->bytes().size() > 128 || seen_job_ids.contains(*id) || !url_text.has_value() || url_text->bytes().size() > 8192 || !destination.has_value() || destination->bytes().size() > 4096 || !destination_root.has_value() || destination_root->bytes().size() > 4096 || !relative_path.has_value() || !order.has_value() || !is_safe_relative_path(*relative_path))
+        if (!id.has_value() || id->bytes().size() > 128 || !id->bytes_as_string_view().starts_with("queue:"sv) || seen_job_ids.contains(*id) || (!torrent && (!url_text.has_value() || url_text->bytes().size() > 8192)) || !destination.has_value() || destination->bytes().size() > 4096 || !destination_root.has_value() || destination_root->bytes().size() > 4096 || !relative_path.has_value() || !order.has_value() || !is_safe_relative_path(*relative_path))
             continue;
-        auto url = URL::Parser::basic_parse(*url_text);
-        if (!url.has_value() || !is_http_url(*url))
-            continue;
-        auto canonical_root = FileSystem::real_path(*destination_root);
+        auto canonical_root = canonical_download_directory(*destination_root);
         if (canonical_root.is_error() || !FileSystem::is_directory(canonical_root.value()))
             continue;
         auto expected_destination = LexicalPath::join(canonical_root.value(), *relative_path).string();
         if (expected_destination.view() != destination->bytes_as_string_view())
             continue;
         Job job;
+        if (torrent) {
+            auto source = object.get_string("source"sv);
+            auto details = object.get_object("details"sv);
+            auto selected = object.get_array("selection"sv);
+            if (!source.has_value() || !valid_torrent_source(*source) || relative_path->contains('/') || !details.has_value() || !valid_torrent_identity(*details) || !selected.has_value() || selected->is_empty() || selected->size() > maximum_items_per_enqueue)
+                continue;
+            job.torrent = make<Torrent>();
+            job.torrent->source = source.release_value();
+            for (auto key : { "protocol"sv, "v1"sv, "v2"sv, "isDirectory"sv, "files"sv, "trackers"sv, "totalSize"sv, "downloadedSize"sv, "uploadedSize"sv, "seedSeconds"sv, "ratio"sv }) {
+                if (auto field = details->get(key); field.has_value())
+                    job.torrent->details.set(key, *field);
+            }
+            job.torrent->selection = selected.release_value();
+            job.torrent->did_notify = object.get_bool("didNotify"sv).value_or(false);
+            job.torrent->can_recheck = object.get_bool("canRecheck"sv).value_or(false);
+        } else {
+            auto url = URL::Parser::basic_parse(*url_text);
+            if (!url.has_value() || !is_http_url(*url))
+                continue;
+            job.url = url.release_value();
+        }
         job.id = id.release_value();
         seen_job_ids.set(job.id);
-        job.url = url.release_value();
         job.destination = destination.release_value();
         job.destination_root = destination_root.release_value();
         job.relative_path = relative_path.release_value();
         job.user_agent = object.get_string("userAgent"sv).value_or(WebView::Application::the().user_agent_string());
         job.order = *order;
-        if (candidate.has_value())
+        if (!torrent && candidate.has_value())
             job.candidate = candidate.release_value();
         job.state = object.get_string("state"sv).value_or("paused"_string);
-        job.download_id = object.get_integer<u64>("downloadId"sv);
+        if (!torrent)
+            job.download_id = object.get_integer<u64>("downloadId"sv);
         job.queue_batch = object.get_integer<u32>("queueBatch"sv).value_or(job.candidate.get_integer<u32>("batch"sv).value_or(0));
         job.error = object.get_string("error"sv).value_or(String {});
         job.force_start = object.get_bool("forceStart"sv).value_or(false);
         job.may_replace_destination = object.get_bool("mayReplaceDestination"sv).value_or(false);
-        if (job.state == "running"sv || job.state == "queued"sv)
+        if (job.state == "seeding"sv && torrent)
+            job.state = "complete"_string;
+        if (job.transferring() || job.state == "queued"sv) {
+            job.started = torrent;
             job.state = "paused"_string;
+        }
         if (job.state != "paused"sv && job.state != "complete"sv && job.state != "failed"sv && job.state != "canceled"sv)
             continue;
         job.is_private = WebView::IsPrivate::No;
         m_jobs.append(move(job));
     }
     if (auto preferences = root.get_object("preferences"sv); preferences.has_value()) {
+        (void)m_normal_preferences.apply_download_preferences(*preferences, false);
         if (auto limit = preferences->get_integer<u32>("globalLimit"sv); limit.has_value() && *limit >= 1 && *limit <= 16)
             m_normal_preferences.global_limit = *limit;
         if (auto limit = preferences->get_integer<u32>("perHostLimit"sv); limit.has_value() && *limit >= 1 && *limit <= 8)
@@ -608,6 +699,8 @@ void DownloadCenter::initialize_after_connection()
     m_initialized_after_connection = true;
     auto native_downloads = WebView::Application::the().file_downloader().downloads_of_session(WebView::IsPrivate::No);
     for (auto& job : m_jobs) {
+        if (job.torrent && job.started && m_normal_preferences.torrent_enabled && m_normal_preferences.torrent_resume)
+            job.state = "queued"_string;
         if (!job.download_id.has_value())
             continue;
         auto native = native_downloads.find_if([&](auto const& download) { return download.id == *job.download_id; });
@@ -636,6 +729,8 @@ void DownloadCenter::initialize_after_connection()
         }
     }
     rebuild_job_indexes();
+    if (m_normal_preferences.torrent_enabled && m_normal_preferences.torrent_resume)
+        pump(WebView::IsPrivate::No);
     if (removed_missing_completed) {
         if (auto result = persist_normal_state(); result.is_error()) {
             m_persistence_error = MUST(String::formatted("{}", result.error()));
@@ -646,6 +741,13 @@ void DownloadCenter::initialize_after_connection()
 
 void DownloadCenter::flush_before_shutdown()
 {
+    if (m_torrent_timer) {
+        m_torrent_timer->stop();
+        m_torrent_timer = nullptr;
+    }
+    checkpoint_torrents_before_shutdown();
+    m_normal_torrents.reset();
+    m_private_torrents.reset();
     if (m_persist_timer) {
         m_persist_timer->stop();
         m_persist_timer = nullptr;
@@ -669,14 +771,24 @@ void DownloadCenter::flush_before_shutdown()
 ErrorOr<void> DownloadCenter::persist_normal_state() const
 {
     JsonObject root;
-    root.set("version"sv, 1);
+    root.set("version"sv, 2);
     JsonArray jobs;
     for (auto const& job : m_jobs) {
         if (job.is_private == WebView::IsPrivate::Yes)
             continue;
         JsonObject object;
         object.set("id"sv, job.id);
-        object.set("url"sv, job.url.serialize());
+        if (job.torrent) {
+            object.set("kind"sv, "torrent"sv);
+            object.set("source"sv, job.torrent->source);
+            object.set("details"sv, job.torrent->details);
+            object.set("selection"sv, job.torrent->selection);
+            object.set("didNotify"sv, job.torrent->did_notify);
+            object.set("canRecheck"sv, job.torrent->can_recheck);
+        } else {
+            object.set("kind"sv, "http"sv);
+            object.set("url"sv, job.url.serialize());
+        }
         object.set("filename"sv, lexical_path(job.destination.bytes_as_string_view()).basename());
         object.set("destination"sv, job.destination);
         object.set("destinationRoot"sv, job.destination_root);
@@ -695,6 +807,7 @@ ErrorOr<void> DownloadCenter::persist_normal_state() const
     }
     root.set("jobs"sv, jobs);
     JsonObject preferences;
+    m_normal_preferences.write_download_preferences(preferences);
     preferences.set("globalLimit"sv, m_normal_preferences.global_limit);
     preferences.set("perHostLimit"sv, m_normal_preferences.per_host_limit);
     preferences.set("startPaused"sv, m_normal_preferences.start_paused);
@@ -734,7 +847,77 @@ ErrorOr<void> DownloadCenter::persist_normal_state() const
     return write_atomically(m_state_path, serialized.bytes_as_string_view());
 }
 
-JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
+static void append_native_progress(JsonObject& object, WebView::FileDownloader::Download const& download)
+{
+    object.set("downloadedSize"sv, download.downloaded_size);
+    if (download.total_size.has_value())
+        object.set("totalSize"sv, *download.total_size);
+    if (download.bytes_per_second.has_value())
+        object.set("bytesPerSecond"sv, *download.bytes_per_second);
+    object.set("canPause"sv, download.status == WebView::FileDownloader::DownloadStatus::InProgress && download.can_resume);
+    object.set("canResume"sv, download.status == WebView::FileDownloader::DownloadStatus::Paused && download.can_resume);
+    object.set("canRetry"sv, download.can_retry);
+    object.set("isWaitingToRetry"sv, download.is_waiting_to_retry);
+}
+
+// The toolbar already observes native transfer telemetry. Include only jobs with
+// no native ID here, including queued HTTP jobs and every torrent.
+JsonObject DownloadCenter::toolbar_summary(WebView::IsPrivate is_private) const
+{
+    u32 active = 0, completed = 0, seeding = 0, failed = 0, paused = 0, queued = 0;
+    u64 downloaded = 0, total = 0;
+    bool indeterminate = false;
+    for (auto const& job : m_jobs) {
+        if (job.is_private != is_private || job.download_id.has_value())
+            continue;
+        if (job.transferring()) {
+            ++active;
+            auto size = job.torrent ? job.torrent->details.get_integer<u64>("totalSize"sv) : job.total_size;
+            auto done = job.torrent ? job.torrent->details.get_integer<u64>("downloadedSize"sv).value_or(0) : 0;
+            if (!size.has_value() || !*size || *size > NumericLimits<u64>::max() - total) {
+                indeterminate = true;
+            } else {
+                total += *size;
+                downloaded += min(done, *size);
+            }
+        } else if (job.completed()) {
+            ++completed;
+            if (job.state == "seeding"sv)
+                ++seeding;
+        } else if (job.state == "failed"sv) {
+            ++failed;
+        } else if (job.state == "paused"sv) {
+            ++paused;
+        } else if (job.state == "queued"sv) {
+            ++queued;
+        }
+    }
+    JsonObject summary;
+    summary.set("ok"sv, true);
+    summary.set("active"sv, active);
+    summary.set("completed"sv, completed);
+    summary.set("seeding"sv, seeding);
+    summary.set("failed"sv, failed);
+    summary.set("paused"sv, paused);
+    summary.set("queued"sv, queued);
+    summary.set("downloadedSize"sv, downloaded);
+    summary.set("totalSize"sv, total);
+    summary.set("indeterminate"sv, indeterminate);
+    return summary;
+}
+
+Vector<size_t> DownloadCenter::ordered_job_indexes(WebView::IsPrivate is_private) const
+{
+    Vector<size_t> ordered;
+    for (size_t index = 0; index < m_jobs.size(); ++index) {
+        if (m_jobs[index].is_private == is_private)
+            ordered.append(index);
+    }
+    quick_sort(ordered, [&](size_t left, size_t right) { return m_jobs[left].order < m_jobs[right].order; });
+    return ordered;
+}
+
+JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private, bool compact) const
 {
     JsonObject result;
     result.set("ok"sv, true);
@@ -745,19 +928,38 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
     native_download_indexes.ensure_capacity(native_downloads.size());
     for (size_t index = 0; index < native_downloads.size(); ++index)
         native_download_indexes.set(native_downloads[index].id, index);
-    for (auto const& job : m_jobs) {
-        if (job.is_private != is_private)
-            continue;
+    for (auto job_index : ordered_job_indexes(is_private)) {
+        auto const& job = m_jobs[job_index];
         JsonObject object;
-        object.set("id"sv, job.id);
-        object.set("url"sv, job.url.serialize());
+        if (job.torrent) {
+            if (compact) {
+                for (auto key : { "protocol"sv, "isDirectory"sv, "totalSize"sv, "downloadedSize"sv, "bytesPerSecond"sv, "uploadedSize"sv, "uploadBytesPerSecond"sv }) {
+                    if (auto value = job.torrent->details.get(key); value.has_value())
+                        object.set(key, *value);
+                }
+            } else {
+                object = job.torrent->details;
+                object.set("selection"sv, job.torrent->selection);
+            }
+            object.set("kind"sv, "torrent"sv);
+            object.set("canPause"sv, job.transferring() || job.state == "queued"sv);
+            object.set("canResume"sv, job.state == "paused"sv);
+            object.set("canRetry"sv, job.state == "failed"sv || job.state == "canceled"sv);
+        } else {
+            object.set("kind"sv, "http"sv);
+            if (!compact)
+                object.set("url"sv, job.url.serialize());
+        }
         object.set("filename"sv, lexical_path(job.destination.bytes_as_string_view()).basename());
         object.set("destination"sv, job.destination);
         object.set("destinationRoot"sv, job.destination_root);
         object.set("relativePath"sv, job.relative_path);
-        object.set("batch"sv, job.candidate.get_integer<u32>("batch"sv).value_or(job.queue_batch));
-        object.set("queueBatch"sv, job.queue_batch);
-        object.set("candidate"sv, job.candidate);
+        object.set("id"sv, job.id);
+        if (!compact) {
+            object.set("batch"sv, job.candidate.get_integer<u32>("batch"sv).value_or(job.queue_batch));
+            object.set("queueBatch"sv, job.queue_batch);
+            object.set("candidate"sv, job.candidate);
+        }
         object.set("state"sv, job.state);
         object.set("order"sv, job.order);
         if (job.download_id.has_value()) {
@@ -765,9 +967,9 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
             represented_download_ids.set(*job.download_id);
             if (auto index = native_download_indexes.get(*job.download_id); index.has_value()) {
                 auto const& download = native_downloads[*index];
-                object.set("downloadedSize"sv, download.downloaded_size);
-                if (download.total_size.has_value())
-                    object.set("totalSize"sv, *download.total_size);
+                append_native_progress(object, download);
+                if (job.state == "failed"sv || job.state == "canceled"sv)
+                    object.set("canRetry"sv, true);
             }
         }
         if (!job.error.is_empty())
@@ -780,24 +982,22 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
         JsonObject object;
         object.set("id"sv, MUST(String::formatted("download:{}", download.id)));
         object.set("downloadId"sv, download.id);
-        object.set("url"sv, download.url.serialize());
+        if (!compact)
+            object.set("url"sv, download.url.serialize());
         object.set("filename"sv, download.destination.basename());
         auto native_destination = download.destination.string();
         object.set("destination"sv, MUST(String::from_utf8(native_destination.view())));
         object.set("state"sv, state_for(download.status));
-        object.set("downloadedSize"sv, download.downloaded_size);
-        if (download.total_size.has_value())
-            object.set("totalSize"sv, *download.total_size);
+        object.set("kind"sv, "native"sv);
+        append_native_progress(object, download);
         if (download.error.has_value())
             object.set("error"sv, *download.error);
-        object.set("canResume"sv, download.can_resume);
-        object.set("canRetry"sv, download.can_retry);
         jobs.must_append(object);
     }
     result.set("jobs"sv, jobs);
     size_t completed_count = 0;
     for (auto const& job : m_jobs) {
-        if (job.is_private == is_private && job.state == "complete"sv)
+        if (job.is_private == is_private && job.completed())
             ++completed_count;
     }
     for (auto const& download : native_downloads) {
@@ -811,6 +1011,14 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
     result.set("nextBatch"sv, prefs.next_batch);
     result.set("currentBatch"sv, prefs.current_batch);
     JsonObject preferences;
+    if (compact) {
+        preferences.set("showTooltips"sv, prefs.show_tooltips);
+        preferences.set("showURL"sv, prefs.show_url);
+        preferences.set("toolbarPopoverHeight"sv, prefs.toolbar_popover_height);
+        result.set("preferences"sv, move(preferences));
+        return result;
+    }
+    prefs.write_download_preferences(preferences);
     preferences.set("globalLimit"sv, prefs.global_limit);
     preferences.set("perHostLimit"sv, prefs.per_host_limit);
     preferences.set("startPaused"sv, prefs.start_paused);
@@ -937,9 +1145,10 @@ void DownloadCenter::dispatch_pending_change_events()
         event.set("type"sv, "changed"sv);
         event.set("isPrivate"sv, is_private == WebView::IsPrivate::Yes);
         event.set("revision"sv, revision);
+        event.set("toolbarSummary"sv, toolbar_summary(is_private));
         size_t completed_count = 0;
         for (auto const& job : m_jobs) {
-            if (job.is_private == is_private && job.state == "complete"sv)
+            if (job.is_private == is_private && job.completed())
                 ++completed_count;
         }
         auto native_downloads = WebView::Application::the().file_downloader().downloads_of_session(is_private);
@@ -1119,12 +1328,14 @@ void DownloadCenter::did_download_remove(u64 id, WebView::IsPrivate is_private)
 bool DownloadCenter::reserves_destination(StringView path) const
 {
     return any_of(m_jobs, [&](auto const& job) {
-        return job.destination == path && (job.state == "queued"sv || job.state == "paused"sv || job.state == "running"sv);
+        return job.destination == path && (job.state == "queued"sv || job.state == "paused"sv || job.active());
     });
 }
 
 void DownloadCenter::discard_private_queue()
 {
+    m_private_torrents.reset();
+    m_private_completed_pending = 0;
     for (auto const& download : WebView::Application::the().file_downloader().downloads_of_session(WebView::IsPrivate::Yes))
         m_remove_native_when_inactive.remove(download.id);
     bool had_private_state = any_of(m_jobs, [](auto const& job) { return job.is_private == WebView::IsPrivate::Yes; });
@@ -1180,7 +1391,7 @@ ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringVi
         return Error::from_string_literal("The response filename path is not valid UTF-8");
     auto relative_path = owned_relative_path.release_value();
 
-    auto root = FileSystem::real_path(job->destination_root);
+    auto root = canonical_download_directory(job->destination_root);
     if (root.is_error() || !FileSystem::is_directory(root.value()) || root.value().view() != job->destination_root.bytes_as_string_view())
         return Error::from_string_literal("The download destination folder changed before response metadata was applied");
     auto target = string_from_path_bytes(LexicalPath::join(root.value().view(), relative_path.bytes_as_string_view()).string());
@@ -1194,7 +1405,7 @@ ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringVi
         auto is_reserved = [&](StringView path) {
             for (auto const& other : m_jobs) {
                 if ((other.is_private != is_private || other.id != job->id) && other.destination == path
-                    && (other.state == "queued"sv || other.state == "paused"sv || other.state == "running"sv))
+                    && (other.state == "queued"sv || other.state == "paused"sv || other.active()))
                     return true;
             }
             for (auto const& download : WebView::Application::the().file_downloader().downloads()) {
@@ -1224,13 +1435,13 @@ ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringVi
     auto existing_ancestor = parent_path;
     while (existing_ancestor.string().view() != root_view && !FileSystem::exists(existing_ancestor.string().view()))
         existing_ancestor = existing_ancestor.parent();
-    auto canonical_ancestor = FileSystem::real_path(existing_ancestor.string().view());
+    auto canonical_ancestor = canonical_download_directory(existing_ancestor.string().view());
     if (canonical_ancestor.is_error() || !is_destination_within_root(root_view, canonical_ancestor.value().view()))
         return Error::from_string_literal("The response destination resolves outside the selected folder");
     auto create_parent = Core::Directory::create(parent_path, Core::Directory::CreateDirectories::Yes);
     if (create_parent.is_error())
         return Error::from_string_literal("Unable to create the response destination folder");
-    auto canonical_parent = FileSystem::real_path(parent_path.string().view());
+    auto canonical_parent = canonical_download_directory(parent_path.string().view());
     if (canonical_parent.is_error() || !is_destination_within_root(root_view, canonical_parent.value().view()))
         return Error::from_string_literal("The response destination folder changed outside the selected folder");
 
@@ -1298,9 +1509,13 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
             ++host_counts.ensure(host);
         }
         // A job may be marked running before FileDownloader allocates/announces its ID.
+        size_t active_torrents = 0;
         for (auto const& job : m_jobs) {
-            if (job.is_private == is_private && job.state == "running"sv && !job.download_id.has_value())
-                ++active_count;
+            if (job.is_private != is_private || !job.transferring() || job.download_id.has_value())
+                continue;
+            ++active_count;
+            if (job.torrent)
+                ++active_torrents;
         }
         Vector<size_t> candidates;
         candidates.ensure_capacity(m_jobs.size());
@@ -1316,6 +1531,17 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
             WebView::FileDownloader::DownloadSource source { is_private };
             if (is_private == WebView::IsPrivate::Yes && (!source.private_session || source.private_session->id() != m_private_session_id))
                 continue;
+            auto& pending = m_jobs[index];
+            if (pending.torrent) {
+                if (!prefs.torrent_enabled || (active_torrents >= prefs.torrent_active && !pending.force_start))
+                    continue;
+                start_torrent(pending);
+                if (pending.transferring()) {
+                    ++active_count;
+                    ++active_torrents;
+                }
+                continue;
+            }
             auto host = download_host_group(m_jobs[index].url);
             auto host_count = host_counts.get(host).value_or(0uz);
             auto host_limit = prefs.host_limits.get_integer<u32>(host).value_or(prefs.per_host_limit);
@@ -1428,13 +1654,20 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         return result.release_value();
     }
 
+    if (*operation == "toolbarSummary"sv)
+        return toolbar_summary(is_private);
+
     if (*operation == "snapshot"sv)
-        return make_snapshot(is_private);
+        return make_snapshot(is_private, request.get_bool("compact"sv).value_or(false));
+
+    if (operation->bytes_as_string_view().starts_with("torrent"sv))
+        return torrent_request(*operation, request, view);
 
     if (*operation == "getPreferences"sv) {
         JsonObject response;
         response.set("ok"sv, true);
         JsonObject preferences;
+        prefs.write_download_preferences(preferences);
         preferences.set("globalLimit"sv, prefs.global_limit);
         preferences.set("perHostLimit"sv, prefs.per_host_limit);
         preferences.set("startPaused"sv, prefs.start_paused);
@@ -1476,6 +1709,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         if (!values.has_value())
             return error_result("Download Center preferences are missing.");
         auto candidate = prefs;
+        if (auto error = candidate.apply_download_preferences(*values); error.has_value())
+            return error_result(error->bytes_as_string_view());
         auto global = values->get_integer<u32>("globalLimit"sv);
         auto per_host = values->get_integer<u32>("perHostLimit"sv);
         auto start_paused = values->get_bool("startPaused"sv);
@@ -1676,7 +1911,15 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             }
             m_persistence_error = {};
         }
-        changed(is_private, false);
+        if (torrents(is_private).engine) {
+            JsonObject previous;
+            JsonObject current;
+            previous_preferences.write_download_preferences(previous);
+            prefs.write_download_preferences(current);
+            if (!JsonValue { move(previous) }.equals(JsonValue { move(current) }))
+                update_torrent_settings(is_private);
+        }
+        changed(is_private, previous_preferences.torrent_enabled && !prefs.torrent_enabled);
         pump(is_private);
         JsonObject response;
         response.set("ok"sv, true);
@@ -1706,7 +1949,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             return error_result("The conflict policy is not supported.");
         if (conflict == "overwrite"sv && !request.get_bool("confirmOverwrite"sv).value_or(false))
             return error_result("Replacing files requires a separate confirmation.");
-        auto canonical_root = FileSystem::real_path(*directory);
+        auto canonical_root = canonical_download_directory(*directory);
         if (canonical_root.is_error() || !FileSystem::is_directory(canonical_root.value()))
             return error_result("The destination folder is not available.");
         auto previous_preferences = prefs;
@@ -1875,7 +2118,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         candidates.ensure_capacity(pending_items.size());
         HashTable<String> reserved;
         for (auto const& existing : m_jobs) {
-            if (existing.state == "queued"sv || existing.state == "paused"sv || existing.state == "running"sv)
+            if (existing.state == "queued"sv || existing.state == "paused"sv || existing.active())
                 reserved.set(existing.destination);
         }
         for (auto const& download : WebView::Application::the().file_downloader().downloads()) {
@@ -1898,7 +2141,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             auto existing_ancestor = parent_path;
             while (existing_ancestor.string().view() != root_view && !FileSystem::exists(existing_ancestor.string().view()))
                 existing_ancestor = existing_ancestor.parent();
-            auto canonical_ancestor = FileSystem::real_path(existing_ancestor.string().view());
+            auto canonical_ancestor = canonical_download_directory(existing_ancestor.string().view());
             if (canonical_ancestor.is_error()) {
                 report_skip(pending.input_index, "Destination parent is unavailable."sv);
                 continue;
@@ -1971,7 +2214,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 report_skip(static_cast<size_t>(input_index), "Unable to create destination directory."sv);
                 continue;
             }
-            auto canonical_parent = FileSystem::real_path(parent_path.string().view());
+            auto canonical_parent = canonical_download_directory(parent_path.string().view());
             if (canonical_parent.is_error() || !is_destination_within_root(job.destination_root.bytes_as_string_view(), canonical_parent.value().view())) {
                 report_skip(static_cast<size_t>(input_index), "Destination directory changed outside the selected folder."sv);
                 continue;
@@ -1989,18 +2232,12 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
 
         // Keep the queue ordered by intent, then append after the actual tail. Reassigning compact
         // positions prevents long-running profiles from approaching integer overflow.
-        Vector<size_t> ordered_indexes;
         Vector<u64> previous_job_orders;
         previous_job_orders.ensure_capacity(m_jobs.size());
         for (auto const& job : m_jobs)
             previous_job_orders.append(job.order);
-        for (size_t index = 0; index < m_jobs.size(); ++index) {
-            if (m_jobs[index].is_private == is_private)
-                ordered_indexes.append(index);
-        }
-        quick_sort(ordered_indexes, [&](size_t left, size_t right) { return m_jobs[left].order < m_jobs[right].order; });
         u64 position = 1024;
-        for (auto index : ordered_indexes) {
+        for (auto index : ordered_job_indexes(is_private)) {
             m_jobs[index].order = position;
             position += 1024;
         }
@@ -2054,7 +2291,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             JsonArray ids_for_batch;
             for (auto const& job : m_jobs) {
                 if (job.is_private == is_private && job.queue_batch == *batch) {
-                    if (job.state == "running"sv && !request.get_bool("confirmed"sv).value_or(false))
+                    if (job.active() && !request.get_bool("confirmed"sv).value_or(false))
                         return error_result("Removing an active batch requires confirmation.");
                     ids_for_batch.must_append(job.id);
                 }
@@ -2073,6 +2310,14 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         auto& downloader = WebView::Application::the().file_downloader();
         bool mutated = false;
         HashTable<String> selected_jobs_to_remove;
+        if (!prefs.torrent_enabled && (*action == "resume"sv || *action == "forceStart"sv || *action == "retry"sv)) {
+            for (auto const& value : ids->values()) {
+                if (!value.is_string())
+                    continue;
+                if (auto* job = find_job(value.as_string(), is_private); job && job->torrent)
+                    return error_result("Enable torrents in Downloads settings first.");
+            }
+        }
         if (*action == "remove"sv && !request.get_bool("confirmed"sv).value_or(false)) {
             for (auto const& value : ids->values()) {
                 if (!value.is_string())
@@ -2088,7 +2333,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 auto* job = find_job(value.as_string(), is_private);
                 if (!job)
                     continue;
-                if (job->state == "running"sv)
+                if (job->active())
                     return error_result("Removing an active transfer requires confirmation; it will be canceled first.");
                 if (job->download_id.has_value()) {
                     auto download = downloader.download(*job->download_id);
@@ -2118,7 +2363,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                     continue;
                 }
                 auto* job = find_job(value.as_string(), is_private);
-                if (!job || job->state != "complete"sv || !is_job_destination_still_safe(job->destination_root, job->relative_path, job->destination) || !FileSystem::is_regular_file(job->destination) || FileSystem::is_link(job->destination))
+                if (!job || job->state != "complete"sv || (job->torrent && job->torrent->details.get_bool("isDirectory"sv).value_or(true)) || !is_job_destination_still_safe(job->destination_root, job->relative_path, job->destination) || !FileSystem::is_regular_file(job->destination) || FileSystem::is_link(job->destination))
                     continue;
                 deletable_paths.append(job->destination);
             }
@@ -2168,12 +2413,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 if (value.is_string())
                     selected.set(value.as_string());
             }
-            Vector<size_t> ordered;
-            for (size_t index = 0; index < m_jobs.size(); ++index) {
-                if (m_jobs[index].is_private == is_private)
-                    ordered.append(index);
-            }
-            quick_sort(ordered, [&](size_t left, size_t right) { return m_jobs[left].order < m_jobs[right].order; });
+            auto ordered = ordered_job_indexes(is_private);
             if (*action == "moveTop"sv || *action == "moveBottom"sv) {
                 Vector<size_t> moved;
                 moved.ensure_capacity(ordered.size());
@@ -2260,6 +2500,14 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             auto* job = find_job(id, is_private);
             if (!job)
                 continue;
+            if (job->torrent && (*action == "pause"sv || *action == "cancel"sv || *action == "remove"sv)) {
+                if (!stop_torrent(*job, *action))
+                    continue;
+                if (*action == "remove"sv)
+                    selected_jobs_to_remove.set(id);
+                mutated = true;
+                continue;
+            }
             if (*action == "pause"sv) {
                 if (job->download_id.has_value())
                     downloader.pause_download(*job->download_id);

@@ -619,6 +619,265 @@ function badge(text) {
     return element;
 }
 
+// Draw the inspector's own scene. Rectangles are clipped viewport bounds, not
+// clones of inspected elements. No scripts or styles run in the inspected page.
+const layers = (() => {
+    const toggle = $("toggle-layers");
+    const panel = $("dom-layers");
+    const canvas = $("layers-canvas");
+    const depth = $("layers-depth");
+    const readout = $("layers-readout");
+    let documentId, snapshot, camera, drag, hover, frame, timer, pending;
+    let serial = 0;
+    let projected = [];
+
+    function reset() {
+        camera = { yaw: -0.52, pitch: 0.47, zoom: 1, x: 0, y: 0 };
+        depth.value = "18";
+        repaint();
+    }
+
+    function repaint() {
+        if (!panel.hidden && !frame) frame = requestAnimationFrame(draw);
+    }
+
+    function draw() {
+        frame = null;
+        const width = canvas.clientWidth, height = canvas.clientHeight;
+        if (!width || !height) return;
+        const scale = Math.min(devicePixelRatio, 2);
+        if (canvas.width !== Math.round(width * scale)) canvas.width = Math.round(width * scale);
+        if (canvas.height !== Math.round(height * scale)) canvas.height = Math.round(height * scale);
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+        projected = [];
+        if (!snapshot?.boxes.length) {
+            readout.textContent = pending ? uiText("Reading layout…") : uiText("No visible boxes");
+            return;
+        }
+
+        const { yaw, pitch, x, y, zoom } = camera;
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+        const gap = Number(depth.value);
+        const zSpan = snapshot.maxDepth * gap;
+        const fit = 0.9 * zoom * Math.min(width / (snapshot.width + zSpan), height / (snapshot.height + zSpan));
+        // Orthographic rotation. Keep all planes front-facing for unambiguous
+        // back-to-front painting and reverse-order hit testing.
+        function project(u, v, z) {
+            u -= snapshot.width / 2;
+            v -= snapshot.height / 2;
+            z -= zSpan / 2;
+            return [width / 2 + x + fit * (u * cy + z * sy),
+                height / 2 + y + fit * (v * cp - (z * cy - u * sy) * sp)];
+        }
+        function face(points, color, opacity, stroke = 0) {
+            ctx.beginPath();
+            for (const [u, v] of points) ctx.lineTo(u, v);
+            ctx.closePath();
+            ctx.globalAlpha = opacity;
+            ctx.fillStyle = color;
+            ctx.fill();
+            if (stroke) {
+                ctx.globalAlpha = 1;
+                ctx.strokeStyle = color;
+                ctx.lineWidth = stroke;
+                ctx.stroke();
+            }
+        }
+
+        const accent = getComputedStyle(canvas).color;
+        const ink = getComputedStyle(panel).color;
+        let selected, hovered;
+        for (const box of snapshot.boxes) {
+            const { left, top, right, bottom, level, id } = box;
+            const z = level * gap;
+            const points = [project(left, top, z), project(right, top, z), project(right, bottom, z), project(left, bottom, z)];
+            const hull = { ...box, points };
+            projected.push(hull);
+            if (id === state.selectedNodeId) selected = hull;
+            if (id === hover) hovered = hull;
+            const color = `hsl(${195 + level * 19} 70% 54%)`;
+            if (gap > 0) {
+                const dx = -fit * gap * sy, dy = fit * gap * cy * sp;
+                const back = points.map(([u, v]) => [u + dx, v + dy]);
+                const i = dx > 0 ? 1 : 3, j = dy > 0 ? 2 : 0;
+                for (const edge of [i, j]) {
+                    const next = (edge + 1) % 4;
+                    face([points[edge], points[next], back[next], back[edge]], color, 0.28);
+                }
+            }
+            face(points, color, 0.18, 0.8);
+        }
+        if (selected) face(selected.points, accent, 0.5, 2.5);
+        if (hovered) face(hovered.points, ink, 0.15, 1.5);
+        ctx.globalAlpha = 1;
+        const active = hovered || selected;
+        const count = snapshot.boxes.length + (snapshot.truncated ? "+" : "");
+        readout.textContent = active ? `${active.label} · ${active.level} / ${snapshot.maxDepth}` : uiText`${count} boxes`;
+        readout.title = readout.textContent;
+    }
+
+    function request() {
+        if (panel.hidden || document.hidden || !documentId || pending) return;
+        pending = ++serial;
+        send("domLayers", { documentId, request: pending });
+    }
+
+    function receive(data) {
+        if (data.request !== pending || panel.hidden) return;
+        pending = null;
+        const result = data.snapshot;
+        snapshot = null;
+        if (result?.width && result.height && result.boxes?.length) {
+            const boxes = [];
+            let maxDepth = 0;
+            // Resolve only the IDs returned by the renderer in a single DOM
+            // traversal. Hidden/collapsed tree rows retain their logical depth.
+            const bounds = new Map(result.boxes.map(box => [box[0], box]));
+            for (const row of $("dom-tree").querySelectorAll(".dom-node-row")) {
+                const node = row.nodeData;
+                const box = bounds.get(node.id);
+                if (!box) continue;
+                const [id, left, top, w, h] = box;
+                const level = Math.min(64, Number(row.getAttribute("aria-level")) - 1);
+                maxDepth = Math.max(maxDepth, level);
+                const label = node.name.toLowerCase() + (node.attributes?.id ? "#" + node.attributes.id : "");
+                boxes.push({ id, label, level, left, top, right: left + w, bottom: top + h });
+                if (boxes.length === bounds.size) break;
+            }
+            boxes.sort((a, b) => a.level - b.level);
+            snapshot = { width: result.width, height: result.height, boxes, maxDepth, truncated: result.truncated };
+        }
+        repaint();
+        // Scrolling and CSS transforms can change geometry without DOM mutations.
+        // Only poll while visible and never queue requests behind a slow renderer.
+        if (!document.hidden) timer = setTimeout(request, 1200);
+    }
+
+    function treeChanged(id) {
+        documentId = id;
+        toggle.disabled = !id;
+        clearTimeout(timer);
+        snapshot = null;
+        projected = [];
+        hover = null;
+        request();
+        repaint();
+    }
+
+    const resize = new ResizeObserver(repaint);
+    function close() {
+        if (panel.hidden) return;
+        panel.hidden = true;
+        toggle.setAttribute("aria-pressed", "false");
+        resize.disconnect();
+        clearTimeout(timer);
+        cancelAnimationFrame(frame);
+        frame = pending = snapshot = drag = hover = null;
+        projected = [];
+        canvas.width = canvas.height = 0;
+        readout.textContent = readout.title = "";
+    }
+
+    toggle.onclick = () => {
+        if (!panel.hidden) return close();
+        document.querySelector('[data-panel="inspector"]').click();
+        toggle.setAttribute("aria-pressed", "true");
+        panel.hidden = false;
+        reset();
+        resize.observe(canvas);
+        request();
+        canvas.focus();
+    };
+    $("layers-reset").onclick = reset;
+    depth.oninput = repaint;
+    document.addEventListener("visibilitychange", () => {
+        clearTimeout(timer);
+        if (!document.hidden) request();
+    });
+    window.addEventListener("pagehide", close);
+    for (const tab of document.querySelectorAll('.tool-tab:not([data-panel="inspector"])'))
+        tab.addEventListener("click", close);
+
+    function pick(event) {
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left, y = event.clientY - rect.top;
+        for (let i = projected.length - 1; i >= 0; --i) {
+            const { points, id } = projected[i];
+            if (points.every(([u, v], index) => {
+                const [nx, ny] = points[(index + 1) % 4];
+                return (nx - u) * (y - v) >= (ny - v) * (x - u);
+            })) return id;
+        }
+        return null;
+    }
+
+    function move(dx, dy, pan) {
+        if (pan) {
+            camera.x += dx;
+            camera.y += dy;
+        } else {
+            camera.yaw = Math.max(-1.4, Math.min(1.4, camera.yaw + dx * 0.01));
+            camera.pitch = Math.max(-1.4, Math.min(1.4, camera.pitch - dy * 0.01));
+        }
+        repaint();
+    }
+
+    function zoom(factor) {
+        camera.zoom = Math.max(0.2, Math.min(12, camera.zoom * factor));
+        repaint();
+    }
+
+    canvas.onpointerdown = event => {
+        if (event.button !== 0 || drag) return;
+        canvas.setPointerCapture(event.pointerId);
+        drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+    };
+    canvas.onpointermove = event => {
+        if (!drag) {
+            const id = pick(event);
+            if (id !== hover) {
+                hover = id;
+                repaint();
+            }
+            return;
+        }
+        if (drag.id !== event.pointerId) return;
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+        if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+        hover = null;
+        drag.moved = true;
+        drag.x = event.clientX;
+        drag.y = event.clientY;
+        move(dx, dy, event.shiftKey);
+    };
+    canvas.onpointerup = event => {
+        if (drag?.id !== event.pointerId) return;
+        const id = drag.moved ? null : pick(event);
+        drag = null;
+        if (id !== null) revealDomNode(id);
+    };
+    canvas.onlostpointercapture = canvas.onpointercancel = () => { drag = null; };
+    canvas.onpointerleave = () => { hover = null; repaint(); };
+    canvas.addEventListener("wheel", event => {
+        event.preventDefault();
+        zoom(Math.exp(-Math.sign(event.deltaY) * 0.13));
+    }, { passive: false });
+    canvas.onkeydown = event => {
+        const delta = { ArrowLeft: [-15, 0], ArrowRight: [15, 0], ArrowUp: [0, -15], ArrowDown: [0, 15] }[event.key];
+        if (delta) move(...delta, event.shiftKey);
+        else if (event.key === "+" || event.key === "=") zoom(1.15);
+        else if (event.key === "-") zoom(1 / 1.15);
+        else if (event.key === "0") reset();
+        else return;
+        event.preventDefault();
+    };
+
+    return { close, treeChanged, receive, repaint };
+})();
+
 function renderDomTree(tree) {
     const treeElement = $("dom-tree");
     const hadFocus = restoreTreeFocus || treeElement.contains(document.activeElement);
@@ -626,6 +885,7 @@ function renderDomTree(tree) {
     const { scrollTop, scrollLeft } = treeElement;
     $("dom-actions")?.remove();
     treeElement.replaceChildren();
+    layers.treeChanged(tree?.id);
     if (!tree) {
         treeElement.append(emptyNote(uiText("No DOM tree available.")));
         return;
@@ -702,6 +962,7 @@ function findNodeRow(nodeId) {
 }
 
 function selectNode(nodeId, row) {
+    layers.repaint();
     state.selectedNodeId = nodeId;
     for (const element of $("dom-tree").querySelectorAll(".dom-node-row.selected"))
         element.classList.remove("selected");
@@ -3662,6 +3923,8 @@ function renderSheetSource(data) {
 let pendingPick = null;
 
 function resetTarget() {
+    layers.close();
+    layers.treeChanged(null);
     resetStyleEditing();
     state.boundTab = null;
     state.selectedNodeId = state.selectedSheet = state.layout = null;
@@ -3731,6 +3994,9 @@ function handleMessage(name, data) {
     case "domInvalidated":
         treeDirty = true;
         flushTreeChanges();
+        break;
+    case "domLayers":
+        layers.receive(data);
         break;
     case "domTree":
         if (treeEditing()) {
@@ -3917,6 +4183,10 @@ document.addEventListener("keydown", event => {
     if (event.key === "Escape" && $("pick-node").classList.contains("active")) {
         event.preventDefault();
         $("pick-node").click();
+    } else if (event.key === "Escape" && !$("dom-layers").hidden && !treeEditing()) {
+        event.preventDefault();
+        layers.close();
+        $("toggle-layers").focus();
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" &&
                $("panel-inspector").classList.contains("active")) {
         event.preventDefault();

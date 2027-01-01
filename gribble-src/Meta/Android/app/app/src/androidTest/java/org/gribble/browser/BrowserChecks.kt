@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit
 /** Run on a disposable AVD. Exercises the installed ARM library and actual WebViews. */
 class BrowserChecks : Instrumentation() {
     private var tilePhase:String?=null
+    private var downloadQueueOnly=false
+    private var downloadLoopbackOnly=false
     private var selectionOnly=false
     private var audioOnly=false
     private var pressOnly=false
@@ -43,6 +45,8 @@ class BrowserChecks : Instrumentation() {
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         tilePhase=arguments?.getString("only")?.takeIf { it in setOf("tile-write","tile-read","trail-write","trail-read") }
+        downloadQueueOnly=arguments?.getString("only")=="download-queue"
+        downloadLoopbackOnly=arguments?.getString("only")=="download-loopback"
         selectionOnly=arguments?.getString("only")=="selection"
         audioOnly=arguments?.getString("only")=="tab-audio"
         pressOnly=arguments?.getString("only")=="press-target"
@@ -76,6 +80,12 @@ class BrowserChecks : Instrumentation() {
         val result = Bundle()
         val checks = runCatching {
             val app = targetContext.applicationContext as android.app.Application
+            if (downloadLoopbackOnly) { downloadLoopbackChecks(app); return@runCatching }
+            if (downloadQueueOnly) {
+                downloadBridgeChecks(app)
+                downloadQueueChecks(app,::ui)
+                return@runCatching
+            }
             if (pressOnly) { pressTargetChecks(app,::ui); return@runCatching }
             tilePhase?.let {
                 if (it.startsWith("trail-")) trailProcessChecks(app,it,::ui) else tileProcessChecks(app,it,::ui)

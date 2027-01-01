@@ -20,9 +20,9 @@
 #include <UI/Qt/WindowBackdrop.h>
 
 #include <QEvent>
+#include <QHash>
 #include <QPainter>
 #include <QRandomGenerator>
-#include <QSet>
 #include <QWidget>
 #include <algorithm>
 #include <cmath>
@@ -55,7 +55,7 @@ static QStringList const& system_emoji()
 
 static constexpr int sprite_side = 96;
 static constexpr int max_particles = 180;
-static constexpr int max_sprites = 96;
+static constexpr int max_sprites = max_particles;
 // Enough for a full-HD+ window at 2x without the old 1.5MP crust. 
 static constexpr int max_frame_pixels = 12'000'000;
 
@@ -299,37 +299,38 @@ void WindowBackdrop::rebuild_scene()
     auto spin_speed = setting("rotationSpeed"sv, 5) / 100.0;
     auto spin_variation = setting("rotationSpeedVariation"sv, 18) / 100.0;
     auto glow_chance = setting("glowLikelihood"sv, 6) / 100.0;
-    bool unified = !controls.has_value() || controls->get_bool("useOneEmojiPool"sv).value_or(true);
-    auto pack_chance = unified ? 512.0 / (512 + 96) : setting("emojiKitchenLikelihood"sv, 50) / 100.0;
     auto width = m_scene_size.width(), height = m_scene_size.height();
     int count = std::clamp(qRound(std::min<double>(max_particles, std::max(140.0, std::ceil(double(width) * height / 5600))) * quantity), 0, max_particles);
     if (!count || intensity <= 0 || ceiling <= 0)
         return;
     m_moving = speed > 0;
     auto const& catalog = system_emoji();
-    bool pack_available = !Web::Appearance::bundled_emoji_pack_image(0).is_empty();
+    auto pack_size = Web::Appearance::bundled_emoji_pack_count();
     QRandomGenerator random(m_scene_seed);
     auto glyphs = shuffled_indices(catalog.size(), random);
-    auto standard = shuffled_indices(pack_available ? static_cast<qsizetype>(standard_files().size()) : 0, random);
-    qsizetype standard_index = 0;
-    QSet<u8 const*> kitchen;
-    for (int i = 0; i < std::min(count, max_sprites); ++i) {
+    auto standard = shuffled_indices(pack_size ? 0 : static_cast<qsizetype>(standard_files().size()), random);
+    auto artwork = pack_size ? Artwork::Kitchen : standard.isEmpty() ? Artwork::System : Artwork::Standard;
+    // Sparse Fisher-Yates uses one mapping per visible slot, even for the full pack.
+    QHash<u32, u32> swaps;
+    u32 remaining = 0;
+    u32 previous = 0;
+    for (int i = 0; i < count; ++i) {
         auto glyph = catalog.at(glyphs[i % glyphs.size()]);
-        auto artwork = pack_available ? (random.generateDouble() < pack_chance ? Artwork::Kitchen : Artwork::Standard) : Artwork::System;
         u32 seed = 0;
-        if (artwork == Artwork::Standard && !standard.isEmpty()) {
-            seed = standard[standard_index++ % standard.size()];
-        } else if (artwork == Artwork::Kitchen) {
-            // Pack lookup maps seeds modulo the actual catalogue size. Compare
-            // immutable slices without decoding, bounding retries for tiny packs.
-            for (int attempt = 0; attempt < 8; ++attempt) {
-                seed = random.generate();
-                auto image = Web::Appearance::bundled_emoji_pack_image(seed);
-                if (!kitchen.contains(image.data())) {
-                    kitchen.insert(image.data());
-                    break;
-                }
+        if (pack_size) {
+            if (!remaining) {
+                remaining = pack_size;
+                swaps.clear();
             }
+            auto slot = random.bounded(remaining);
+            if (i && remaining == pack_size && remaining > 1 && slot == previous)
+                slot = (slot + 1 + random.bounded(remaining - 1)) % remaining;
+            seed = swaps.value(slot, slot);
+            --remaining;
+            swaps.insert(slot, swaps.value(remaining, remaining));
+            previous = seed;
+        } else if (!standard.isEmpty()) {
+            seed = standard[i % standard.size()];
         }
         QImage image;
         bool packed = false;
@@ -374,6 +375,7 @@ void WindowBackdrop::draw_frame(bool advance)
     auto reduced_motion = reduce_motion();
     m_blending = false;
     int remaining_decodes = 4;
+    bool was_loading = m_loaded_sprites < m_sprites.size();
     for (; m_loaded_sprites < m_sprites.size(); ++m_loaded_sprites) {
         auto& sprite = m_sprites[m_loaded_sprites];
         if (!sprite.image.isNull())
@@ -386,10 +388,22 @@ void WindowBackdrop::draw_frame(bool advance)
         else if (sprite.artwork == Artwork::Standard)
             sprite.image = standard_sprite(sprite.seed);
         sprite.packed = !sprite.image.isNull();
+        if (!sprite.packed && sprite.artwork == Artwork::Kitchen)
+            continue;
         if (!sprite.packed) {
             sprite.image = sprite.preview.isNull() ? system_sprite(sprite.glyph, m_window.font()) : std::move(sprite.preview);
         } else if (!sprite.preview.isNull()) {
             sprite.blend_started_at = now;
+        }
+    }
+    // A broken entry should never leave a lone system glyph among packed images.
+    if (was_loading && m_loaded_sprites == m_sprites.size() && m_sprites.first().artwork == Artwork::Kitchen) {
+        auto good = std::find_if(m_sprites.cbegin(), m_sprites.cend(), [](auto const& sprite) { return sprite.packed; });
+        for (auto& sprite : m_sprites) {
+            if (!sprite.image.isNull())
+                continue;
+            sprite.packed = good != m_sprites.cend();
+            sprite.image = sprite.packed ? good->image : system_sprite(sprite.glyph, m_window.font());
         }
     }
     m_frame.fill(m_base);
@@ -418,8 +432,8 @@ void WindowBackdrop::draw_frame(bool advance)
         auto opacity = std::min(1.0, draw.opacity * m_intensity);
         if (opacity <= 0)
             continue;
-        // Keep a sparse set of native placeholders while packed art is decoded.
-        if (image.isNull() && draw.sprite % 3 == 0 && sprite.preview.isNull())
+        // Use native placeholders only when there is no pack.
+        if (sprite.artwork != Artwork::Kitchen && image.isNull() && draw.sprite % 3 == 0 && sprite.preview.isNull())
             sprite.preview = system_sprite(sprite.glyph, m_window.font());
         auto blend = image.isNull() ? 0.0 : sprite.blend_started_at < 0 || reduced_motion ? 1.0
             : std::min(1.0, (now - sprite.blend_started_at) / blend_duration_ms);

@@ -29,6 +29,8 @@
     <mediatype>text/html</mediatype>
     <mediatype>text/xml</mediatype>
     <mediatype>application/xhtml+xml</mediatype>
+    <mediatype>application/x-bittorrent</mediatype>
+    <mediatype>x-scheme-handler/magnet</mediatype>
     <mediatype>x-scheme-handler/http</mediatype>
     <mediatype>x-scheme-handler/https</mediatype>
   </provides>

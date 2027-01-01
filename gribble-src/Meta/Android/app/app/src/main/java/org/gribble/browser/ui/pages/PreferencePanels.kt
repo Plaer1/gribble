@@ -216,6 +216,14 @@ internal fun PreferencePanels(page: String, model: BrowserModel) {
             }
         }
         "Privacy" -> {
+            var showPolicy by remember { mutableStateOf(false) }
+            TextButton(onClick = { showPolicy = !showPolicy }) {
+                Text(uiText(if (showPolicy) "Hide privacy policy" else "Privacy policy"))
+            }
+            if (showPolicy) {
+                val policy = remember { context.assets.open("privacy.txt").bufferedReader().use { it.readText() } }
+                androidx.compose.foundation.text.selection.SelectionContainer { Text(policy) }
+            }
             Section("History and cookies") {
                 Toggle(uiText("Skip history for new tabs"),model.privateSession,uiText("No-history tabs stay out of History, Reopen and session restore."),model::updatePrivateSession)
                 if (org.gribble.browser.BuildConfig.HAS_RENDERER)

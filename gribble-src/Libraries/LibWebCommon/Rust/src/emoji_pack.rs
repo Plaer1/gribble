@@ -14,7 +14,7 @@ fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
 }
 
-fn image_range(pack: &[u8], seed: u32) -> Option<core::ops::Range<usize>> {
+fn image_count(pack: &[u8]) -> Option<u32> {
     if !pack.starts_with(MAGIC) {
         return None;
     }
@@ -22,6 +22,19 @@ fn image_range(pack: &[u8], seed: u32) -> Option<core::ops::Range<usize>> {
     if !(1..=MAX_IMAGES).contains(&count) {
         return None;
     }
+    pack.get(..MAGIC.len() + 4 + count as usize * 4)?;
+    Some(count)
+}
+
+/// # Safety
+/// The pack span must remain valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emoji_pack_count(pack: Span<'_, u8>) -> u32 {
+    crate::rust_panic::abort_on_panic(|| image_count(pack.as_slice()).unwrap_or(0))
+}
+
+fn image_range(pack: &[u8], seed: u32) -> Option<core::ops::Range<usize>> {
+    let count = image_count(pack)?;
     let index_start = MAGIC.len() + 4;
     let payload_start = index_start + count as usize * 4;
     let index = (seed % count) as usize;
@@ -68,6 +81,8 @@ mod tests {
     #[test]
     fn returns_one_member_and_rejects_corrupt_entries() {
         let mut pack = b"GRBEMJ01\x02\0\0\0\x0c\0\0\0\x18\0\0\0RIFF\0\0\0\0WEBPRIFF\0\0\0\0WEBP".to_vec();
+        assert_eq!(image_count(&pack), Some(2));
+        assert_eq!(image_count(&pack[..19]), None);
         assert_eq!(image_range(&pack, 3), Some(32..44));
         assert_eq!(image_range(&pack, u32::MAX - 1), Some(20..32));
         assert_eq!(image_range(&pack[..43], 1), None);

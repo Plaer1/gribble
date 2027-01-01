@@ -22,6 +22,7 @@
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/TorrentPicker.h>
 #include <UI/Qt/BookmarkPopover.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BrowserWindow.h>
@@ -441,6 +442,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         .owner_view_id = {},
         .id_of_page_host_in_hub = m_window->tab_widget().page_host().id_in_hub(),
         .is_tab = true,
+        .open_asynchronously = m_deferred_tab.has_value(),
         .is_restoring_deferred_tab = m_deferred_tab.has_value() && m_deferred_tab->url != URL::about_blank(),
         .logical_tab_identity = {},
         .logical_window_id = {},
@@ -1426,6 +1428,17 @@ void Tab::location_edit_return_pressed(String input, WebView::OmniboxDestination
     if (input.is_empty() || view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed)
         return;
 
+    QString torrent;
+    if (input.bytes_as_string_view().trim_whitespace().starts_with("magnet:"sv, CaseSensitivity::CaseInsensitive))
+        torrent = qstring_from_ak_string(input).trimmed();
+    else if (auto* navigation = destination.get_pointer<WebView::OmniboxNavigation>())
+        torrent = torrent_source_from_user_url(navigation->url);
+    if (!torrent.isEmpty()) {
+        m_location_edit->set_url(view().displayed_url());
+        open_torrent_picker(*m_window, view().view_id(), view().is_private(), torrent);
+        return;
+    }
+
     did_start_user_navigation();
 
     auto load = [this](URL::URL const& url) {
@@ -1657,6 +1670,10 @@ void Tab::update_tab_icon()
 void Tab::open_file()
 {
     Application::choose_file_to_open(this, view().is_private(), [this](URL::URL url) {
+        if (auto torrent = torrent_source_from_user_url(url); !torrent.isEmpty()) {
+            open_torrent_picker(*m_window, view().view_id(), view().is_private(), torrent);
+            return;
+        }
         navigate(url);
     });
 }

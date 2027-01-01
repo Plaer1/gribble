@@ -39,7 +39,7 @@ internal fun TabSettings(model: BrowserModel) {
         val actions = linkedMapOf(
             "back" to uiText("Back"), "forward" to uiText("Forward"), "new-tab" to uiText("New tab"),
             "tabs" to uiText("Tab manager"), "menu" to uiText("Menu"), "reload" to uiText("Reload or stop"),
-            "home" to uiText("Home"),
+            "home" to uiText("Home"), "downloads" to uiText("Downloads"),
         )
         prefs.phoneActions.forEachIndexed { index, action ->
             val options = if (action == "tabs" || action == "menu") actions.filterKeys { it in prefs.phoneActions } else actions
@@ -104,6 +104,13 @@ internal fun TabSettings(model: BrowserModel) {
         if (prefs.multiSelect) Toggle(uiText("Include the active tab when starting a selection"),prefs.includeActive) { prefs.includeActive=it }
     }
     Section("Opening and closing tabs") {
+        Choice(uiText("Load background tabs"),prefs.tabLoadPolicy,linkedMapOf(
+            "on-open" to uiText("On open"),
+            "on-focus" to uiText("On first focus"),
+            "after-threshold" to uiText("On first focus after a limit"))) { prefs.tabLoadPolicy=it }
+        if (prefs.tabLoadPolicy=="after-threshold")
+            CountSetting(uiText("Loaded tab limit"),prefs.effectiveTabThreshold.toString(),65535) { prefs.tabLoadThreshold=it }
+        Note(uiText("Selecting a tab or showing it in a tile loads it. Native Gribble tabs wait for a visible surface."))
         Toggle(uiText("Focus the page when a new tab opens"),prefs.focusPageOnNewTab,
             uiText("Leave off to start typing in the address bar.")) { prefs.focusPageOnNewTab=it }
         Choice(uiText("New tab position"),prefs.tabPosition,linkedMapOf("after-related" to uiText("After the related tab"),
@@ -148,8 +155,10 @@ internal fun TabSettings(model: BrowserModel) {
         Toggle(uiText("Show the cycler for Ctrl+Tab"),prefs.showCycler,uiText("Release Ctrl to switch. Escape cancels. You can also open the cycler from the tab list.")) {
             prefs.showCycler=it
         }
-        Toggle(uiText("Preview the highlighted tab"),prefs.cyclePreview) {
-            prefs.cyclePreview=it
+        Choice(uiText("Tab switcher style"),prefs.cycleStyle,linkedMapOf(
+            "list" to uiText("List"),"thumbnails" to uiText("List with preview"),"album-cover" to uiText("Album Cover"))) {
+            prefs.albumCover=it=="album-cover"
+            prefs.cyclePreview=it=="thumbnails"
             if (!prefs.keepSnapshots) model.tabControls.clearPreviews()
         }
         Toggle(uiText("Inline tab thumbnails"),prefs.thumbnails) {

@@ -58,7 +58,7 @@ fun TabsSheet(model: BrowserModel) {
             Spacer(modifier = Modifier.weight(1f))
             CycleButton(model)
             IconButton(
-                onClick = { model.newTab() },
+                onClick = { model.newTab(stackId=0) },
                 modifier = Modifier
                     .size(Design.Size.hitMin)
                     .semantics { contentDescription = newTabLabel },

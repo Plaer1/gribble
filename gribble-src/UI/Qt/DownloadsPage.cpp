@@ -11,11 +11,15 @@
 #include <UI/Qt/DownloadDrag.h>
 #include <UI/Qt/DownloadPickerDialog.h>
 #include <UI/Qt/DownloadsPage.h>
-#include <UI/Qt/StringUtils.h>
 #include <UI/Qt/RemoteDownloadCenter.h>
+#include <UI/Qt/StringUtils.h>
+#include <UI/Qt/TorrentPicker.h>
 
+#include <QClipboard>
 #include <QDesktopServices>
 #include <QFileInfo>
+#include <QPointer>
+#include <QSet>
 #include <QUrl>
 
 namespace Ladybird {
@@ -42,6 +46,17 @@ static StringView status_to_string(FileDownloader::DownloadStatus status)
 static String path_string_for_display(StringView path)
 {
     return String::from_utf8_with_replacement_character(path, String::WithBOMHandling::No);
+}
+
+static JsonArray available_actions(JsonObject const& job)
+{
+    JsonArray actions;
+    for (auto action : { "pause"sv, "resume"sv, "forceStart"sv, "retry"sv, "cancel"sv, "remove"sv, "openDownload"sv, "showDownloadInFolder"sv,
+             "deleteFiles"sv, "dragDownload"sv, "copyURL"sv, "export"sv, "moveTop"sv, "moveUp"sv, "moveDown"sv, "moveBottom"sv }) {
+        if (DownloadCenterWindow::can_act(job, action))
+            actions.must_append(action);
+    }
+    return actions;
 }
 
 static JsonObject serialize_download(String const& job_id, FileDownloader::Download const& download)
@@ -78,6 +93,10 @@ static JsonObject serialize_download(String const& job_id, FileDownloader::Downl
     serialized.set("unfinishedSegments"sv, unfinished_segments);
     serialized.set("segments"sv, move(segments));
 
+    auto status = status_to_string(download.status);
+    serialized.set("state"sv, status == "in-progress"sv ? "running"sv : status == "completed"sv ? "complete"sv
+                                                                                                : status);
+    serialized.set("actions"sv, available_actions(serialized));
     return serialized;
 }
 
@@ -107,6 +126,19 @@ DownloadsPage::~DownloadsPage()
     RemoteDownloadCenter::the().remove_observer(m_observer_id);
 }
 
+BrowserWindow* DownloadsPage::owner_window() const
+{
+    if (!m_owner_view_id.has_value())
+        return nullptr;
+    auto* owner = RemoteView::find(*m_owner_view_id);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = qobject_cast<BrowserWindow*>(widget);
+        if (owner && window && window->is_private() == m_is_private && window->tab_for_view(*owner))
+            return window;
+    }
+    return nullptr;
+}
+
 void DownloadsPage::received_message(String const& name, JsonValue const& data)
 {
     if (name == "loadDownloads"sv) {
@@ -114,23 +146,42 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
         return;
     }
 
-    if (name == "newDownloads"sv || name == "quickDownload"sv || name == "openDownloadManager"sv) {
-        if (!consume_user_activation() || !m_owner_view_id.has_value())
+    if (name == "newDownloads"sv || name == "quickDownload"sv || name == "openDownloadManager"sv || name == "addTorrent"sv || name == "downloadSettings"sv || name == "downloadDialog"sv) {
+        if (!consume_user_activation())
             return;
-        auto* owner = RemoteView::find(*m_owner_view_id);
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* window = qobject_cast<BrowserWindow*>(widget);
-            if (!owner || !window || window->is_private() != m_is_private || !window->tab_for_view(*owner))
-                continue;
-            if (name == "newDownloads"sv)
-                DownloadPickerDialog::open_for(*window, *m_owner_view_id, m_is_private);
-            else if (name == "quickDownload"sv)
-                DownloadPickerDialog::open_quick_for(*window, *m_owner_view_id, m_is_private);
-            else
-                DownloadCenterWindow::show_for(window, *m_owner_view_id, m_is_private);
+        auto* window = owner_window();
+        if (!window) {
+            send_message("downloadsError"_string, "The download window is no longer available."_string);
             return;
         }
-        send_message("downloadsError"_string, "The download window is no longer available."_string);
+        if (name == "newDownloads"sv)
+            DownloadPickerDialog::open_for(*window, *m_owner_view_id, m_is_private);
+        else if (name == "quickDownload"sv)
+            DownloadPickerDialog::open_quick_for(*window, *m_owner_view_id, m_is_private);
+        else if (name == "openDownloadManager"sv)
+            DownloadCenterWindow::show_for(window, *m_owner_view_id, m_is_private);
+        else if (name == "downloadSettings"sv)
+            DownloadCenterWindow::open_settings(*window);
+        else if (name == "addTorrent"sv) {
+            if (m_torrent_enabled)
+                open_torrent_picker(*window, *m_owner_view_id, m_is_private);
+        } else if (data.is_object()) {
+            auto command = data.as_object().get_string("command"sv);
+            auto format = data.as_object().get_string("format"sv).value_or(String {});
+            auto ids = data.as_object().get_array("ids"sv);
+            if (!command.has_value() || !ids.has_value() || ids->size() > m_jobs.size())
+                return;
+            for (auto const& id : ids->values()) {
+                if (!id.is_string())
+                    return;
+            }
+            QPointer<QTimer> alive(&m_snapshot_timer);
+            auto feedback = DownloadCenterWindow::run_dialog(*window, *m_owner_view_id, m_is_private, *command, format, *ids);
+            if (alive) {
+                schedule_snapshot();
+                send_message("downloadFeedback"_string, ak_string_from_qstring(feedback));
+            }
+        }
         return;
     }
     if (name == "selectedDownloadsAction"sv && data.is_object()) {
@@ -138,8 +189,13 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
         auto ids = data.as_object().get_array("ids"sv);
         if (!action.has_value() || !ids.has_value() || ids->is_empty() || !consume_user_activation())
             return;
-        if (*action == "pause"sv || *action == "resume"sv || *action == "forceStart"sv || *action == "retry"sv || *action == "cancel"sv || *action == "remove"sv)
+        if (*action == "pause"sv || *action == "resume"sv || *action == "forceStart"sv || *action == "retry"sv || *action == "cancel"sv || *action == "moveTop"sv || *action == "moveUp"sv || *action == "moveDown"sv || *action == "moveBottom"sv)
             queue_action(*action, *ids);
+        return;
+    }
+    if (name == "clearCompleted"sv) {
+        if (consume_user_activation())
+            queue_action("clearCompleted"sv, {});
         return;
     }
     if (name == "pruneInactiveDownloads"sv) {
@@ -157,10 +213,29 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
 
     if (!data.is_object())
         return;
+    if (name == "dragDownload"sv) {
+        auto ids = data.as_object().get_array("ids"sv);
+        if (!ids.has_value() || ids->is_empty() || ids->size() > m_jobs.size() || !consume_user_activation() || !QApplication::mouseButtons().testFlag(Qt::LeftButton) || !load_downloads())
+            return;
+        QSet<QString> selected;
+        for (auto const& value : ids->values()) {
+            if (value.is_string())
+                selected.insert(qstring_from_ak_string(value.as_string()));
+        }
+        QStringList paths;
+        for (auto const& entry : m_jobs.values()) {
+            auto const& job = entry.as_object();
+            if (selected.contains(qstring_from_ak_string(job.get_string("id"sv).value_or(String {}))) && DownloadCenterWindow::can_act(job, "dragDownload"sv))
+                paths.append(qstring_from_ak_string(job.get_string("destination"sv).value_or(String {})));
+        }
+        paths.removeDuplicates();
+        drag_download_files(paths);
+        return;
+    }
     auto id = data.as_object().get_string("id"sv);
     if (!id.has_value())
         return;
-    if (name == "openDownload"sv || name == "showDownloadInFolder"sv || name == "dragDownload"sv) {
+    if (name == "openDownload"sv || name == "showDownloadInFolder"sv || name == "copyURL"sv) {
         if (consume_user_activation())
             handle_file_action(*id, name);
         return;
@@ -276,8 +351,17 @@ bool DownloadsPage::load_downloads()
         }
         JsonObject row;
         row.set("id"sv, *id);
-        row.set("url"sv, job.get_string("url"sv).value_or(String {}));
-        row.set("fileName"sv, job.get_string("filename"sv).value_or(String {}));
+        bool torrent = job.get_string("kind"sv) == "torrent"sv;
+        row.set("actions"sv, available_actions(job));
+        row.set("url"sv, torrent ? String {} : job.get_string("url"sv).value_or(String {}));
+        if (torrent) {
+            row.set("kind"sv, "torrent"sv);
+            row.set("details"sv, ak_string_from_qstring(DownloadCenterWindow::torrent_details(job)));
+        }
+        row.set("bytesPerSecond"sv, job.get("bytesPerSecond"sv).value_or(JsonValue {}));
+        row.set("secondsRemaining"sv, job.get("secondsRemaining"sv).value_or(JsonValue {}));
+        auto filename = job.get_string("filename"sv).value_or(String {});
+        row.set("fileName"sv, filename.is_empty() ? job.get_string("name"sv).value_or(String {}) : filename);
         row.set("destination"sv, job.get_string("destination"sv).value_or(String {}));
         row.set("error"sv, job.get_string("error"sv).value_or(String {}));
         if (state == "running"sv)
@@ -293,7 +377,11 @@ bool DownloadsPage::load_downloads()
 
     if (auto preferences = result.as_object().get_object("preferences"sv); preferences.has_value()) {
         JsonObject display;
-        display.set("showURL"sv, preferences->get_bool("showURL"sv).value_or(true));
+        m_show_url = preferences->get_bool("showURL"sv).value_or(true);
+        m_torrent_enabled = preferences->get_bool("torrentEnabled"sv).value_or(true);
+        display.set("showURL"sv, m_show_url);
+        display.set("torrentEnabled"sv, m_torrent_enabled);
+        display.set("tableLayout"sv, preferences->get_object("tableLayout"sv).value_or(JsonObject {}));
         display.set("showTooltips"sv, preferences->get_bool("showTooltips"sv).value_or(true));
         send_message("downloadDisplayPreferences"_string, move(display));
     }
@@ -307,20 +395,25 @@ void DownloadsPage::handle_file_action(String const& id, StringView action)
         return;
     for (auto const& entry : m_jobs.values()) {
         auto const& job = entry.as_object();
-        if (job.get_string("id"sv) != id || job.get_string("state"sv) != "complete"sv)
+        if (job.get_string("id"sv) != id || !DownloadCenterWindow::can_act(job, action))
             continue;
+        if (action == "copyURL"sv) {
+            if (m_show_url)
+                QApplication::clipboard()->setText(qstring_from_ak_string(job.get_string("url"sv).value_or(String {})));
+            return;
+        }
         auto path = job.get_string("destination"sv);
         if (!path.has_value() || !QFileInfo::exists(qstring_from_ak_string(*path))) {
             send_message("downloadsError"_string, "The downloaded file is no longer available."_string);
             return;
         }
         QFileInfo file(qstring_from_ak_string(*path));
-        if (action == "dragDownload"sv) {
-            if (QApplication::mouseButtons().testFlag(Qt::LeftButton))
-                drag_download_files({ file.filePath() });
+        if (action == "openDownload"sv && m_torrent_enabled && file.isFile() && file.suffix().compare(QStringLiteral("torrent"), Qt::CaseInsensitive) == 0) {
+            if (auto* window = owner_window())
+                open_torrent_picker(*window, *m_owner_view_id, m_is_private, file.absoluteFilePath());
             return;
         }
-        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(action == "showDownloadInFolder"sv ? file.absolutePath() : file.absoluteFilePath())))
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(action == "showDownloadInFolder"sv && !file.isDir() ? file.absolutePath() : file.absoluteFilePath())))
             send_message("downloadsError"_string, "Unable to open the downloaded file."_string);
         return;
     }

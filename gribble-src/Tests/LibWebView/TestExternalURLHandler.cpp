@@ -43,6 +43,18 @@ TEST_CASE(denied_schemes)
     EXPECT(!WebView::ExternalURLRequestPolicy::is_denied_scheme("web+test"sv));
 }
 
+TEST_CASE(magnets_require_activation_and_always_prompt)
+{
+    WebView::ExternalURLRequestPolicy policy;
+    auto magnet = parse_url("magnet:?xt=urn:btih:0123456789012345678901234567890123456789"sv);
+    EXPECT_EQ(policy.decide(magnet, true), WebView::ExternalURLAction::Block);
+    policy.allow_next_request();
+    EXPECT_EQ(policy.decide(magnet, false), WebView::ExternalURLAction::Block);
+    EXPECT_EQ(policy.decide(magnet, true), WebView::ExternalURLAction::Prompt);
+    policy.allow_request_from_browser_ui(magnet);
+    EXPECT_EQ(policy.decide(magnet, false), WebView::ExternalURLAction::Prompt);
+}
+
 TEST_CASE(mailto_with_activation_launches)
 {
     WebView::ExternalURLRequestPolicy policy;

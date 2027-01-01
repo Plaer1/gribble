@@ -56,3 +56,31 @@ pub unsafe extern "C" fn gribble_dashboard_valid(input: *const u8, len: usize) -
     let bytes = unsafe { std::slice::from_raw_parts(input, len) };
     unsafe { dashboard_settings::dashboard_settings_valid(ak::Span::new(bytes)) }
 }
+
+// Keep the planner on the same LibURL, IDNA and regex implementation as desktop.
+// This Android archive already provides all three without the desktop process APIs.
+#[path = "../../../../Libraries/LibWebCommon/Rust/src/download_manager.rs"]
+mod download_manager;
+#[path = "../../../../Libraries/LibWebCommon/Rust/src/download_manager_ffi.rs"]
+mod download_manager_ffi;
+
+// LibURL delegates registrable domains to C++ on desktop. Reuse Android's
+// pinned Public Suffix List for the planner's domain-based filename masks.
+#[path = "../../../../Libraries/LibFetch/Rust/vendor/adblock-0.14.0/src/url_parser/public_suffix.rs"]
+mod public_suffix;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn url_rust_registrable_domain(
+    domain: *const u8,
+    length: usize,
+    context: *mut std::ffi::c_void,
+    emit: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+) {
+    // SAFETY: LibURL lends the host and callback context for this call.
+    let Ok(host) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(domain, length) }) else {
+        return;
+    };
+    let (start, end) = public_suffix::registrable_domain_range(host);
+    let registrable = &host[start..end];
+    unsafe { emit(context, registrable.as_ptr(), registrable.len()) };
+}
